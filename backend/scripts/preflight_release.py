@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -48,18 +49,47 @@ def main() -> int:
         else:
             errors.append(f"本地标签 {tag} 已存在（{local_tag.stdout.strip()}），疑似重复发版")
 
-    # 2b. 远程标签不存在
-    remote_tags = run_git(["ls-remote", "--tags", "origin", f"refs/tags/{tag}"])
-    if remote_tags.returncode == 0:
+    # 2b. 远程标签不存在（git ls-remote 主路径：本网络对 github.com 间歇性抖动，
+    #     v0.5.11/v0.5.13 两次发版均实测——失败重试 3 次仍不通再回落 GitHub API）
+    remote_tags: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(3):
+        remote_tags = run_git(["ls-remote", "--tags", "origin", f"refs/tags/{tag}"])
+        if remote_tags.returncode == 0:
+            break
+        if attempt < 2:
+            print(
+                f"  ℹ️ git ls-remote 第 {attempt + 1} 次失败"
+                f"（{remote_tags.stderr.strip()[:80]}），8 秒后重试…"
+            )
+            time.sleep(8)
+    if remote_tags is not None and remote_tags.returncode == 0:
         if remote_tags.stdout.strip():
             errors.append(f"远程 origin 已存在标签 {tag}，禁止重复发布")
     else:
-        # git ls-remote 失败（Windows 沙箱或环境无直接凭据），回落经 GitHub API 验证
+        # git ls-remote 持续失败，回落经 GitHub API 验证。带 PAT 认证（git credential
+        # fill，对齐 publish_release.py）：未认证配额仅 60/h，极易撞 403 限流
         try:
             import httpx
+
+            headers = {"User-Agent": "LearnFlow-Preflight"}
+            cred = subprocess.run(
+                ["git", "credential", "fill"],
+                cwd=REPO,
+                input="protocol=https\nhost=github.com\n\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+            )
+            if cred.returncode == 0:
+                for line in cred.stdout.splitlines():
+                    if line.startswith("password="):
+                        headers["Authorization"] = f"Bearer {line.partition('=')[2].strip()}"
+                        break
             r = httpx.get(
                 f"https://api.github.com/repos/zxxhz/LearnFlow/git/ref/tags/{tag}",
-                headers={"User-Agent": "LearnFlow-Preflight"},
+                headers=headers,
                 timeout=15,
             )
             if r.status_code == 200:
@@ -67,7 +97,9 @@ def main() -> int:
             elif r.status_code not in (404,):
                 errors.append(f"GitHub API 查询远程标签返回异常状态码 HTTP {r.status_code}")
         except Exception as e:
-            errors.append(f"查询远程标签失败（git: {remote_tags.stderr.strip()}; api: {e}）")
+            errors.append(
+                f"查询远程标签失败（git: {remote_tags.stderr.strip() if remote_tags else 'n/a'}; api: {e}）"
+            )
 
     # 3. 工作树清洁（.zcode/ 下的会话文件豁免）
     status = run_git(["status", "--porcelain"])
