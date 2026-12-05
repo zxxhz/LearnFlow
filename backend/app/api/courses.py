@@ -137,7 +137,21 @@ async def generate(
     if not docs:
         _create_documents(db, course, outline)
     elif not _outline_matches(docs, outline):
-        # 大纲已变更 → 重建模式：清空派生数据（PRD FR-1.2/FR-1.5）
+        # 大纲已变更 → 重建模式：清空派生数据（PRD FR-1.2/FR-1.5），同步记墓碑防云端 pull 复活旧章节/批注
+        old_doc_ids = [d.id for d in docs]
+        old_ann_ids = (
+            list(
+                (
+                    await db.scalars(
+                        select(Annotation.id).where(Annotation.document_id.in_(old_doc_ids))
+                    )
+                ).all()
+            )
+            if old_doc_ids
+            else []
+        )
+        await _record_tombstones(db, "document", old_doc_ids)
+        await _record_tombstones(db, "annotation", old_ann_ids)
         await pipeline.purge_course_data(db, course)
         _create_documents(db, course, outline)
     else:
@@ -326,7 +340,7 @@ async def ask_course(course_id: str, body: AskCourseIn, db: AsyncSession = Depen
 
     from app.services.search import search as fts_search
 
-    hits = [h for h in await fts_search(db, question, limit=12) if h["course_id"] == course_id]
+    hits = await fts_search(db, question, limit=12, course_id=course_id)
     docs = (
         await db.scalars(
             select(Document)

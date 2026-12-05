@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import json
 import logging
@@ -73,6 +74,38 @@ def _relay_path_allowed(method: str, path: str) -> bool:
     return not normalized.lower().startswith(_RELAY_BLOCKED_PREFIXES)
 
 
+_TEXT_CONTENT_TYPES = (
+    "text/",
+    "application/json",
+    "application/javascript",
+    "application/xml",
+    "application/x-ndjson",
+)
+_BINARY_CONTENT_PREFIXES = (
+    "image/",
+    "audio/",
+    "video/",
+    "font/",
+    "application/octet-stream",
+    "application/pdf",
+    "application/zip",
+    "application/vnd.",
+    "application/x-zip",
+    "application/gzip",
+)
+
+
+def _is_binary_content_type(content_type: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if not ct:
+        return False
+    if ct.startswith(_BINARY_CONTENT_PREFIXES):
+        return True
+    if ct.startswith(_TEXT_CONTENT_TYPES) or ct.endswith(("+json", "+xml")):
+        return False
+    return False
+
+
 async def handle_relay_request(
     send_fn: Callable[[dict[str, Any]], Coroutine[Any, Any, None]],
     message: dict[str, Any],
@@ -121,11 +154,14 @@ async def handle_relay_request(
             clean_headers[k] = str(v)
     clean_headers["x-learnflow-relayed"] = "true"
 
-    # 处理请求体
+    # 处理请求体（支持云端 tunnel 的 is_body_b64 二进制透传）
     content: bytes | None = None
     json_data: Any = None
+    is_body_b64 = bool(message.get("is_body_b64"))
     if raw_body is not None:
-        if isinstance(raw_body, (dict, list)):
+        if is_body_b64 and isinstance(raw_body, str):
+            content = base64.b64decode(raw_body)
+        elif isinstance(raw_body, (dict, list)):
             json_data = raw_body
         elif isinstance(raw_body, str):
             content = raw_body.encode("utf-8")
@@ -163,21 +199,59 @@ async def handle_relay_request(
                 resp.status_code,
             )
 
-            # 逐 chunk 流式读取并实时推送回云端
+            # 逐 chunk 流式读取并实时推送回云端（文本走增量 UTF-8，二进制走 base64 + is_base64=True）
             try:
-                # 增量 UTF-8 解码器（v0.5.2 体检 P2）：按块独立 decode 会在 TCP 块边界
-                # 劈开多字节中文字符产生 U+FFFD 永久乱码；增量解码器跨块保留半字符状态
-                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                binary_mode = _is_binary_content_type(resp.headers.get("content-type", ""))
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
                 async for chunk in resp.aiter_bytes():
                     if not chunk:
                         continue
-                    # LearnFlow 的 AI 响应大多为 SSE (text/event-stream) 或 JSON 文本
-                    chunk_str = decoder.decode(chunk)
-                    await send_fn({
-                        "type": "chunk",
-                        "request_id": request_id,
-                        "data": chunk_str,
-                    })
+                    if binary_mode:
+                        await send_fn({
+                            "type": "chunk",
+                            "request_id": request_id,
+                            "data": base64.b64encode(chunk).decode("ascii"),
+                            "is_base64": True,
+                        })
+                        continue
+                    try:
+                        chunk_str = decoder.decode(chunk)
+                    except UnicodeDecodeError:
+                        buffered, _ = decoder.getstate()
+                        binary_mode = True
+                        raw_bytes = (buffered or b"") + chunk
+                        await send_fn({
+                            "type": "chunk",
+                            "request_id": request_id,
+                            "data": base64.b64encode(raw_bytes).decode("ascii"),
+                            "is_base64": True,
+                        })
+                        continue
+                    if chunk_str:
+                        await send_fn({
+                            "type": "chunk",
+                            "request_id": request_id,
+                            "data": chunk_str,
+                        })
+                if not binary_mode:
+                    try:
+                        tail_str = decoder.decode(b"", final=True)
+                    except UnicodeDecodeError:
+                        buffered, _ = decoder.getstate()
+                        if buffered:
+                            await send_fn({
+                                "type": "chunk",
+                                "request_id": request_id,
+                                "data": base64.b64encode(buffered).decode("ascii"),
+                                "is_base64": True,
+                            })
+                    else:
+                        if tail_str:
+                            await send_fn({
+                                "type": "chunk",
+                                "request_id": request_id,
+                                "data": tail_str,
+                            })
             finally:
                 await resp.aclose()
 

@@ -6,14 +6,16 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.services.relay.client import relay_client, test_relay_connection
 from app.services.relay.config import (
     RelayClientConfig,
     get_relay_config,
+    normalize_http_url,
     save_relay_config,
     update_relay_config,
 )
@@ -53,6 +55,18 @@ class TestConnectionRequest(BaseModel):
     token: str | None = Field(default=None, description="别名：鉴权 Token")
 
 
+def _validate_relay_url(url: str) -> str:
+    """校验中转服务器地址格式（仅允许 http/https/ws/wss 且必须含主机名）。"""
+    raw = (url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https", "ws", "wss") or not parsed.hostname:
+        raise HTTPException(
+            status_code=400,
+            detail="服务器地址格式无效：仅支持 http/https/ws/wss 且必须包含有效主机名",
+        )
+    return normalize_http_url(raw)
+
+
 @router.get("/config")
 async def get_config() -> dict[str, Any]:
     """获取当前中转配置与连接状态。"""
@@ -63,14 +77,27 @@ async def get_config() -> dict[str, Any]:
 @router.post("/config")
 async def update_config(body: UpdateRelayConfigRequest) -> dict[str, Any]:
     """更新中转配置，若配置变更且开启则立即重启长连接守护进程。"""
+    cfg = get_relay_config()
+    saved_norm_url = normalize_http_url(cfg.server_url) if cfg.server_url else ""
     effective_token = body.server_token if body.server_token is not None else body.token
     updates: dict[str, Any] = {}
+    url_changed = False
+
     if body.enabled is not None:
         updates["enabled"] = body.enabled
     if body.server_url is not None:
-        updates["server_url"] = body.server_url
-    if effective_token is not None:
+        if not body.server_url.strip():
+            raise HTTPException(status_code=400, detail="服务器地址不能为空")
+        norm_url = _validate_relay_url(body.server_url)
+        updates["server_url"] = norm_url
+        url_changed = bool(norm_url and norm_url != saved_norm_url)
+
+    # 更换服务器地址时禁止静默复用旧令牌（防凭据外泄）；地址未变且留空时保留旧令牌
+    if effective_token:
         updates["server_token"] = effective_token
+    elif url_changed:
+        updates["server_token"] = ""
+
     if body.auto_sync is not None:
         updates["auto_sync"] = body.auto_sync
     if body.ai_mode is not None:
@@ -168,19 +195,33 @@ async def sync_both() -> dict[str, Any]:
 async def test_connection(body: TestConnectionRequest | None = None) -> dict[str, Any]:
     """测试与指定云端服务器的连通性。"""
     cfg = get_relay_config()
-    target_url = (body.server_url if body and body.server_url else None) or cfg.server_url
-    effective_token = (
-        (body.server_token if body and body.server_token is not None else (body.token if body else None))
-        if body and (body.server_token is not None or body.token is not None)
-        else cfg.server_token
-    )
-    if not target_url:
+    saved_norm_url = normalize_http_url(cfg.server_url) if cfg.server_url else ""
+    raw_body_url = body.server_url.strip() if body and body.server_url else ""
+
+    if raw_body_url:
+        target_url = _validate_relay_url(raw_body_url)
+    elif cfg.server_url:
+        target_url = _validate_relay_url(cfg.server_url)
+    else:
         return {
             "ok": False,
             "success": False,
             "message": "请先输入云端服务器地址",
             "latency_ms": None,
         }
+
+    body_token = (
+        body.server_token
+        if body and body.server_token is not None
+        else (body.token if body else None)
+    )
+    if body_token:
+        effective_token = body_token
+    elif target_url != saved_norm_url:
+        # 测试非已保存地址时严禁回落本地已存 server_token（防凭据外泄）
+        effective_token = ""
+    else:
+        effective_token = cfg.server_token
 
     return await test_relay_connection(target_url, effective_token or "")
 

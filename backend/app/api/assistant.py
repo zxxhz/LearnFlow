@@ -148,6 +148,9 @@ async def assistant_message_stream(
 
         try:
             async for evt in agent_stream:
+                if isinstance(evt, str):
+                    yield evt
+                    continue
                 etype = evt.get("type")
                 if etype == "delta":
                     buffer.append(evt.get("text", ""))

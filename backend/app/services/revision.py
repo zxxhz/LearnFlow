@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models import Course, Document, Section
+from app.models.base import utcnow_iso
 from app.services.docparser import parse_blocks
 from app.services.generation.indexing import rebuild_sections
 from app.services.llm import create_adapter_from_settings
@@ -105,7 +106,10 @@ async def apply_section_revision(
         if not document.file_path:
             raise ValueError("文档未关联正文文件，无法应用修订")
 
-        file_path = settings.data_dir / document.file_path
+        courses_root = settings.courses_dir.resolve()
+        file_path = (settings.data_dir / document.file_path).resolve()
+        if not file_path.is_relative_to(courses_root):
+            raise ValueError("文档正文路径越界，拒绝写入")
         # 先写临时文件，数据库提交成功后再原子替换——
         # 反过来（先写正文再重建索引）一旦 rebuild/commit 失败，磁盘与索引就永久失配
         tmp_path = file_path.with_name(file_path.name + ".revising")
@@ -113,6 +117,7 @@ async def apply_section_revision(
 
         new_version = document.version + 1
         document.version = new_version
+        document.updated_at = utcnow_iso()
 
         try:
             await rebuild_sections(

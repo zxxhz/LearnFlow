@@ -91,6 +91,7 @@ def _iter_rows(data: bytes, filename: str):
     elif name.endswith(".xlsx"):
         from openpyxl import load_workbook
 
+        wb = None
         try:
             wb = load_workbook(BytesIO(data), read_only=True, data_only=True)
             ws = wb[wb.sheetnames[0]]
@@ -98,11 +99,16 @@ def _iter_rows(data: bytes, filename: str):
             next(rows, None)  # 表头
             for rno, row in enumerate(rows, start=2):
                 yield rno, list(row[:N_COLS])
-            wb.close()
         except BankParseError:
             raise
         except Exception as e:  # noqa: BLE001
             raise BankParseError(f"题库文件无法解析（{e}）：请确认是有效的 .xlsx 表格") from e
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
     else:
         raise BankParseError("仅支持 .xls / .xlsx 题库文件")
 
@@ -237,8 +243,12 @@ async def create_bank(
     # 归档先于 commit：写盘失败时整体回滚（不留"有题库记录但无原件归档"的半截数据）
     ext = "." + report["source_file"].rsplit(".", 1)[-1].lower()
     bank_dir = settings.data_dir / "banks" / bank.id
-    bank_dir.mkdir(parents=True, exist_ok=True)
-    (bank_dir / f"original{ext}").write_bytes(file_bytes)
+
+    def _write_archive() -> None:
+        bank_dir.mkdir(parents=True, exist_ok=True)
+        (bank_dir / f"original{ext}").write_bytes(file_bytes)
+
+    await asyncio.to_thread(_write_archive)
 
     for q in questions:
         db.add(

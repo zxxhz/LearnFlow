@@ -8,10 +8,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 from typing import Any
 
 import httpx
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text as sa_text, update
 
 from app.core.config import APP_VERSION, settings
 from app.core.db import async_session_factory
@@ -19,16 +20,19 @@ from app.models import (
     Annotation,
     BankAttempt,
     BankQuestion,
+    CodeExecution,
     Conversation,
     Course,
     Document,
     Exercise,
     ExerciseAttempt,
+    KnowledgePoint,
     LearnerMisconception,
     LearnerProfile,
     Message,
     MindMap,
     QuestionBank,
+    Section,
     StudyDay,
     SyncTombstone,
 )
@@ -377,12 +381,76 @@ async def pull_cloud_data_to_local(
                         await db.delete(course)
                 except Exception as purge_err:
                     logger.warning("应用课程墓碑失败: %s", purge_err)
-                for did in sorted(tomb_by_kind.get("document", set())):
-                    doc = await db.get(Document, did)
-                    if doc is None:
-                        continue
-                    await db.execute(delete(Annotation).where(Annotation.document_id == did))
-                    await db.delete(doc)
+                doc_tombs = sorted(tomb_by_kind.get("document", set()))
+                existing_tomb_docs = [
+                    d
+                    for did in doc_tombs
+                    if (d := await db.get(Document, did)) is not None
+                ]
+                if existing_tomb_docs:
+                    from app.services.exercise import purge_document_exercises
+                    from app.services.search import ensure_fts
+
+                    doomed_doc_ids = [d.id for d in existing_tomb_docs]
+                    await purge_document_exercises(db, doomed_doc_ids)
+
+                    for i in range(0, len(doomed_doc_ids), 500):
+                        chunk = doomed_doc_ids[i : i + 500]
+                        ann_ids = list(
+                            (
+                                await db.scalars(
+                                    select(Annotation.id).where(Annotation.document_id.in_(chunk))
+                                )
+                            ).all()
+                        )
+                        for j in range(0, len(ann_ids), 500):
+                            achunk = ann_ids[j : j + 500]
+                            conv_ids = list(
+                                (
+                                    await db.scalars(
+                                        select(Conversation.id).where(
+                                            Conversation.annotation_id.in_(achunk)
+                                        )
+                                    )
+                                ).all()
+                            )
+                            for k in range(0, len(conv_ids), 500):
+                                cchunk = conv_ids[k : k + 500]
+                                await db.execute(
+                                    delete(Message).where(Message.conversation_id.in_(cchunk))
+                                )
+                                await db.execute(
+                                    delete(Conversation).where(Conversation.id.in_(cchunk))
+                                )
+                            await db.execute(delete(Annotation).where(Annotation.id.in_(achunk)))
+                        await db.execute(
+                            delete(KnowledgePoint).where(KnowledgePoint.document_id.in_(chunk))
+                        )
+                        await db.execute(delete(Section).where(Section.document_id.in_(chunk)))
+                        await db.execute(
+                            delete(CodeExecution).where(CodeExecution.document_id.in_(chunk))
+                        )
+
+                    await ensure_fts(db)
+                    for d in existing_tomb_docs:
+                        await db.execute(
+                            sa_text("DELETE FROM fts_sections WHERE document_id = :d"),
+                            {"d": d.id},
+                        )
+                        await db.delete(d)
+
+                    courses_root = settings.courses_dir.resolve()
+                    for d in existing_tomb_docs:
+                        if d.file_path:
+                            fp = (settings.data_dir / d.file_path).resolve()
+                            if fp.is_relative_to(courses_root) and fp.is_file():
+                                fp.unlink(missing_ok=True)
+                        doc_dir = (settings.courses_dir / d.course_id / d.id).resolve()
+                        if doc_dir.is_relative_to(courses_root) and doc_dir.is_dir():
+                            shutil.rmtree(doc_dir, ignore_errors=True)
+                        alt_md = (settings.courses_dir / d.course_id / f"{d.id}.md").resolve()
+                        if alt_md.is_relative_to(courses_root) and alt_md.is_file():
+                            alt_md.unlink(missing_ok=True)
                 for mid in sorted(tomb_by_kind.get("mindmap", set())):
                     async with _mm_lock(mid):
                         mm = await db.get(MindMap, mid)
@@ -486,6 +554,9 @@ async def pull_cloud_data_to_local(
             await db.flush()
 
             # 2. 合并章节文档并持久化保存 Markdown
+            from app.services.generation.indexing import rebuild_sections
+
+            courses_root = settings.courses_dir.resolve()
             for d in documents:
                 did = d.get("id")
                 cid = d.get("course_id")
@@ -495,19 +566,17 @@ async def pull_cloud_data_to_local(
                 content_md = d.get("content_md") or d.get("content") or ""
                 rel_path = d.get("file_path") or f"courses/{cid}/{did}/current.md"
 
-                # 路径穿越守卫（v0.5.2 体检 P0，PoC 实证）：云端 payload 的 file_path/cid/did
-                # 完全由对端控制，恶意中转可借 ../../ 逃出 data_dir 任意写文件。
-                # resolve() 后强断言仍在 data_dir 内（对齐 system.py 备份解压的既有范式），
-                # id 一律限 [A-Za-z0-9_-]，越界条目告警跳过。
+                # 路径穿越守卫（v0.5.2 体检 P0）：必须严格落在 courses_dir 内，
+                # 防止恶意中转借 file_path 覆盖 data_dir 下的 access_token.txt / app.db 等核心文件
                 if not _SAFE_ID_RE.fullmatch(str(did)) or not _SAFE_ID_RE.fullmatch(str(cid)):
                     logger.warning("丢弃非法 id 的云端文档条目 (cid=%s did=%s)", cid, did)
                     continue
                 try:
                     full_path = (settings.data_dir / rel_path).resolve()
-                    if not full_path.is_relative_to(settings.data_dir.resolve()):
-                        raise ValueError(f"路径越界：{rel_path}")
+                    if not full_path.is_relative_to(courses_root):
+                        raise ValueError(f"路径越界（不在 courses 目录内）：{rel_path}")
                     alt_path = (settings.courses_dir / cid / f"{did}.md").resolve()
-                    if not alt_path.is_relative_to(settings.courses_dir.resolve()):
+                    if not alt_path.is_relative_to(courses_root):
                         raise ValueError(f"备选路径越界：{cid}/{did}.md")
                 except (ValueError, OSError) as guard_err:
                     logger.warning("丢弃路径不安全的云端文档条目 (did=%s): %s", did, guard_err)
@@ -542,6 +611,10 @@ async def pull_cloud_data_to_local(
                     existing_doc.status = d.get("status", existing_doc.status)
                     existing_doc.source = d.get("source", existing_doc.source)
                     existing_doc.updated_at = cloud_d_updated or existing_doc.updated_at
+                    await db.flush()
+                    await rebuild_sections(
+                        db, existing_doc, content_md, int(existing_doc.version or 1)
+                    )
                 else:
                     # 新文档：写入本地磁盘 data/courses/{cid}/{did}/current.md 与
                     # data/courses/{cid}/{did}.md（先落盘后 commit：commit 失败只留
@@ -570,6 +643,7 @@ async def pull_cloud_data_to_local(
                     db.add(new_doc)
                     # 课程父行与文档同事务时分阶段 flush（FK 立即约束，见上方 new_bank 注）
                     await db.flush()
+                    await rebuild_sections(db, new_doc, content_md, int(new_doc.version or 1))
                 counts["documents"] += 1
 
             # 课程/文档段独立提交（v0.5.8 体检 P1）：pull 不再是一个横跨全部域的
@@ -663,7 +737,10 @@ async def pull_cloud_data_to_local(
                             existing_q.answer_raw = q.get("answer_raw", existing_q.answer_raw)
                             existing_q.difficulty = q.get("difficulty", existing_q.difficulty)
                             existing_q.explanation = q.get("explanation") or q.get("analysis", existing_q.explanation)
-                            existing_q.ai_explanation = q.get("ai_explanation", existing_q.ai_explanation)
+                            cloud_ai_exp = q.get("ai_explanation")
+                            existing_q.ai_explanation = (
+                                cloud_ai_exp if cloud_ai_exp is not None else existing_q.ai_explanation
+                            )
                             existing_q.updated_at = cloud_updated or existing_q.updated_at
                             # 内容变化 → 与 replace/update_question 同口径全量重判该题全部
                             # 作答（v0.5.8 体检 P2）：否则统计正确率与当前答案口径脱钩，
@@ -682,7 +759,9 @@ async def pull_cloud_data_to_local(
                                     if att.passed != new_passed:
                                         att.passed = new_passed
                                         att.updated_at = utcnow_iso()
-                                existing_q.ai_explanation = ""
+                                # 仅在云端未随新答案携带新 AI 解析时才清空本地旧解析
+                                if not (isinstance(cloud_ai_exp, str) and cloud_ai_exp.strip()):
+                                    existing_q.ai_explanation = ""
                         else:
                             seq = int(q.get("seq") or 0)
                             if seq in used_seqs:
@@ -701,6 +780,7 @@ async def pull_cloud_data_to_local(
                                 explanation=q.get("explanation") or q.get("analysis", ""),
                                 ai_explanation=q.get("ai_explanation", ""),
                                 created_at=q.get("created_at") or utcnow_iso(),
+                                updated_at=str(q.get("updated_at") or "") or utcnow_iso(),
                                 user_id=q.get("user_id", "local"),
                             )
                             db.add(new_q)
@@ -771,6 +851,7 @@ async def pull_cloud_data_to_local(
                                     is_doubtful=is_doubtful,
                                     is_revoked=is_revoked,
                                     created_at=a.get("created_at") or utcnow_iso(),
+                                    updated_at=str(a.get("updated_at") or "") or utcnow_iso(),
                                     user_id=a.get("user_id", "local"),
                                 )
                             )
@@ -873,25 +954,43 @@ async def pull_cloud_data_to_local(
                         mid = m.get("id")
                         if not mid:
                             continue
+                        scope_val = str(m.get("scope") or "general")[:20]
+                        topic_val = str(m.get("topic") or "")[:100]
+                        tag_val = str(m.get("tag") or "")[:100]
                         existing_m = await db.get(LearnerMisconception, mid)
+                        if existing_m is None and topic_val:
+                            existing_m = await db.scalar(
+                                select(LearnerMisconception).where(
+                                    LearnerMisconception.scope == scope_val,
+                                    LearnerMisconception.topic == topic_val,
+                                    LearnerMisconception.tag == tag_val,
+                                )
+                            )
                         if existing_m:
-                            existing_m.topic = m.get("topic", existing_m.topic)
-                            existing_m.tag = m.get("tag", existing_m.tag)
-                            existing_m.evidence = m.get("evidence", existing_m.evidence)
-                            if not (existing_m.status == "resolved" and m.get("status") == "active"):
-                                existing_m.status = m.get("status", existing_m.status)
-                            existing_m.scope = m.get("scope", existing_m.scope)
+                            if topic_val:
+                                existing_m.topic = topic_val
+                            if tag_val:
+                                existing_m.tag = tag_val
+                            incoming_ev = str(m.get("evidence") or "")
+                            if incoming_ev:
+                                existing_m.evidence = incoming_ev
+                            incoming_status = str(m.get("status") or "active")
+                            if existing_m.status != "resolved":
+                                existing_m.status = incoming_status
+                                if incoming_status == "resolved" and m.get("resolved_at"):
+                                    existing_m.resolved_at = m.get("resolved_at")
+                            existing_m.scope = scope_val
                         else:
                             new_m = LearnerMisconception(
                                 id=mid,
-                                topic=m.get("topic", ""),
-                                tag=m.get("tag", ""),
-                                evidence=m.get("evidence", ""),
-                                status=m.get("status", "active"),
+                                topic=topic_val,
+                                tag=tag_val,
+                                evidence=str(m.get("evidence") or ""),
+                                status=str(m.get("status") or "active"),
                                 resolved_at=m.get("resolved_at"),
-                                scope=m.get("scope", "general"),
-                                source_type=m.get("source_type", ""),
-                                source_id=m.get("source_id", ""),
+                                scope=scope_val,
+                                source_type=str(m.get("source_type") or "")[:20],
+                                source_id=str(m.get("source_id") or "")[:64],
                             )
                             db.add(new_m)
 
@@ -934,10 +1033,24 @@ async def execute_bi_directional_sync(
     """执行双向数据同步：先从云端拉取更新合并到本地，再将本地最新数据推向云端。"""
     logger.info("开始执行双向数据同步流程...")
     pull_res = await pull_cloud_data_to_local(server_url=server_url, server_token=server_token)
-    if not pull_res.get("success") and "未配置" in pull_res.get("message", ""):
+    if not pull_res.get("success"):
         return pull_res
 
     push_res = await push_local_data_to_server(server_url=server_url, server_token=server_token)
+    pulled_count = (
+        sum(pull_res.get("counts", {}).values())
+        if isinstance(pull_res.get("counts"), dict)
+        else 0
+    )
+    if not push_res.get("success"):
+        return {
+            "ok": False,
+            "success": False,
+            "message": f"双向同步未完成（拉取成功，推送失败: {push_res.get('message', '未知错误')}）",
+            "pulled": pull_res,
+            "pushed": push_res,
+            "pulled_count": pulled_count,
+        }
 
     now_str = utcnow_iso()
     update_relay_config(last_sync_at=now_str)
@@ -951,6 +1064,6 @@ async def execute_bi_directional_sync(
         "synced_at": now_str,
         "pulled": pull_res,
         "pushed": push_res,
-        "pulled_count": sum(pull_res.get("counts", {}).values()) if isinstance(pull_res.get("counts"), dict) else 0,
+        "pulled_count": pulled_count,
     }
 

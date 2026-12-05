@@ -7,9 +7,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Course, Document, Exercise, KnowledgePoint, Quiz
-from app.models.exercise import EXERCISE_CHOICE, EXERCISE_CODE, EXERCISE_FILL
-from app.schemas.exercise import ExerciseDraftSet, QuizOut
-from app.services.exercise import _attach_meta  # noqa: SLF001 复用内部装配
+from app.models.exercise import (
+    EXERCISE_CHOICE,
+    EXERCISE_CODE,
+    EXERCISE_FILL,
+    SELF_VERIFIED_NONE,
+)
+from app.schemas.exercise import ExerciseDraftItem, ExerciseDraftSet, QuizOut
+from app.services.exercise import (  # noqa: SLF001 复用内部装配与自验
+    _SelfFixOutput,
+    _attach_meta,
+    _selfverify_code,
+)
 from app.services.llm import create_adapter_from_settings
 from app.services.prompt import render_prompt
 from app.services.sections_text import get_section_text
@@ -60,6 +69,8 @@ async def _generate_quiz_locked(
         if kp is None or kp.document_id != document_id:
             raise LookupError("知识点不属于该章节")
         kps.append(kp)
+    if not kps:
+        raise ValueError("请至少选择一个知识点")
     course = await db.get(Course, document.course_id)
 
     # 同章旧小测连带题目与作答一并清掉（保留普通练习不受影响）。
@@ -99,22 +110,9 @@ async def _generate_quiz_locked(
         ExerciseDraftSet,
     )
 
-    # LLM 已返回：现在开启短写事务（仅清理进入时记录的旧小测，防并发生成时清场）
-    for qid in old_quiz_ids:
-        await _delete_quiz_rows(db, qid)
-    if old_quiz_ids:
-        await db.execute(Quiz.__table__.delete().where(Quiz.id.in_(old_quiz_ids)))
-
-    quiz = Quiz(
-        document_id=document_id,
-        course_id=document.course_id,
-        kp_ids=json.dumps(kp_ids, ensure_ascii=False),
-        title=f"随堂小测 · {document.title}",
-    )
-    db.add(quiz)
-    await db.flush()
-
-    saved = 0
+    # 先在内存中校验并完成代码题自验，再开启写事务删除旧小测并落库，
+    # 防止生成/校验失败时误删旧小测或在共享 Session 上残留未提交的删除操作
+    verified_items: list[tuple[ExerciseDraftItem, KnowledgePoint, int]] = []
     for item in drafts.exercises:
         if item.kind not in (EXERCISE_CHOICE, EXERCISE_FILL, EXERCISE_CODE):
             continue
@@ -124,33 +122,94 @@ async def _generate_quiz_locked(
         if not item.is_complete():
             logger.warning("skip incomplete quiz item: kind=%s title=%s", item.kind, item.title)
             continue
+
+        vflag = SELF_VERIFIED_NONE
+        if item.kind == EXERCISE_CODE and item.reference_code.strip():
+            async def _quiz_fixer(problem: str, _item=item) -> dict[str, str] | None:
+                try:
+                    fix_prompt = render_prompt(
+                        "exercise_selffix",
+                        KIND="code",
+                        TASK=_item.task[:6000],
+                        LANGUAGE=_item.resolved_language(language),
+                        REFERENCE_CODE=_item.reference_code or "（无）",
+                        EXPECTED_OUTPUT=_item.expected_output or "（无）",
+                        REFERENCE_ANSWER="（无）",
+                        PROBLEM=problem,
+                    )
+                    out = await adapter.chat_json(
+                        [{"role": "user", "content": fix_prompt}], _SelfFixOutput
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("quiz code self-fix LLM failed: %s", e)
+                    return None
+                return {
+                    "reference_code": out.reference_code,
+                    "expected_output": out.expected_output,
+                }
+
+            res = await _selfverify_code(
+                item.resolved_language(language),
+                item.reference_code,
+                item.expected_output,
+                _quiz_fixer,
+            )
+            if res is None:
+                logger.warning("quiz code item dropped by self-verify: title=%s", item.title)
+                continue
+            code2, exp2, vflag = res
+            item = item.model_copy(update={"reference_code": code2, "expected_output": exp2})
+
         # kp_index 越界时钳制到有效范围（取模会把题静默归到错误知识点，污染薄弱榜）
         if item.kp_index >= 1:
             kp_idx = min(item.kp_index, len(kps)) - 1
             if item.kp_index > len(kps):
                 logger.warning("quiz item kp_index=%d 超出知识点数 %d，已钳制", item.kp_index, len(kps))
         else:
-            kp_idx = saved % len(kps)
-        kp = kps[kp_idx]
-        db.add(
-            Exercise(
-                knowledge_point_id=kp.id,
-                document_id=document_id,
-                kind=item.kind,
-                title=item.title[:200],
-                task_md=item.task,
-                language=item.resolved_language(language) if item.kind == EXERCISE_CODE else "",
-                skeleton_code=item.skeleton_code if item.kind == EXERCISE_CODE else "",
-                expected_output=item.expected_output if item.kind == EXERCISE_CODE else "",
-                options=json.dumps(item.options, ensure_ascii=False) if item.kind == EXERCISE_CHOICE else "",
-                answer=item.stored_answer(),
-                quiz_id=quiz.id,
-            )
-        )
-        saved += 1
-    if not saved:
+            kp_idx = len(verified_items) % len(kps)
+        verified_items.append((item, kps[kp_idx], vflag))
+
+    if not verified_items:
         raise ValueError("生成的小测题不完整，请重试")
-    await db.commit()
+
+    # 校验全部通过后再开启短写事务（仅清理进入时记录的旧小测，防并发生成时清场）
+    try:
+        for qid in old_quiz_ids:
+            await _delete_quiz_rows(db, qid)
+        if old_quiz_ids:
+            await db.execute(Quiz.__table__.delete().where(Quiz.id.in_(old_quiz_ids)))
+
+        quiz = Quiz(
+            document_id=document_id,
+            course_id=document.course_id,
+            kp_ids=json.dumps(kp_ids, ensure_ascii=False),
+            title=f"随堂小测 · {document.title}",
+        )
+        db.add(quiz)
+        await db.flush()
+
+        for item, kp, vflag in verified_items:
+            db.add(
+                Exercise(
+                    knowledge_point_id=kp.id,
+                    document_id=document_id,
+                    kind=item.kind,
+                    title=item.title[:200],
+                    task_md=item.task,
+                    language=item.resolved_language(language) if item.kind == EXERCISE_CODE else "",
+                    skeleton_code=item.skeleton_code if item.kind == EXERCISE_CODE else "",
+                    expected_output=item.expected_output if item.kind == EXERCISE_CODE else "",
+                    reference_code=item.reference_code if item.kind == EXERCISE_CODE else "",
+                    options=json.dumps(item.options, ensure_ascii=False) if item.kind == EXERCISE_CHOICE else "",
+                    answer=item.stored_answer(),
+                    quiz_id=quiz.id,
+                    self_verified=vflag,
+                )
+            )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
     return quiz
 
 

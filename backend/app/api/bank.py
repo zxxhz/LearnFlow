@@ -188,7 +188,10 @@ def _format_parsed_questions(questions: list[ParsedTextQuestionItem]) -> list[di
         if not title:
             raise HTTPException(status_code=400, detail=f"第 {i} 题题干不能为空")
 
-        if q.qtype == "judge":
+        raw_qtype = (q.qtype or "").strip().lower()
+        qtype = raw_qtype if raw_qtype in ("single", "multi", "judge") else "single"
+
+        if qtype == "judge":
             opts: list[str] = []
             ans = "A" if q.answer.strip().upper() in ("A", "TRUE", "T", "对", "正确", "1", "YES", "√", "是") else "B"
             ans_raw = "正确" if ans == "A" else "错误"
@@ -200,14 +203,14 @@ def _format_parsed_questions(questions: list[ParsedTextQuestionItem]) -> list[di
             # 与文件导入同口径归一化：LLM 切题可能输出 "AC"、"A."、"B，C" 等非规范答案，
             # 不归一会导致 judge_answer 永远判错
             try:
-                ans = bank_service.normalize_answer(q.qtype, q.answer.strip(), i)
+                ans = bank_service.normalize_answer(qtype, q.answer.strip(), i)
             except BankParseError as e:
                 raise HTTPException(status_code=400, detail=f"第 {i} 题：{e}") from e
             ans_raw = ans
 
         formatted.append({
             "seq": i,
-            "qtype": q.qtype if q.qtype in ("single", "multi", "judge") else "single",
+            "qtype": qtype,
             "title": title,
             "options": opts,
             "answer": ans,

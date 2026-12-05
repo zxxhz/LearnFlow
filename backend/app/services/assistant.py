@@ -58,7 +58,7 @@ CONFIRM_TIMEOUT_SECONDS = 180
 # P3-9（v0.5.8 全量体检）：改为 Future 队列——同会话并发两条流同时请求授权时，
 # 原单值字典后者覆盖前者，被覆盖的旧流悬空到 180s 超时；队列让 resolve 按等待
 # 顺序逐个落结果
-_pending_tool_confirms: "dict[str, deque[asyncio.Future[bool]]]" = {}
+_pending_tool_confirms: "dict[str, deque[tuple[asyncio.Future[bool], str]]]" = {}
 _sandbox_allowed_conversations: set[str] = set()
 
 # 苏格拉底护栏文本：注入练习未通过 / 未作答场景（防泄题），其余场景为空（放开直答）
@@ -375,28 +375,33 @@ async def resolve_scene_scope(db: AsyncSession, scene: dict[str, Any]) -> str:
     return "general"
 
 
-def _make_confirm_callback(conv_id: str):
-    """敏感工具（run_sandbox_code）的一次性授权回调。
+def _is_tool_auto_approved(conv_id: str, tool_name: str) -> bool:
+    """仅 run_sandbox_code 允许会话级免确认（写类/破坏性工具永远需逐次确认）。"""
+    return tool_name == "run_sandbox_code" and conv_id in _sandbox_allowed_conversations
 
-    会话已授权 → 直接放行；否则注册 pending Future 等学员响应（SSE confirm 事件由
-    runner 的 tool_call 事件承载，API 层 /tool-confirm 端点落结果），超时/拒绝返回 False。
+
+def _make_confirm_callback(conv_id: str):
+    """敏感工具的授权回调。
+
+    仅 run_sandbox_code 在会话已授权时直接放行；其余敏感/破坏性工具每次均需等待学员确认。
     """
 
     async def confirm(name: str, args: dict, seq: int) -> bool:
-        if conv_id in _sandbox_allowed_conversations:
+        if _is_tool_auto_approved(conv_id, name):
             return True
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        _pending_tool_confirms.setdefault(conv_id, deque()).append(fut)
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        entry = (fut, name)
+        _pending_tool_confirms.setdefault(conv_id, deque()).append(entry)
         try:
             return await asyncio.wait_for(fut, timeout=CONFIRM_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            logger.info("沙箱授权等待超时（conv=%s seq=%s），跳过工具执行", conv_id, seq)
+            logger.info("工具授权等待超时（conv=%s tool=%s seq=%s），跳过工具执行", conv_id, name, seq)
             return False
         finally:
             q = _pending_tool_confirms.get(conv_id)
             if q is not None:
                 with suppress(ValueError):
-                    q.remove(fut)
+                    q.remove(entry)
                 if not q:
                     _pending_tool_confirms.pop(conv_id, None)
 
@@ -406,14 +411,17 @@ def _make_confirm_callback(conv_id: str):
 def resolve_tool_confirm(conv_id: str, approve: bool, remember: bool) -> bool:
     """落学员的授权决定。返回 False 表示当前没有等待中的授权请求。"""
     q = _pending_tool_confirms.get(conv_id)
-    fut = q[0] if q else None
-    if fut is None or fut.done():
+    entry = q[0] if q else None
+    if entry is None:
         return False
-    if approve and remember:
+    fut, tool_name = entry
+    if fut.done():
+        return False
+    if approve and remember and tool_name == "run_sandbox_code":
         _sandbox_allowed_conversations.add(conv_id)
     if not fut.done():
         fut.set_result(bool(approve))
-    if q and q[0] is fut:
+    if q and q[0] is entry:
         q.popleft()
         if not q:
             _pending_tool_confirms.pop(conv_id, None)
@@ -447,6 +455,7 @@ async def stream_assistant_reply(
         max_tool_steps=6,
         context={"exclude_document_id": exclude_doc, "guardrail": guardrail_mode},
         confirm_sensitive=_make_confirm_callback(conv.id),
+        is_auto_approved=lambda fn: _is_tool_auto_approved(conv.id, fn),
     )
     try:
         async for evt in agent_stream:

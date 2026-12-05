@@ -4,6 +4,6 @@
   "windows": ["main"],
   "permissions": ["core:default", "notification:default", "updater:default", "process:default"],
   "remote": {
-    "urls": ["http://127.0.0.1:8420", "http://localhost:8420"]
+    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
   }
 }

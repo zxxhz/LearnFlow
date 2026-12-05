@@ -127,17 +127,17 @@ async def get_version_info():
     repo = settings.github_repo
     in_container = _is_running_in_container()
     docker_sock = _get_docker_socket_path()
-    watchtower_url = getattr(settings, "watchtower_url", "http://watchtower:8080/v1/update")
-    watchtower_token = getattr(settings, "watchtower_token", "learnflow_update_secret")
+    watchtower_url = getattr(settings, "watchtower_url", "").strip()
+    watchtower_token = getattr(settings, "watchtower_token", "").strip()
 
     can_auto_update = False
     update_driver = "manual"
 
-    # 判断可用自动更新机制：优先安全隔离的 Watchtower 代理更新
+    # 判断可用自动更新机制：优先安全隔离的 Watchtower 代理更新（必须显式配置 URL 与 Token）
     if os.getenv("UPDATE_COMMAND"):
         can_auto_update = True
         update_driver = "command"
-    elif watchtower_token or "watchtower" in watchtower_url:
+    elif watchtower_url and watchtower_token:
         can_auto_update = True
         update_driver = "watchtower"
     elif docker_sock and (os.access(docker_sock, os.W_OK) or os.name == "nt"):
@@ -195,13 +195,11 @@ async def trigger_system_update(_: bool = Depends(require_token)):
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"执行自定义更新命令失败: {e}")
 
-    # 2. 安全隔离主力标准：通过 Docker 内网请求独立的 Watchtower HTTP API 触发容器更新
-    watchtower_url = getattr(settings, "watchtower_url", "http://watchtower:8080/v1/update")
-    watchtower_token = getattr(settings, "watchtower_token", "learnflow_update_secret")
-    if watchtower_token or "watchtower" in watchtower_url:
-        headers = {}
-        if watchtower_token:
-            headers["Authorization"] = f"Bearer {watchtower_token}"
+    # 2. 安全隔离主力标准：通过 Docker 内网请求独立的 Watchtower HTTP API 触发容器更新（须同时配置 URL 与非空 Token）
+    watchtower_url = getattr(settings, "watchtower_url", "").strip()
+    watchtower_token = getattr(settings, "watchtower_token", "").strip()
+    if watchtower_url and watchtower_token:
+        headers = {"Authorization": f"Bearer {watchtower_token}"}
         req = urllib.request.Request(watchtower_url, data=b"", headers=headers, method="POST")
 
         def _call_watchtower():

@@ -13,6 +13,7 @@ import base64
 import json
 import logging
 import time
+import urllib.parse
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -306,6 +307,7 @@ class TunnelManager:
             raise WorkerOfflineError(f"向本地节点下发请求失败: {e}") from e
 
         # 流式读取队列中的数据并 yield 出来
+        finished = False
         try:
             while True:
                 try:
@@ -313,6 +315,7 @@ class TunnelManager:
                 except asyncio.TimeoutError:
                     # 下发取消帧让本地中止任务（v0.5.3 体检 P3：本地不再继续烧 token）
                     await self._send_cancel(worker, request_id)
+                    finished = True
                     raise WorkerRequestTimeoutError(f"等待本地节点响应超时 ({timeout}s)")
 
                 if event_type == "chunk":
@@ -321,10 +324,12 @@ class TunnelManager:
                     if meta_out is not None:
                         meta_out["status_code"] = payload.get("status_code", 200)
                         meta_out["headers"] = payload.get("headers", {}) or {}
+                    finished = True
                     break
                 elif event_type == "error":
                     err_text = f"data: {{\"type\":\"error\",\"detail\":{json.dumps(str(payload))}}}\n\n"
                     yield err_text.encode("utf-8")
+                    finished = True
                     break
                 elif event_type == "start":
                     if meta_out is not None:
@@ -335,8 +340,9 @@ class TunnelManager:
         finally:
             worker.pending_requests.pop(request_id, None)
             worker.response_metadata.pop(request_id, None)
-            # 下游断连（StreamingResponse GeneratorExit）/异常时同样取消本地任务
-            await self._send_cancel(worker, request_id)
+            # 仅在下游提前断连/异常未正常结束时通知本地取消任务
+            if not finished:
+                await self._send_cancel(worker, request_id)
 
     async def dispatch_full(
         self,
@@ -396,10 +402,10 @@ async def handle_relay_websocket(websocket: WebSocket):
             for part in cookie_str.split(";"):
                 part = part.strip()
                 if part.startswith("lf_server_token="):
-                    token = part[16:]
+                    token = urllib.parse.unquote(part[16:]).strip()
                     break
                 elif part.startswith("lf_token="):
-                    token = part[9:]
+                    token = urllib.parse.unquote(part[9:]).strip()
                     break
 
         if not verify_token(token):

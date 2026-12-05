@@ -101,6 +101,22 @@ class ImportTitleLLM(BaseModel):
     title: str
 
 
+async def _read_upload_bytes(
+    f: UploadFile, name: str, max_bytes: int = MAX_FILE_BYTES, label: str = "文件"
+) -> bytes:
+    """读前先查 multipart size 快速拒绝；未知 size 时分块读取并在越限瞬间中止。"""
+    if f.size is not None and f.size > max_bytes:
+        raise HTTPException(status_code=400, detail=f"{label}过大（上限 5MB）：{name}")
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await f.read(256 * 1024):
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=400, detail=f"{label}过大（上限 5MB）：{name}")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _read_uploads(files: list[UploadFile]) -> tuple[list[str], list[str]]:
     """返回 (texts, safe_names)。校验数量/大小/扩展名。"""
     if not files:
@@ -115,13 +131,7 @@ async def _read_uploads(files: list[UploadFile]) -> tuple[list[str], list[str]]:
             raise HTTPException(
                 status_code=400, detail=f"仅支持 Markdown 文件（.md 等），收到：{name}"
             )
-        data = await f.read()
-        # C4（v0.5.10 体检）：读前先查 size 快速拒绝（UploadFile.size 来自
-        # multipart 头，越限请求不必先整体载入内存）
-        if f.size is not None and f.size > MAX_FILE_BYTES:
-            raise HTTPException(status_code=400, detail=f"文件过大（上限 5MB）：{name}")
-        if len(data) > MAX_FILE_BYTES:
-            raise HTTPException(status_code=400, detail=f"文件过大（上限 5MB）：{name}")
+        data = await _read_upload_bytes(f, name, MAX_FILE_BYTES, label="文件")
         texts.append(decode_text(data))
         names.append(name)
     return texts, names
@@ -259,9 +269,7 @@ async def import_pdf_transcribe(
         name = safe_filename(f.filename or f"document_{idx + 1}.pdf")
         if not name.lower().endswith(".pdf"):
             raise HTTPException(status_code=400, detail=f"仅支持 PDF 文件，收到：{name}")
-        data = await f.read()
-        if len(data) > MAX_FILE_BYTES:
-            raise HTTPException(status_code=400, detail=f"PDF 过大（上限 5MB）：{name}")
+        data = await _read_upload_bytes(f, name, MAX_FILE_BYTES, label="PDF")
         if not data:
             raise HTTPException(status_code=400, detail=f"PDF 文件为空：{name}")
 

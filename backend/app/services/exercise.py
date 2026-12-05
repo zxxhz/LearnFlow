@@ -287,25 +287,24 @@ async def _selfverify_math(
     ref = (reference_answer or "").strip()
     if not expected:
         return None
-    candidates = [expected] + ([ref] if ref and ref != expected else [])
-    if all(_math_expr_parseable(c) for c in candidates):
-        return expected, ref, SELF_VERIFIED_PASSED
-    if fixer is not None:
-        try:
-            fixed = await fixer(
-                f"数学答案表达式无法被 SymPy 解析或不符合安全白名单：{expected[:500]}",
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("exercise self-fix failed: %s", e)
-            fixed = None
-        if fixed:
-            f_expected = fixed.get("expected_output", "").strip() or fixed.get(
-                "reference_answer", ""
-            ).strip()
-            f_ref = fixed.get("reference_answer", "").strip()
-            if f_expected and _math_expr_parseable(f_expected):
-                return f_expected, f_ref, SELF_VERIFIED_PASSED
-    return None
+    if not _math_expr_parseable(expected):
+        if fixer is not None:
+            try:
+                fixed = await fixer(
+                    f"数学答案表达式无法被 SymPy 解析或不符合安全白名单：{expected[:500]}",
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("exercise self-fix failed: %s", e)
+                fixed = None
+            if fixed:
+                f_expected = fixed.get("expected_output", "").strip() or fixed.get(
+                    "reference_answer", ""
+                ).strip()
+                f_ref = fixed.get("reference_answer", "").strip() or ref
+                if f_expected and _math_expr_parseable(f_expected):
+                    return f_expected, f_ref, SELF_VERIFIED_PASSED
+        return None
+    return expected, ref, SELF_VERIFIED_PASSED
 
 
 async def _kp_context(db: AsyncSession, kp: KnowledgePoint) -> tuple[Document, list[str]]:
@@ -812,6 +811,7 @@ async def submit(
         )
     else:
         grade = await _grade_concept(db, exercise, content)
+        passed = grade.passed
 
         attempt = ExerciseAttempt(
             exercise_id=exercise.id,
@@ -821,7 +821,7 @@ async def submit(
             stdout="",
             stderr="",
             duration_ms=None,
-            passed=grade.passed,
+            passed=passed,
             is_doubtful=is_doubtful,
             feedback=f"（{grade.score} 分）{grade.feedback}".strip(),
         )

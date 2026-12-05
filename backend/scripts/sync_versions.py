@@ -16,7 +16,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 
-V = r"0\.\d+\.\d+"  # 现行版本号模式（只处理 X.Y.Z，避免误替换依赖版本）
+V = r"\d+\.\d+\.\d+"  # 现行版本号模式（各目标均已锚定字段名，支持 1.0.0+）
 
 
 def targets(version: str) -> list[tuple[Path, str, str, str]]:

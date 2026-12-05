@@ -55,10 +55,28 @@ export default function ServerUpdateCard({ embedded = false }: { embedded?: bool
       }, 1000);
       return () => clearTimeout(timer);
     }
-    probeServerRestartThenReload(async () => {
-      await getServerSystemVersion();
-      return true;
-    });
+    const ac = new AbortController();
+    probeServerRestartThenReload(
+      async () => {
+        const v = await getServerSystemVersion();
+        return Boolean(
+          v &&
+            !v.check_error &&
+            v.current_version !== "无法连接" &&
+            v.current_version !== "未知"
+        );
+      },
+      {
+        signal: ac.signal,
+        timeoutMs: 10 * 60_000,
+        onTimeout: () => {
+          setUpdating(false);
+          setCountdown(null);
+          showToast("❌ 服务端更新未完成，请稍后检查服务器状态");
+        },
+      }
+    );
+    return () => ac.abort();
   }, [countdown]);
 
   // 如果请求失败（例如纯本地单机且非云端中转环境），可安全降级不阻碍主界面

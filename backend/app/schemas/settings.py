@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.settings import DEFAULT_HL_COLORS
 from app.schemas.common import ORMModel
@@ -30,9 +30,9 @@ class LLMConfig(BaseModel):
 
 class Preferences(BaseModel):
     # 每章讲义篇幅预算（字）
-    chapter_length: int = 3000
+    chapter_length: int = Field(default=3000, ge=500, le=20000)
     # 每个知识点生成的闯关关卡数（1-4，PRD §5.10）
-    exercises_per_kp: int = 3
+    exercises_per_kp: int = Field(default=3, ge=1, le=4)
     # 划线高亮四色（hex），缺失/非法项回落默认
     highlight_colors: dict[str, str] = dict(DEFAULT_HL_COLORS)
     # 生成章节时是否自动划重点（默认关闭，倡导自主阅读并在章末对比）
@@ -40,9 +40,9 @@ class Preferences(BaseModel):
     # ADHD 阅读辅助模式：off | a | b
     adhd_mode: Literal["off", "a", "b"] = "off"
     # 课程阅读器字号（px，默认 16，范围 12-28）
-    course_font_size: int = 16
+    course_font_size: int = Field(default=16, ge=12, le=28)
     # 题库刷题页字号（px，默认 15，范围 12-28）
-    drill_font_size: int = 15
+    drill_font_size: int = Field(default=15, ge=12, le=28)
 
     @field_validator("highlight_colors", mode="before")
     @classmethod

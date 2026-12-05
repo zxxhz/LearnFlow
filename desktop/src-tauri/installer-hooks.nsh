@@ -6,7 +6,7 @@
 !macro NSIS_HOOK_PREINSTALL
   nsExec::Exec 'taskkill /F /T /IM learnflow-desktop.exe'
   Pop $0
-  nsExec::Exec 'taskkill /F /T /IM LearnFlow.exe'
+  nsExec::Exec 'taskkill /F /IM LearnFlow.exe'
   Pop $0
   nsExec::Exec 'taskkill /F /T /IM learnflow-backend.exe'
   Pop $0
@@ -22,7 +22,7 @@
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::Exec 'taskkill /F /T /IM learnflow-desktop.exe'
   Pop $0
-  nsExec::Exec 'taskkill /F /T /IM LearnFlow.exe'
+  nsExec::Exec 'taskkill /F /IM LearnFlow.exe'
   Pop $0
   nsExec::Exec 'taskkill /F /T /IM learnflow-backend.exe'
   Pop $0

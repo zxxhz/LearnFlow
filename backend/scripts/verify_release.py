@@ -35,15 +35,14 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
-    """git 只读调用：openssl 后端证书链失败（部分环境缺 CA 包）时回落 schannel
-    （走 Windows 系统证书库，与凭据管理器同源），再失败回落关闭校验的最后兜底
-    （仅用于 ls-remote 只读探测，不做任何写操作）。"""
+def run_git(args: list[str], allow_insecure: bool = False) -> subprocess.CompletedProcess[str]:
+    """git 只读调用：openssl 后端证书链失败时回落 schannel；仅在显式 --insecure 时允许跳过 TLS 校验。"""
     attempts: list[list[str]] = [
         ["git", *args],
         ["git", "-c", "http.sslbackend=schannel", *args],
-        ["git", "-c", "http.sslVerify=false", *args],
     ]
+    if allow_insecure:
+        attempts.append(["git", "-c", "http.sslVerify=false", *args])
     last: subprocess.CompletedProcess[str] | None = None
     for cmd in attempts:
         last = subprocess.run(
@@ -60,6 +59,7 @@ def main() -> int:
     ap.add_argument("version")
     ap.add_argument("--local", action="store_true")
     ap.add_argument("--latest", default="")
+    ap.add_argument("--insecure", action="store_true", help="允许回落 http.sslVerify=false（仅限调试受限网络）")
     args = ap.parse_args()
 
     version = args.version.strip()
@@ -94,7 +94,10 @@ def main() -> int:
 
     if not args.local:
         # 远程标签
-        ls = run_git(["-c", "http.sslbackend=openssl", "ls-remote", "--tags", f"https://github.com/{OWNER}/{REPO_NAME}.git", f"refs/tags/{tag}"])
+        ls = run_git(
+            ["-c", "http.sslbackend=openssl", "ls-remote", "--tags", f"https://github.com/{OWNER}/{REPO_NAME}.git", f"refs/tags/{tag}"],
+            allow_insecure=args.insecure,
+        )
         tag_ok = (ls.returncode == 0 and bool(ls.stdout.strip()))
         if not tag_ok:
             try:

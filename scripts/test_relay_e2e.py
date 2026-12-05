@@ -10,7 +10,9 @@
 import asyncio
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 # 添加 backend 和项目根目录到 Python 路径
@@ -27,13 +29,19 @@ from server.tunnel import tunnel_manager
 
 
 async def run_all_tests():
+    test_db_dir = Path(tempfile.mkdtemp(prefix="lf_relay_e2e_"))
+    try:
+        await _run_all_tests_impl(test_db_dir)
+    finally:
+        shutil.rmtree(test_db_dir, ignore_errors=True)
+
+
+async def _run_all_tests_impl(test_db_dir: Path):
     print("=" * 60)
     print("🚀 开始 LearnFlow 自建中转系统端到端全链路自动化集成测试")
     print("=" * 60)
 
     # 1. 测试服务端数据库初始化
-    test_db_dir = WORKSPACE_ROOT / "server" / "data_test_e2e"
-    test_db_dir.mkdir(parents=True, exist_ok=True)
     relay_db.db_path = test_db_dir / "relay_test.db"
     await relay_db.init_db()
     print("✅ 1. 云端 SQLite 数据库初始化通过: ", relay_db.db_path)
@@ -236,13 +244,6 @@ async def run_all_tests():
     token = get_access_token()
     assert token is not None and len(token) > 0
     print("✅ 8. 本地原始访问令牌与局域网访问功能完全保留: Token =", token[:4] + "****")
-
-    # 清理测试数据库
-    try:
-        import shutil
-        shutil.rmtree(test_db_dir, ignore_errors=True)
-    except Exception:
-        pass
 
     print("=" * 60)
     print("🎉 端到端集成测试全流程 100% 验证成功！所有功能均已就绪。")

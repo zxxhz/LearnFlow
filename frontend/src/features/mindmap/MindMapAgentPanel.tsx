@@ -218,7 +218,10 @@ export default function MindMapAgentPanel({
         ctrl.signal
       );
     } catch (err: any) {
-      if (err.name !== "AbortError") {
+      if (err.name === "AbortError") {
+        flusher.cancel();
+      } else {
+        flusher.flushNow();
         setMessages((prev) => [
           ...prev,
           {
@@ -245,9 +248,11 @@ export default function MindMapAgentPanel({
           ]);
         }
       }
-      setLoading(false);
-      setStreamingText("");
-      setCurrentActions([]);
+      if (!ctrl.signal.aborted) {
+        setLoading(false);
+        setStreamingText("");
+        setCurrentActions([]);
+      }
     }
   };
 

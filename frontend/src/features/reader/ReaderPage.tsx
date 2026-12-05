@@ -205,7 +205,7 @@ export default function ReaderPage() {
   const [regenAutoHighlight, setRegenAutoHighlight] = useState(false);
   const [regenMsg, setRegenMsg] = useState("");
   const [reviseTarget, setReviseTarget] = useState<{ sectionId: string; raw: string } | null>(null);
-  const [runningSection, setRunningSection] = useState<string | null>(null);
+  const [runningSections, setRunningSections] = useState<Record<string, boolean>>({});
   // 每个代码块各自的最近一次运行错误：共用单值会让并发运行的失败信息互相吞掉，
   // 且运行结束后 runningSection 已清空，错误将永远无法显示
   const [runErrors, setRunErrors] = useState<Record<string, string>>({});
@@ -242,7 +242,7 @@ export default function ReaderPage() {
   // 否则先完成者把后者的运行态与错误提示全部清掉
   const onRunCode = async (sectionId: string, lang: string, code: string) => {
     if (!documentId) return;
-    setRunningSection(sectionId);
+    setRunningSections((prev) => ({ ...prev, [sectionId]: true }));
     setRunErrors((prev) => ({ ...prev, [sectionId]: "" }));
     try {
       await api.executions.run({
@@ -255,7 +255,12 @@ export default function ReaderPage() {
     } catch (e) {
       setRunErrors((prev) => ({ ...prev, [sectionId]: (e as Error).message }));
     } finally {
-      setRunningSection((cur) => (cur === sectionId ? null : cur));
+      setRunningSections((prev) => {
+        if (!prev[sectionId]) return prev;
+        const next = { ...prev };
+        delete next[sectionId];
+        return next;
+      });
     }
   };
 
@@ -676,7 +681,7 @@ export default function ReaderPage() {
     setReAnchoring(null);
     setRegenMsg("");
     setRunErrors({});
-    setRunningSection(null);
+    setRunningSections({});
     // 修订弹窗带着上一章的 sectionId/raw 跨章存活会提交必失败；进度订阅闭包里
     // 的 documentId 是旧章，不中断会误清新章的 regenMsg
     setReviseTarget(null);
@@ -1026,7 +1031,7 @@ export default function ReaderPage() {
                   onOpenAnnotation={(a) => openAnnotation(a)}
                   flashSectionId={flashSection}
                   execution={sid ? execBySection.get(sid) ?? null : null}
-                  running={runningSection === sid}
+                  running={Boolean(sid && runningSections[sid])}
                   runError={(sid && runErrors[sid]) || ""}
                   onRun={onRunCode}
                   adhdMode={adhdMode}
@@ -1305,7 +1310,7 @@ export default function ReaderPage() {
                 });
               }
               queryClient.invalidateQueries({ queryKey: ["exercises", documentId] });
-              queryClient.invalidateQueries({ queryKey: ["wrongbook"] });
+              queryClient.invalidateQueries({ queryKey: ["exercises-wrongbook"] });
             } catch (e) {
               showToast(`❌ ${(e as Error)?.message || "重新生成练习失败"}`);
             }

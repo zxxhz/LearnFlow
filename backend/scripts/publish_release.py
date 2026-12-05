@@ -15,6 +15,7 @@ stdout 打 RELEASE_URL=<html_url> 供工作流解析；--dry-run 只做凭据/�
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import subprocess
@@ -40,10 +41,16 @@ OWNER, REPO_NAME = "zxxhz", "LearnFlow"
 _RELEASE_ID_RE = __import__("re").compile(r"/releases/(\d+)/assets")
 
 
-def run(cmd: list[str], cwd: Path | None = None, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+def run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    input_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, **extra_env} if extra_env else None
     return subprocess.run(
         cmd, cwd=cwd or REPO, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        input=input_text,
+        input=input_text, env=env,
     )
 
 
@@ -243,7 +250,14 @@ def main() -> int:
         return 1
 
     pat = get_pat()
-    auth_url = f"https://{pat}@github.com/{OWNER}/{REPO_NAME}.git"
+    remote_url = f"https://github.com/{OWNER}/{REPO_NAME}.git"
+    basic_auth = base64.b64encode(f"x-access-token:{pat}".encode("utf-8")).decode("ascii")
+    git_auth_env = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic_auth}",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
     headers = {"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json"}
 
     # 查询远程 Release 是否已存在
@@ -297,21 +311,21 @@ def main() -> int:
         else:
             print(f"  ℹ️ 本地标签已就绪：{tag}")
 
-        # 尝试推送代码与标签，先直连，失败回落
+        # 尝试推送代码与标签，先直连，失败回落（凭据经 GIT_CONFIG_* 环境变量注入，不入命令行）
         push_ok = False
         for push_cmd in [
-            ["git", "-c", "http.sslbackend=schannel", "push", auth_url, "main", "--tags"],
-            ["git", "-c", "http.sslbackend=openssl", "push", auth_url, "main", "--tags"],
-            ["git", "-c", "http.sslbackend=openssl", "-c", f"http.proxy={proxy_url}", "push", auth_url, "main", "--tags"],
+            ["git", "-c", "http.sslbackend=schannel", "push", remote_url, "main", "--tags"],
+            ["git", "-c", "http.sslbackend=openssl", "push", remote_url, "main", "--tags"],
+            ["git", "-c", "http.sslbackend=openssl", "-c", f"http.proxy={proxy_url}", "push", remote_url, "main", "--tags"],
         ]:
-            p = run(push_cmd)
+            p = run(push_cmd, extra_env=git_auth_env)
             if p.returncode == 0 or "Everything up-to-date" in p.stdout or "Everything up-to-date" in p.stderr:
                 push_ok = True
                 break
         if not push_ok:
             # B2（v0.5.10 体检）：回落判定同时校验 main 与 tag——旧逻辑只查 tag，
             # main 非 fast-forward 被拒时误报「已推送」，造成 tag 已发而 main 缺提交
-            chk = run(["git", "ls-remote", auth_url, f"refs/tags/{tag}", "refs/heads/main"])
+            chk = run(["git", "ls-remote", remote_url, f"refs/tags/{tag}", "refs/heads/main"], extra_env=git_auth_env)
             if chk.returncode == 0:
                 out = chk.stdout
                 tag_ok = f"refs/tags/{tag}" in out

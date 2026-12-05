@@ -15,7 +15,10 @@
 6. 若通过 Query 携带合法 Token 访问网页，自动植入 Cookie 便于后续无缝通行。
 """
 import secrets
+import threading
+import time
 import urllib.parse
+from collections import deque
 from typing import Optional
 
 from fastapi import HTTPException, Request, status
@@ -221,16 +224,17 @@ def render_token_entry_html(title: str = "访问鉴权 · LearnFlow 云端中转
             errBox.style.display = 'none';
             var btn = e.target.querySelector('button');
             if (btn) {{ btn.disabled = true; btn.textContent = '正在验证...'; }}
-            // P1-2：不再把 Token 放进 URL query（query 会落入浏览器历史与服务端
-            // 访问日志）。经 /auth/verify 携 header 校验，成功后由服务端 Set-Cookie
-            // 覆盖（A3：JS 无法覆盖 query 兼容路径留下的 HttpOnly 旧 Cookie），
-            // 前端补写 localStorage 后重载
+            // P1-2：不再把 Token 放进 URL query；经 /auth/verify 携 header 校验，
+            // 成功后由服务端下发 HttpOnly Cookie，不再把长期密钥写入 localStorage
             fetch('/auth/verify', {{ method: 'POST', headers: {{ 'x-server-token': token }} }})
                 .then(function (resp) {{
+                    if (resp.status === 429) {{
+                        throw new Error('尝试次数过多，请稍后再试');
+                    }}
                     if (!resp.ok) {{
                         throw new Error(resp.status === 401 ? '访问令牌错误或已失效' : '服务端返回 HTTP ' + resp.status);
                     }}
-                    try {{ localStorage.setItem("lf_access_token", token); }} catch (err) {{}}
+                    try {{ localStorage.removeItem("lf_access_token"); }} catch (err) {{}}
                     window.location.reload();
                 }})
                 .catch(function (err) {{
@@ -296,9 +300,60 @@ def verify_token(token: str) -> bool:
         return True
     if not token or not configured_token:
         return False
-    if not token.isascii():
+    if not token.isascii() or not configured_token.isascii():
         return False
     return secrets.compare_digest(token, configured_token)
+
+
+class AuthFailureRateLimiter:
+    """按客户端 IP 限制鉴权失败次数，防止公网口令暴力枚举。"""
+
+    def __init__(self, max_failures: int = 10, window_seconds: float = 60.0):
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self._failures: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, q: deque[float], now: float) -> None:
+        cutoff = now - self.window_seconds
+        while q and q[0] < cutoff:
+            q.popleft()
+
+    def is_blocked(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            q = self._failures.get(client_ip)
+            if not q:
+                return False
+            self._prune(q, now)
+            if not q:
+                self._failures.pop(client_ip, None)
+                return False
+            return len(q) >= self.max_failures
+
+    def record_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) >= 4096 and client_ip not in self._failures:
+                oldest_ip = next(iter(self._failures))
+                self._failures.pop(oldest_ip, None)
+            q = self._failures.setdefault(client_ip, deque())
+            self._prune(q, now)
+            q.append(now)
+
+    def reset(self, client_ip: str) -> None:
+        with self._lock:
+            self._failures.pop(client_ip, None)
+
+
+auth_rate_limiter = AuthFailureRateLimiter()
+
+
+def extract_client_ip(scope: Scope) -> str:
+    client = scope.get("client")
+    if isinstance(client, (tuple, list)) and client:
+        return str(client[0] or "unknown")
+    return "unknown"
 
 
 class RelayAuthMiddleware:
@@ -347,12 +402,24 @@ class RelayAuthMiddleware:
             return
 
         # 5. HTTP 请求鉴权判断
+        client_ip = extract_client_ip(scope)
+        if path == "/auth/verify" and auth_rate_limiter.is_blocked(client_ip):
+            resp = JSONResponse(
+                status_code=429,
+                content={"detail": "验证失败次数过多，请 60 秒后重试", "authenticated": False},
+                headers={"Retry-After": "60"},
+            )
+            await resp(scope, receive, send)
+            return
+
         is_html_req = not path.startswith("/api/") and any(
             k.lower() == b"accept" and b"text/html" in v.lower()
             for k, v in scope.get("headers", [])
         )
 
         if not is_valid:
+            if path == "/auth/verify":
+                auth_rate_limiter.record_failure(client_ip)
             error_reason = "访问令牌错误或已失效" if token else "请提供访问令牌"
             if is_html_req:
                 resp = HTMLResponse(
@@ -377,6 +444,9 @@ class RelayAuthMiddleware:
                 )
             await resp(scope, receive, send)
             return
+
+        if path == "/auth/verify":
+            auth_rate_limiter.reset(client_ip)
 
         # 6. 若通过 Query 携带有效 Token 访问页面，自动植入 Cookie
         if source == "query" and is_html_req:

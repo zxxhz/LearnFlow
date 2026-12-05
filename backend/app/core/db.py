@@ -141,15 +141,72 @@ async def _revoke_misclick_double_submissions(conn) -> None:
 
 
 async def init_db() -> None:
+    from sqlalchemy import text
+
     from app.models import Base  # noqa: F401  确保全部模型已注册
 
     # 打包版数据目录可能不存在（APP_DATA_DIR 指向全新应用数据目录）
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+    # v0.4.0 移除费曼/复习模块的老库清理：必须在轻量迁移与新建索引之前执行，
+    # 否则 conversations 重建会覆盖 migrations/唯一索引刚添加的 context_type/context_id 及索引。
+    # 须在 foreign_keys=OFF 的独立连接上做：feynman 对话连带消息先删 → DROP 三张表；
+    # conversations 里指向已删表的 feynman_session_id 列受 FK 约束无法 DROP COLUMN，
+    # 按 SQLite 流程重建表。新库没有这些表/列，全部幂等跳过。
+    # 注意：PRAGMA 是连接级状态，该连接归还连接池前必须恢复 foreign_keys=ON，
+    # 否则池内这条连接在进程生命周期内永久失去外键约束（迁移中途抛错也不能漏）。
+    async with engine.connect() as legacy:
+        await legacy.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        try:
+            tables = {
+                r[0] for r in (
+                    await legacy.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+                )
+            }
+            has_session_col = False
+            if "conversations" in tables:
+                cols = [r[1] for r in (await legacy.execute(text("PRAGMA table_info(conversations)")))]
+                has_session_col = "feynman_session_id" in cols
+                if has_session_col:
+                    await legacy.execute(text(
+                        "DELETE FROM messages WHERE conversation_id IN "
+                        "(SELECT id FROM conversations WHERE kind = 'feynman')"
+                    ))
+                    await legacy.execute(text("DELETE FROM conversations WHERE kind = 'feynman'"))
+            for t in ("review_logs", "review_cards", "feynman_sessions"):
+                if t in tables:
+                    await legacy.execute(text(f"DROP TABLE {t}"))
+            if has_session_col:
+                await legacy.execute(text(
+                    "CREATE TABLE conversations_new ("
+                    "id VARCHAR(32) NOT NULL PRIMARY KEY, "
+                    "user_id VARCHAR(32), "
+                    "kind VARCHAR(20), "
+                    "annotation_id VARCHAR(32) REFERENCES annotations(id), "
+                    "created_at VARCHAR(40))"
+                ))
+                await legacy.execute(text(
+                    "INSERT INTO conversations_new (id, user_id, kind, annotation_id, created_at) "
+                    "SELECT id, user_id, kind, annotation_id, created_at FROM conversations"
+                ))
+                await legacy.execute(text("DROP TABLE conversations"))
+                await legacy.execute(text("ALTER TABLE conversations_new RENAME TO conversations"))
+                await legacy.execute(text(
+                    "CREATE INDEX ix_conversations_user_id ON conversations (user_id)"
+                ))
+                await legacy.execute(text(
+                    "CREATE INDEX ix_conversations_annotation_id ON conversations (annotation_id)"
+                ))
+            await legacy.commit()
+        finally:
+            # 归还连接池前恢复外键约束（即使迁移中途抛错），避免污染池内连接
+            await legacy.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+    async with engine.begin() as conn:
         # 轻量迁移：create_all 不给已存在的表加列（SQLite 无 ADD COLUMN IF NOT EXISTS）。
         # 只追加、不改动历史条目；老库重放时列已存在会报错，按幂等忽略。
-        from sqlalchemy import text
 
         migrations = [
             # v0.1.6 文档来源
@@ -315,59 +372,6 @@ async def init_db() -> None:
 
         # v0.5.5 一次性数据修复：撤回历史误触重答流水（marker 门控，幂等）
         await _revoke_misclick_double_submissions(conn)
-
-    # v0.4.0 移除费曼/复习模块的老库清理。须在 foreign_keys=OFF 的独立连接上做：
-    # feynman 对话连带消息先删 → DROP 三张表；conversations 里指向已删表的
-    # feynman_session_id 列受 FK 约束无法 DROP COLUMN，按 SQLite 流程重建表。
-    # 新库没有这些表/列，全部幂等跳过。
-    # 注意：PRAGMA 是连接级状态，该连接归还连接池前必须恢复 foreign_keys=ON，
-    # 否则池内这条连接在进程生命周期内永久失去外键约束（迁移中途抛错也不能漏）。
-    async with engine.connect() as legacy:
-        await legacy.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        try:
-            tables = {
-                r[0] for r in (
-                    await legacy.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
-                )
-            }
-            has_session_col = False
-            if "conversations" in tables:
-                cols = [r[1] for r in (await legacy.execute(text("PRAGMA table_info(conversations)")))]
-                has_session_col = "feynman_session_id" in cols
-                if has_session_col:
-                    await legacy.execute(text(
-                        "DELETE FROM messages WHERE conversation_id IN "
-                        "(SELECT id FROM conversations WHERE kind = 'feynman')"
-                    ))
-                    await legacy.execute(text("DELETE FROM conversations WHERE kind = 'feynman'"))
-            for t in ("review_logs", "review_cards", "feynman_sessions"):
-                if t in tables:
-                    await legacy.execute(text(f"DROP TABLE {t}"))
-            if has_session_col:
-                await legacy.execute(text(
-                    "CREATE TABLE conversations_new ("
-                    "id VARCHAR(32) NOT NULL PRIMARY KEY, "
-                    "user_id VARCHAR(32), "
-                    "kind VARCHAR(20), "
-                    "annotation_id VARCHAR(32) REFERENCES annotations(id), "
-                    "created_at VARCHAR(40))"
-                ))
-                await legacy.execute(text(
-                    "INSERT INTO conversations_new (id, user_id, kind, annotation_id, created_at) "
-                    "SELECT id, user_id, kind, annotation_id, created_at FROM conversations"
-                ))
-                await legacy.execute(text("DROP TABLE conversations"))
-                await legacy.execute(text("ALTER TABLE conversations_new RENAME TO conversations"))
-                await legacy.execute(text(
-                    "CREATE INDEX ix_conversations_user_id ON conversations (user_id)"
-                ))
-                await legacy.execute(text(
-                    "CREATE INDEX ix_conversations_annotation_id ON conversations (annotation_id)"
-                ))
-            await legacy.commit()
-        finally:
-            # 归还连接池前恢复外键约束（即使迁移中途抛错），避免污染池内连接
-            await legacy.exec_driver_sql("PRAGMA foreign_keys=ON")
 
     # 数据保留裁剪：仅裁运行痕迹类大表（代码执行记录 / LLM 用量），messages、
     # 作答记录等用户内容一律不动。created_at 为 UTC ISO 字符串，字典序即时间序。

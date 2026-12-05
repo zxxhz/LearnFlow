@@ -203,5 +203,7 @@ class BankRoundOut(BaseModel):
 
 class BankAttemptRequest(BaseModel):
     question_id: str
-    content: list[str] = Field(default_factory=list)  # 提交字母，多选 ["A","C"]
+    content: list[Annotated[str, StringConstraints(max_length=16)]] = Field(
+        default_factory=list, max_length=8
+    )  # 提交字母，多选 ["A","C"]
     is_doubtful: bool = False

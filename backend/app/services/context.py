@@ -78,10 +78,9 @@ async def build_annotation_messages(
             select(Message)
             .where(Message.conversation_id == conversation.id)
             .order_by(Message.created_at.desc())
+            .limit(30)
         )
-        .limit(30)
-        .all()
-    )
+    ).all()
     # 超长对话只带最近 30 条（15 轮）；倒序取最新 30 条后正序回排，保证最新提问在上下文末尾。
     # v0.5.8 体检 P2：逐条裁剪——划线可来自拍照 OCR/第三方导入材料（可携带注入文本），
     # 不裁剪的长历史最坏 30×8000 字符 ≈ 24 万字符

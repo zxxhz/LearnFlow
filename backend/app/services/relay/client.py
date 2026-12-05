@@ -25,6 +25,15 @@ from app.services.relay.worker import handle_relay_request
 logger = logging.getLogger(__name__)
 
 
+def _mask_token(token: str) -> str:
+    """脱敏中转令牌：前端展示状态用，绝不回传明文。"""
+    if not token:
+        return ""
+    if len(token) > 6:
+        return token[:2] + "****" + token[-2:]
+    return "****"
+
+
 class RelayClient:
     """管理与云端中转服务器的持久 WebSocket 连接。"""
 
@@ -47,8 +56,10 @@ class RelayClient:
             "enabled": cfg.enabled,
             "status": self.status,
             "server_url": cfg.server_url,
-            "server_token": cfg.server_token,
-            "token": cfg.server_token,  # 前端别名
+            "server_token": "",
+            "token": "",  # 前端别名（脱敏：永不回传明文令牌）
+            "has_server_token": bool(cfg.server_token),
+            "server_token_masked": _mask_token(cfg.server_token),
             "auto_sync": cfg.auto_sync,
             "ai_mode": cfg.ai_mode,
             "actual_ai_mode": cfg.ai_mode,

@@ -244,7 +244,11 @@ export default function BankQuestionCard({
         setAiError(`网络或服务异常：${(e as Error).message}`);
       }
     } finally {
-      // 服务端干净关流但没发 done/error 事件时不能永久卡在思考态
+      // 服务端干净关流但没发 done/error 事件时不能永久卡在思考/流式态
+      if (!ctrl.signal.aborted) {
+        flusher.flushNow();
+        setAiStreaming(false);
+      }
       setAiThinking(false);
     }
   }
@@ -256,15 +260,17 @@ export default function BankQuestionCard({
           {TYPE_LABEL[curQuestion.qtype] ?? curQuestion.qtype}
         </Badge>
         {curQuestion.difficulty && <span>难度：{curQuestion.difficulty}</span>}
-        <button
-          type="button"
-          onClick={() => setEditModalOpen(true)}
-          className="text-gray-400 hover:text-brand-600 dark:hover:text-brand-400 transition text-[11px] flex items-center gap-0.5 ml-1"
-          title="题目/答案有误？点击修改"
-        >
-          <span>✏️</span>
-          <span>纠错</span>
-        </button>
+        {result && (
+          <button
+            type="button"
+            onClick={() => setEditModalOpen(true)}
+            className="text-gray-400 hover:text-brand-600 dark:hover:text-brand-400 transition text-[11px] flex items-center gap-0.5 ml-1"
+            title="题目/答案有误？点击修改"
+          >
+            <span>✏️</span>
+            <span>纠错</span>
+          </button>
+        )}
         {onAskAssistant && (
           <button
             type="button"

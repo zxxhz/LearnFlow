@@ -15,11 +15,16 @@ export default function CourseAskPanel({ courseId }: { courseId: string }) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const abortRef = useRef<(() => void) | null>(null);
+  const flusherRef = useRef<ReturnType<typeof createStreamFlusher> | null>(null);
 
-  // 卸载或切换课程时中断进行中的问答流
+  // 卸载或切换课程时中断进行中的问答流并取消未触发的 flusher 定时器
   useEffect(() => {
     return () => {
+      flusherRef.current?.cancel();
+      flusherRef.current = null;
       abortRef.current?.();
+      abortRef.current = null;
+      setBusy(false);
     };
   }, [courseId]);
 
@@ -31,6 +36,7 @@ export default function CourseAskPanel({ courseId }: { courseId: string }) {
     setBusy(true);
 
     let acc = "";
+    flusherRef.current?.cancel();
     const flusher = createStreamFlusher((text) => {
       setTurns((t) => {
         const copy = [...t];
@@ -38,6 +44,7 @@ export default function CourseAskPanel({ courseId }: { courseId: string }) {
         return copy;
       });
     }, 120);
+    flusherRef.current = flusher;
 
     const append = (delta: string) => {
       acc += delta;
@@ -46,6 +53,7 @@ export default function CourseAskPanel({ courseId }: { courseId: string }) {
 
     const finish = (err?: string) => {
       flusher.flushNow();
+      if (flusherRef.current === flusher) flusherRef.current = null;
       setBusy(false);
       if (err) {
         setTurns((t) => {
@@ -101,7 +109,10 @@ export default function CourseAskPanel({ courseId }: { courseId: string }) {
             type="button"
             variant="secondary"
             onClick={() => {
+              flusherRef.current?.cancel();
+              flusherRef.current = null;
               abortRef.current?.();
+              abortRef.current = null;
               setBusy(false);
             }}
           >

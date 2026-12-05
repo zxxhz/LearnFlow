@@ -233,6 +233,18 @@ export async function downloadFile(path: string): Promise<void> {
   await saveBlobAs(blob, name);
 }
 
+export class ApiError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+function isHttpStatus(err: unknown, code: number): boolean {
+  if (err instanceof ApiError) return err.status === code;
+  return err instanceof Error && err.message.includes(String(code));
+}
+
 async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const isForm = typeof FormData !== "undefined" && opts.body instanceof FormData;
   const token = getAccessToken();
@@ -262,7 +274,7 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
       // 令牌失效（如局域网令牌被轮换）：清缓存并广播，AuthGate 引导用户粘贴新令牌
       notifyAuthExpired();
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
   if (res.status === 204) return undefined as T;
   const data = (await res.json()) as T;
@@ -291,10 +303,13 @@ export async function getRelayConfig(): Promise<RelayConfig> {
 }
 
 export async function updateRelayConfig(config: Partial<RelayConfig>): Promise<RelayConfig> {
-  const payload = {
-    ...config,
-    server_token: config.token ?? (config as any).server_token,
-  };
+  const rawToken = config.token ?? (config as { server_token?: string }).server_token;
+  const payload: Record<string, unknown> = { ...config };
+  delete payload.token;
+  delete payload.server_token;
+  if (rawToken !== undefined && rawToken !== "") {
+    payload.server_token = rawToken;
+  }
   return request<RelayConfig>("/relay/config", {
     method: "POST",
     ...jsonBody(payload),
@@ -303,15 +318,17 @@ export async function updateRelayConfig(config: Partial<RelayConfig>): Promise<R
 
 export async function testRelayConnection(
   serverUrl: string,
-  token: string
+  token?: string
 ): Promise<{ ok: boolean; message: string; latency_ms?: number }> {
+  const payload: Record<string, unknown> = { server_url: serverUrl };
+  const trimmedToken = token?.trim();
+  if (trimmedToken) {
+    payload.server_token = trimmedToken;
+    payload.token = trimmedToken;
+  }
   return request<{ ok: boolean; message: string; latency_ms?: number }>("/relay/test-connection", {
     method: "POST",
-    ...jsonBody({
-      server_url: serverUrl,
-      server_token: token,
-      token,
-    }),
+    ...jsonBody(payload),
   });
 }
 
@@ -332,8 +349,8 @@ export async function pullRelayData(): Promise<RelaySyncResult> {
 export async function pushRelayData(): Promise<RelaySyncResult> {
   try {
     return await request<RelaySyncResult>("/relay/sync/push", { method: "POST" });
-  } catch (err: any) {
-    if (err.message?.includes("404")) {
+  } catch (err: unknown) {
+    if (isHttpStatus(err, 404)) {
       return await triggerRelaySync();
     }
     throw err;
@@ -343,8 +360,8 @@ export async function pushRelayData(): Promise<RelaySyncResult> {
 export async function syncBothRelayData(): Promise<RelaySyncResult> {
   try {
     return await request<RelaySyncResult>("/relay/sync/both", { method: "POST" });
-  } catch (err: any) {
-    if (err.message?.includes("404")) {
+  } catch (err: unknown) {
+    if (isHttpStatus(err, 404)) {
       return await triggerRelaySync();
     }
     throw err;
@@ -354,8 +371,8 @@ export async function syncBothRelayData(): Promise<RelaySyncResult> {
 export async function getRelayAiMode(): Promise<RelayAiModeResult> {
   try {
     return await request<RelayAiModeResult>("/relay/ai-mode");
-  } catch (err: any) {
-    if (err.message?.includes("404")) {
+  } catch (err: unknown) {
+    if (isHttpStatus(err, 404)) {
       const cfg = await getRelayConfig();
       return {
         ok: true,
@@ -373,14 +390,14 @@ export async function setRelayAiMode(mode: RelayAiMode): Promise<RelayAiModeResu
       method: "POST",
       ...jsonBody({ ai_mode: mode }),
     });
-  } catch (err: any) {
-    if (err.message?.includes("405")) {
+  } catch (err: unknown) {
+    if (isHttpStatus(err, 405)) {
       return await request<RelayAiModeResult>("/relay/ai-mode", {
         method: "PUT",
         ...jsonBody({ ai_mode: mode }),
       });
     }
-    if (err.message?.includes("404")) {
+    if (isHttpStatus(err, 404)) {
       const updated = await updateRelayConfig({ ai_mode: mode });
       return {
         ok: true,

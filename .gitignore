@@ -66,3 +66,7 @@ frontend/vite.config.e2e.ts
 # 运行时验证脚本临时设备目录
 backend/treg_*/
 backend/treg2_*/
+
+# 误入嵌套路径的测试数据库与临时编辑标记文件
+server/server/
+.tmp-*

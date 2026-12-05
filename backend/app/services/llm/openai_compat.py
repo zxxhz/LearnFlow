@@ -111,6 +111,7 @@ class OpenAICompatAdapter(LLMAdapter):
         max_tokens: int | None = None,
         json_mode: bool = False,
         temperature: float | None = None,
+        tools: list[dict] | None = None,
     ):
         messages = self._normalize_messages(messages)
         kwargs: dict = {
@@ -123,10 +124,12 @@ class OpenAICompatAdapter(LLMAdapter):
             kwargs["temperature"] = temperature
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if tools:
+            kwargs["tools"] = tools
 
         try:
             if stream:
-                return self._stream(kwargs, allow_json_fallback=json_mode)
+                return self._stream(kwargs)
             t0 = time.perf_counter()
             resp = await self.client.chat.completions.create(**kwargs)
             self._record(getattr(resp, "usage", None), int((time.perf_counter() - t0) * 1000))
@@ -187,10 +190,8 @@ class OpenAICompatAdapter(LLMAdapter):
             raise translate_openai_error(e) from e
 
 
-    async def _stream(
-        self, kwargs: dict, *, allow_json_fallback: bool = False
-    ) -> AsyncIterator[str]:
-        # 尽力请求用量：兼容端点会在末块带 usage；拒绝该参数的由 chat 层降级重试
+    async def _stream(self, kwargs: dict) -> AsyncIterator[str]:
+        # 尽力请求用量：兼容端点会在末块带 usage；拒绝该参数的由 BadRequestError 分支降级重试
         t0 = time.perf_counter()
         try:
             stream = await self.client.chat.completions.create(
@@ -206,19 +207,6 @@ class OpenAICompatAdapter(LLMAdapter):
                     stream = await self.client.chat.completions.create(**kwargs, stream=True)
                 except Exception as e2:
                     raise translate_openai_error(e2) from e2
-            elif allow_json_fallback:
-                kwargs.pop("response_format", None)
-                try:
-                    stream = await self.client.chat.completions.create(
-                        **kwargs, stream=True, stream_options={"include_usage": True}
-                    )
-                except Exception:
-                    try:
-                        stream = await self.client.chat.completions.create(
-                            **kwargs, stream=True
-                        )
-                    except Exception as e2:
-                        raise translate_openai_error(e2) from e2
             else:
                 raise translate_openai_error(e) from e
         last_usage = None

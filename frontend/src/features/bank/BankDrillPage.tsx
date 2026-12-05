@@ -192,6 +192,8 @@ export default function BankDrillPage() {
   const [replaceModalOpen, setReplaceModalOpen] = useState(false);
 
   const handleReplaceSuccess = (updatedBank: Bank) => {
+    aiExplainsDirtyRef.current = false;
+    aiExplainsDebouncedRef.current = {};
     setDraft(null);
     setRound(null);
     setIdx(0);
@@ -247,6 +249,9 @@ export default function BankDrillPage() {
   };
 
   const discardRound = () => {
+    // 先清脏标记再置空 round：防止紧随其后的 effect cleanup 用旧 round 把已删草稿写回 localStorage
+    aiExplainsDirtyRef.current = false;
+    aiExplainsDebouncedRef.current = {};
     setDraft(null);
     saveDraft(bankId!, null);
     setRound(null);
@@ -835,7 +840,11 @@ function WrongQuestionItem({
         setAiError(`网络或服务异常：${(e as Error).message}`);
       }
     } finally {
-      // 服务端干净关流但没发 done/error 事件时不能永久卡在思考态
+      // 服务端干净关流但没发 done/error 事件时不能永久卡在思考/流式态
+      if (!ctrl.signal.aborted) {
+        flusher.flushNow();
+        setAiStreaming(false);
+      }
       setAiThinking(false);
     }
   }

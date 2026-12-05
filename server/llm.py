@@ -9,10 +9,13 @@
    - auto 模式：本地在线优先跑本地，本地离线平滑自动切换到云端模型，保障随时随地可用！
 """
 import asyncio
+import ipaddress
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -20,6 +23,58 @@ from server.config import settings
 from server.tunnel import WorkerOfflineError, WorkerRequestTimeoutError, tunnel_manager
 
 logger = logging.getLogger("server.llm")
+
+_BLOCKED_HOSTNAMES = frozenset({"localhost", "watchtower", "metadata.google.internal"})
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_llm_base_url(base_url: str, *, resolve_dns: bool = False) -> str:
+    """校验服务端 LLM Base URL，阻断非 HTTP(S) 协议与内网/元数据 SSRF 目标。"""
+    cleaned = (base_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Base URL 不能为空")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Base URL 必须为合法的 http 或 https 地址")
+    if parsed.username or parsed.password:
+        raise ValueError("Base URL 不允许包含内嵌认证信息")
+
+    host = parsed.hostname.lower().rstrip(".")
+    if not settings.allow_private_llm_url:
+        if host in _BLOCKED_HOSTNAMES or host.endswith((".localhost", ".local", ".internal")):
+            raise ValueError("出于安全策略，禁止将云端 LLM Base URL 指向内网或保留域名")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if _is_disallowed_ip(host):
+                raise ValueError("出于安全策略，禁止将云端 LLM Base URL 指向内网/回环/链路本地 IP")
+
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                raise ValueError("无法解析 Base URL 主机名") from exc
+            for info in infos:
+                addr = info[4][0]
+                if _is_disallowed_ip(addr):
+                    raise ValueError("Base URL 解析到内网或保留 IP，已被安全策略拦截")
+    return cleaned
 
 
 class ServerLLMService:
@@ -50,6 +105,12 @@ class ServerLLMService:
             return {"ok": False, "message": "Base URL 不能为空"}
         if not target_model:
             return {"ok": False, "message": "Model 名称不能为空"}
+        try:
+            target_base_url = await asyncio.to_thread(
+                validate_llm_base_url, target_base_url, resolve_dns=True
+            )
+        except ValueError as e:
+            return {"ok": False, "message": str(e)}
 
         url = f"{target_base_url}/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -77,15 +138,17 @@ class ServerLLMService:
                     "model_reply": reply,
                 }
             else:
+                logger.warning("LLM 连通性测试上游返回 HTTP %s: %s", resp.status_code, resp.text[:200])
                 return {
                     "ok": False,
-                    "message": f"上游接口返回 HTTP {resp.status_code}: {resp.text[:120]}",
+                    "message": f"上游接口返回 HTTP {resp.status_code}",
                     "latency_ms": latency_ms,
                 }
         except httpx.TimeoutException:
             return {"ok": False, "message": "连接超时（15 秒未响应），请检查 Base URL 是否可达"}
         except Exception as e:
-            return {"ok": False, "message": f"请求失败: {e}"}
+            logger.warning("LLM 连通性测试异常: %s", e)
+            return {"ok": False, "message": "请求失败，请检查 Base URL 与网络连通性"}
 
     async def stream_chat(
         self,
@@ -95,7 +158,9 @@ class ServerLLMService:
         temperature: float = 0.7,
     ) -> AsyncIterator[str]:
         """向服务端配置的 OpenAI 兼容接口发起流式对话请求，逐 chunk yield 文本。"""
-        base_url = settings.server_llm_base_url.rstrip("/")
+        base_url = await asyncio.to_thread(
+            validate_llm_base_url, settings.server_llm_base_url, resolve_dns=True
+        )
         api_key = settings.server_llm_api_key
         target_model = model or settings.server_llm_model
 
@@ -123,7 +188,12 @@ class ServerLLMService:
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 if response.status_code != 200:
                     err_body = await response.aread()
-                    raise RuntimeError(f"上游 LLM 返回错误 HTTP {response.status_code}: {err_body.decode('utf-8', errors='ignore')}")
+                    logger.warning(
+                        "上游 LLM 返回错误 HTTP %s: %s",
+                        response.status_code,
+                        err_body.decode("utf-8", errors="ignore")[:300],
+                    )
+                    raise RuntimeError(f"上游 LLM 返回错误 HTTP {response.status_code}")
 
                 async for line in response.aiter_lines():
                     line = line.strip()
@@ -266,8 +336,8 @@ class ServerLLMService:
             # 正常完成帧
             yield b"data: {\"type\": \"done\"}\n\n"
         except Exception as e:
-            err_msg = f"云端大模型服务调用失败: {e}"
-            logger.error(err_msg)
+            err_msg = "云端大模型服务调用失败，请检查模型配置或稍后重试"
+            logger.error("云端大模型服务调用失败: %s", e)
             err_frame = f"data: {json.dumps({'type': 'error', 'detail': err_msg}, ensure_ascii=False)}\n\n"
             yield err_frame.encode("utf-8")
 
@@ -309,12 +379,21 @@ async def dispatch_ai_request(
     # 2. 强制走本地模式
     elif mode == "local":
         if not tunnel_manager.is_worker_online():
-            raise WorkerOfflineError("本地 AI 节点未连接，当前设置为「强制本地模式 (local)」，请启动本地客户端。")
+            err = "本地 AI 节点未连接，当前设置为「强制本地模式 (local)」，请启动本地客户端。"
+            yield f"data: {json.dumps({'type': 'error', 'detail': err}, ensure_ascii=False)}\n\n".encode("utf-8")
+            return
         logger.info("[AI Dispatch] 强制使用本地 Worker 反向隧道执行: %s", path)
-        async for chunk in tunnel_manager.dispatch_request(
-            method=method, path=path, headers=headers, query_params=query_params, body=body, timeout=timeout
-        ):
-            yield chunk
+        try:
+            async for chunk in tunnel_manager.dispatch_request(
+                method=method, path=path, headers=headers, query_params=query_params, body=body, timeout=timeout
+            ):
+                yield chunk
+        except (WorkerOfflineError, WorkerRequestTimeoutError) as e:
+            yield (
+                "data: "
+                + json.dumps({"type": "error", "detail": str(e)}, ensure_ascii=False)
+                + "\n\n"
+            ).encode("utf-8")
         return
 
     # 3. 自动模式 (auto)

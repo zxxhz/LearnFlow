@@ -183,9 +183,14 @@ async def revise_section(
         # 内容变更刷新新者胜时间戳（v0.5.8 全量体检 P1-5）：修订应用前刷新，
         # 使其随 apply_section_revision 的事务一并落库，pull 合并护栏才能感知本地较新
         doc.updated_at = utcnow_iso()
-        new_full_md = await apply_section_revision(
-            db, doc, sec, revised_text.strip()
-        )
+        try:
+            new_full_md = await apply_section_revision(
+                db, doc, sec, revised_text.strip()
+            )
+        except ValueError as e:
+            msg = str(e)
+            status = 409 if "变更" in msg or "范围" in msg else 400
+            raise HTTPException(status_code=status, detail=msg) from e
         # 下游一致性：汇总挂在该段上的练习，供前端提示"是否重新生成本节练习"
         affected_practice = await summarize_section_practice_impact(db, document_id, section_id)
         return SectionReviseResponse(

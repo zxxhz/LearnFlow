@@ -35,9 +35,23 @@ export default function EditQuestionModal({
   const [explanation, setExplanation] = useState("");
   const [difficulty, setDifficulty] = useState(question.difficulty || "普通");
   const [recalibrate, setRecalibrate] = useState(true);
+  const [answerTouched, setAnswerTouched] = useState(false);
+  const [explanationTouched, setExplanationTouched] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+
+  const hasInitialAnswer = Boolean(initialCorrectAnswer || (question as BankWrongQuestion).answer);
+  const hasInitialExplanation =
+    initialExplanation !== undefined || (question as BankWrongQuestion).explanation !== undefined;
+
+  const getInitialOptions = () => {
+    if (question.qtype === "judge") return [] as string[];
+    const raw = (question as BankWrongQuestion).options || question.options || [];
+    const arr = [...raw];
+    while (arr.length > 2 && !String(arr[arr.length - 1] ?? "").trim()) arr.pop();
+    return arr.length > 0 ? arr.map((v) => String(v ?? "")) : ["", "", "", ""];
+  };
 
   // 弹窗打开时回填当前题目的状态
   useEffect(() => {
@@ -47,22 +61,17 @@ export default function EditQuestionModal({
 
     // 解析当前选项：选择题直接用原始 8 槽位数组并裁掉尾部空槽——
     // 保留内部空槽的占位，保证字母位置与原题一致（用 visibleOptions 压缩回填会使含空槽题错位）
-    if (question.qtype === "judge") {
-      setOptions([]);
-    } else {
-      const raw = (question as BankWrongQuestion).options || question.options || [];
-      const arr = [...raw];
-      while (arr.length > 2 && !String(arr[arr.length - 1] ?? "").trim()) arr.pop();
-      setOptions(arr.length > 0 ? arr.map((v) => String(v ?? "")) : ["", "", "", ""]);
-    }
+    setOptions(getInitialOptions());
 
     // 正确答案：优先使用传入的标准答案或题目对象自身的答案
     const curAns = (initialCorrectAnswer || (question as BankWrongQuestion).answer || "A").trim().toUpperCase();
     setAnswer(curAns);
+    setAnswerTouched(false);
 
     // 解析回填
     const curExp = initialExplanation !== undefined ? initialExplanation : (question as BankWrongQuestion).explanation || "";
     setExplanation(curExp);
+    setExplanationTouched(false);
 
     setErrorMsg("");
   }, [open, question, initialCorrectAnswer, initialExplanation]);
@@ -93,10 +102,12 @@ export default function EditQuestionModal({
       .filter((i) => i >= 0)
       .sort((a, b) => a - b)
       .map((i) => String.fromCharCode(65 + i));
+    setAnswerTouched(true);
     setAnswer(kept.length > 0 ? kept.join(",") : "A");
   };
 
   const handleToggleAnswer = (letter: string) => {
+    setAnswerTouched(true);
     if (qtype === "single" || qtype === "judge") {
       setAnswer(letter);
     } else {
@@ -114,6 +125,7 @@ export default function EditQuestionModal({
   // 一键采纳 AI 建议的答案
   const handleAdoptSuggestion = () => {
     if (!suggestedAnswer) return;
+    setAnswerTouched(true);
     const clean = suggestedAnswer.trim().toUpperCase();
     if (qtype === "judge") {
       setAnswer(clean === "B" || clean === "错误" || clean === "FALSE" ? "B" : "A");
@@ -157,8 +169,8 @@ export default function EditQuestionModal({
     const body: BankQuestionUpdateIn = {
       title: cleanTitle,
       options: finalOptions,
-      answer,
-      explanation: explanation.trim(),
+      ...(hasInitialAnswer || answerTouched ? { answer } : {}),
+      ...(hasInitialExplanation || explanationTouched ? { explanation: explanation.trim() } : {}),
       difficulty,
       recalibrate_attempts: recalibrate,
     };
@@ -181,12 +193,22 @@ export default function EditQuestionModal({
       onClose={onClose}
       title="✏️ 题目纠错与修改答案 / 选项"
       width="max-w-xl"
-      confirmCloseIf={() =>
-        title !== question.title ||
-        difficulty !== (question.difficulty || "普通") ||
-        explanation.trim() !== (initialExplanation || "").trim() ||
-        answer.trim().toUpperCase() !== (initialCorrectAnswer || (question as BankWrongQuestion).answer || "A").trim().toUpperCase()
-      }
+      confirmCloseIf={() => {
+        const initExp =
+          initialExplanation !== undefined
+            ? initialExplanation
+            : (question as BankWrongQuestion).explanation || "";
+        const initAns = (initialCorrectAnswer || (question as BankWrongQuestion).answer || "A")
+          .trim()
+          .toUpperCase();
+        return (
+          title !== question.title ||
+          difficulty !== (question.difficulty || "普通") ||
+          JSON.stringify(options) !== JSON.stringify(getInitialOptions()) ||
+          ((hasInitialExplanation || explanationTouched) && explanation.trim() !== initExp.trim()) ||
+          ((hasInitialAnswer || answerTouched) && answer.trim().toUpperCase() !== initAns)
+        );
+      }}
       confirmCloseMessage="纠错修改尚未保存，确定丢弃并关闭？"
     >
       <div className="space-y-4 max-h-[72vh] overflow-y-auto pr-1 text-xs">
@@ -256,7 +278,10 @@ export default function EditQuestionModal({
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
-                onClick={() => setAnswer("A")}
+                onClick={() => {
+                  setAnswerTouched(true);
+                  setAnswer("A");
+                }}
                 className={`p-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-2 transition ${
                   answer === "A"
                     ? "border-emerald-500 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 ring-1 ring-emerald-500"
@@ -268,7 +293,10 @@ export default function EditQuestionModal({
               </button>
               <button
                 type="button"
-                onClick={() => setAnswer("B")}
+                onClick={() => {
+                  setAnswerTouched(true);
+                  setAnswer("B");
+                }}
                 className={`p-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-2 transition ${
                   answer === "B"
                     ? "border-red-500 bg-red-50 text-red-800 dark:bg-red-950/40 dark:text-red-300 ring-1 ring-red-500"
@@ -349,7 +377,10 @@ export default function EditQuestionModal({
           <Textarea
             rows={2}
             value={explanation}
-            onChange={(e) => setExplanation(e.target.value)}
+            onChange={(e) => {
+              setExplanationTouched(true);
+              setExplanation(e.target.value);
+            }}
             placeholder="修改或补充此题的解析说明…"
             className="text-xs"
           />

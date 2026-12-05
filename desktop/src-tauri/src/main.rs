@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,7 +19,101 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_autostart::{ManagerExt, MacosLauncher};
 
-struct Backend(Mutex<Option<Child>>);
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> isize;
+        fn SetInformationJobObject(
+            h_job: isize,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    pub struct JobHandle(isize);
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn attach_kill_on_close(child: &Child) -> Option<JobHandle> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let handle = JobHandle(job);
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle.0,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                eprintln!("[learnflow] SetInformationJobObject 失败");
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(handle.0, child.as_raw_handle() as isize);
+            if assigned == 0 {
+                eprintln!("[learnflow] AssignProcessToJobObject 失败");
+                return None;
+            }
+            Some(handle)
+        }
+    }
+}
+
+struct BackendProcess {
+    child: Child,
+    #[cfg(windows)]
+    _job: Option<win_job::JobHandle>,
+}
+
+struct Backend(Mutex<Option<BackendProcess>>);
 
 fn port() -> u16 {
     std::env::var("LEARNFLOW_PORT")
@@ -126,7 +221,7 @@ fn open_backend_log(app_data: &PathBuf) -> Option<std::fs::File> {
         .ok()
 }
 
-fn spawn_backend(app: &AppHandle, port: u16) -> Option<Child> {
+fn spawn_backend(app: &AppHandle, port: u16) -> Option<BackendProcess> {
     // 打包版拉起 PyInstaller 后端（exe 同目录为只读安装区，数据走系统应用数据目录）；
     // LEARNFLOW_BACKEND_EXE 可在开发期显式指定打包后端联调。
     let backend: Option<PathBuf> = if let Ok(p) = std::env::var("LEARNFLOW_BACKEND_EXE") {
@@ -180,10 +275,49 @@ fn spawn_backend(app: &AppHandle, port: u16) -> Option<Child> {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW：不弹控制台
     }
     match cmd.spawn() {
-        Ok(child) => Some(child),
+        Ok(child) => {
+            #[cfg(windows)]
+            let job = win_job::attach_kill_on_close(&child);
+            Some(BackendProcess {
+                child,
+                #[cfg(windows)]
+                _job: job,
+            })
+        }
         Err(e) => {
             eprintln!("[learnflow] 后端进程启动失败（打包版应含内置后端，开发版需已安装 uv）: {e}");
             None
+        }
+    }
+}
+
+fn terminate_backend_process(mut proc_wrap: BackendProcess) {
+    let already_exited = matches!(proc_wrap.child.try_wait(), Ok(Some(_)));
+    if !already_exited {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &proc_wrap.child.id().to_string()])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = proc_wrap.child.kill();
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match proc_wrap.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break,
         }
     }
 }
@@ -250,26 +384,31 @@ fn main() {
             std::thread::spawn(move || {
                 let mut spawned = false;
                 if !backend_ready(port) {
-                    let child = spawn_backend(&handle, port);
-                    *handle.state::<Backend>().0.lock().unwrap() = child;
+                    let proc_wrap = spawn_backend(&handle, port);
+                    if let Ok(mut guard) = handle.state::<Backend>().0.lock() {
+                        *guard = proc_wrap;
+                    }
                     spawned = true;
                 }
                 let mut ready = backend_ready(port);
                 for _ in 0..100 {
-                    if ready {
+                    if ready || EXITING.load(Ordering::Acquire) {
                         break;
                     }
                     // 后端进程已闪退（如缺依赖）时提前报错，不必等满 60s
                     if spawned {
                         let died = {
                             let state = handle.state::<Backend>();
-                            let mut guard = state.0.lock().unwrap();
-                            match guard.as_mut() {
-                                Some(child) => child
-                                    .try_wait()
-                                    .map(|o| o.is_some())
-                                    .unwrap_or(false),
-                                None => true,
+                            match state.0.lock() {
+                                Ok(mut guard) => match guard.as_mut() {
+                                    Some(pw) => pw
+                                        .child
+                                        .try_wait()
+                                        .map(|o| o.is_some())
+                                        .unwrap_or(false),
+                                    None => true,
+                                },
+                                Err(_) => true,
                             }
                         };
                         if died {
@@ -292,35 +431,63 @@ fn main() {
                         );
                     }
                 }
-                if !spawned {
-                    // 已有外部后端在跑：不持有其句柄（避免退出时误杀别人的进程），
-                    // 但仍需 watchdog——更新重启竞态中旧壳会 taskkill 掉这个后端，
-                    // 新壳若不接管重拉，WebView 将指向死端口
-                    std::thread::spawn(move || loop {
-                        std::thread::sleep(Duration::from_secs(3));
+                // 运行期 watchdog（无论首次是否由本壳拉起，崩溃/失联均自动回收旧句柄并重拉）
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    if EXITING.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let child_exited = {
+                        let state = handle.state::<Backend>();
+                        match state.0.lock() {
+                            Ok(mut guard) => match guard.as_mut() {
+                                Some(pw) => matches!(pw.child.try_wait(), Ok(Some(_))),
+                                None => false,
+                            },
+                            Err(_) => false,
+                        }
+                    };
+                    if !child_exited && backend_ready(port) {
+                        continue;
+                    }
+                    if EXITING.load(Ordering::Acquire) {
+                        break;
+                    }
+                    eprintln!("[learnflow] 后端已失联或退出，尝试清理并重新拉起…");
+                    let old_proc = handle
+                        .state::<Backend>()
+                        .0
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
+                    if let Some(old) = old_proc {
+                        terminate_backend_process(old);
+                    }
+                    if EXITING.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let new_proc = spawn_backend(&handle, port);
+                    if let Ok(mut guard) = handle.state::<Backend>().0.lock() {
+                        *guard = new_proc;
+                    }
+                    for _ in 0..20 {
+                        if EXITING.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(600));
                         if backend_ready(port) {
-                            continue;
+                            break;
                         }
-                        eprintln!("[learnflow] 外部后端已失联，尝试重新拉起…");
-                        let child = spawn_backend(&handle, port);
-                        *handle.state::<Backend>().0.lock().unwrap() = child;
-                        // 等待自拉后端就绪；进程闪退则回到循环重试
-                        for _ in 0..20 {
-                            std::thread::sleep(Duration::from_millis(600));
-                            if backend_ready(port) {
-                                break;
-                            }
+                    }
+                    if !EXITING.load(Ordering::Acquire) && backend_ready(port) {
+                        eprintln!("[learnflow] 后端已恢复");
+                        if let Some(win) = handle.get_webview_window("main") {
+                            let _ = win.eval(&format!(
+                                "if(!location.href.startsWith('http://127.0.0.1:{port}'))location.replace('http://127.0.0.1:{port}/');"
+                            ));
                         }
-                        if backend_ready(port) {
-                            eprintln!("[learnflow] 后端已恢复");
-                            if let Some(win) = handle.get_webview_window("main") {
-                                let _ = win.eval(&format!(
-                                    "if(!location.href.startsWith('http://127.0.0.1:{port}'))location.replace('http://127.0.0.1:{port}/');"
-                                ));
-                            }
-                        }
-                    });
-                }
+                    }
+                });
             });
             Ok(())
         })
@@ -335,44 +502,9 @@ fn main() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let RunEvent::Exit = event {
-                if let Some(mut child) = app.state::<Backend>().0.lock().unwrap().take() {
-                    // 已被 try_wait() reap 过的后端（如中途闪退）不再 taskkill：
-                    // Windows PID 会被复用，对旧 PID 执行 /T 可能误杀无关进程树
-                    let already_exited = matches!(child.try_wait(), Ok(Some(_)));
-                    if !already_exited {
-                        // Windows 下 kill() 只杀直接子进程：后端自身的孙进程（编译器/沙箱代码等）
-                        // 会成为孤儿继续锁住安装目录。taskkill /T 级联终止整棵进程树。
-                        // 用 spawn 而非 output()：不阻塞退出路径（AV 拦截 taskkill 时不让关机卡死），
-                        // 子进程独立存活不受本进程退出影响。
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            let _ = Command::new("taskkill")
-                                .args(["/F", "/T", "/PID", &child.id().to_string()])
-                                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                                .spawn();
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            let _ = child.kill();
-                        }
-                    }
-                    // taskkill 是异步的：进程尚未退出时 wait() 会阻塞退出路径（AV 拦截时尤甚）。
-                    // 改为轮询 try_wait 最多等 3 秒；超时放弃等待继续退出，
-                    // 子进程句柄由 OS 在本进程结束后回收，进程树由 taskkill /T 结束。
-                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) => {
-                                if std::time::Instant::now() >= deadline {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                            Err(_) => break,
-                        }
-                    }
+                EXITING.store(true, Ordering::Release);
+                if let Some(proc_wrap) = app.state::<Backend>().0.lock().ok().and_then(|mut g| g.take()) {
+                    terminate_backend_process(proc_wrap);
                 }
             }
         });

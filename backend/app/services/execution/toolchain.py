@@ -678,7 +678,11 @@ def _extract_7z(archive: Path, stage: Path, kind: Component) -> None:
         raise RuntimeError("缺少 py7zr 依赖，无法解压 7z 包") from e
     with py7zr.SevenZipFile(archive, mode="r") as z:
         names = z.list()
-        unsafe = [n for n in names if _zip_member_unsafe(str(n))]
+        unsafe = [
+            getattr(n, "filename", str(n))
+            for n in names
+            if _zip_member_unsafe(getattr(n, "filename", str(n)))
+        ]
         if unsafe:
             raise RuntimeError(
                 f"7z 压缩包含非法路径成员（{unsafe[:3]}…），已拒绝解压"

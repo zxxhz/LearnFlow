@@ -160,11 +160,17 @@ export default function RelaySettingsCard() {
     setServerLlmSaving(true);
     setServerLlmSaveMsg("");
     try {
-      await updateServerLLMConfig({
+      const res = await updateServerLLMConfig({
         server_llm_base_url: serverLlmBaseUrl.trim(),
         server_llm_api_key: serverLlmApiKey.trim() || undefined,
         server_llm_model: serverLlmModel.trim(),
       });
+      if (res && res.ok === false) {
+        const errMsg = res.message || "云端大模型配置保存失败";
+        setServerLlmSaveMsg("");
+        showToast(`❌ 保存失败: ${errMsg}`);
+        return;
+      }
       setServerLlmSaveMsg("✅ 云端大模型配置已保存并持久化！");
       showToast("✅ 云端大模型配置已更新");
       refetchServerLlm();
@@ -176,12 +182,12 @@ export default function RelaySettingsCard() {
     }
   };
 
-  // 初始化填充
+  // 初始化填充（后端已对 server_token 脱敏，输入框始终保持留空，仅提示已配置掩码）
   useEffect(() => {
     if (config) {
       setEnabled(config.enabled ?? false);
       setServerUrl(config.server_url || "");
-      setToken(config.token || (config as any).server_token || "");
+      setToken("");
       setAutoSync(config.auto_sync ?? true);
       if (config.ai_mode) {
         setAiMode(config.ai_mode);
@@ -208,6 +214,7 @@ export default function RelaySettingsCard() {
     onSuccess: (saved) => {
       setSaveErr("");
       setSaveMsg(isRelayServer ? "✅ AI 执行模式已更新" : "✅ 中转配置已保存");
+      setToken("");
       if (saved.last_sync_at) setLastSyncAt(saved.last_sync_at);
       if (saved.ai_mode) setAiMode(saved.ai_mode);
       qc.invalidateQueries({ queryKey: ["relay-config"] });
@@ -492,7 +499,11 @@ export default function RelaySettingsCard() {
                     type={showToken ? "text" : "password"}
                     value={token}
                     onChange={(e) => setToken(e.target.value)}
-                    placeholder="留空则表示自建服务器免鉴权"
+                    placeholder={
+                      config?.has_server_token
+                        ? `已保存 (${config.server_token_masked || "****"})，留空则不修改`
+                        : "留空则表示自建服务器免鉴权"
+                    }
                     disabled={!enabled}
                     className={`pr-10 ${!enabled ? "opacity-60 bg-gray-50 dark:bg-gray-800" : ""}`}
                   />
@@ -1056,7 +1067,7 @@ export default function RelaySettingsCard() {
                       : {
                           enabled,
                           server_url: serverUrl.trim(),
-                          token: token.trim(),
+                          ...(token.trim() ? { token: token.trim() } : {}),
                           auto_sync: autoSync,
                           ai_mode: aiMode,
                         }

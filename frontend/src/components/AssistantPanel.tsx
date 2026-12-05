@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 import type {
   Annotation,
   AnnotationColor,
@@ -187,15 +187,17 @@ export default function AssistantPanel({
     enabled: !!convId,
   });
 
-  // 切换会话/标注时清空本地流式与乐观状态
+  // 切换会话/标注时清空本地流式与乐观状态，并中断上一目标的在途流
   useEffect(() => {
     setLocalMsgs([]);
     setStreaming("");
     setStreamErr("");
+    setIsThinking(false);
     setToolStatus(null);
     setTurnPlots([]);
     setTurnRefs([]);
     setPendingConfirm(null);
+    setConfirmError("");
     setNoteDraft(annotation?.note ?? "");
     setCurrentColor(annotation?.color ?? "yellow");
     setNoteOpen(false);
@@ -205,7 +207,7 @@ export default function AssistantPanel({
     return () => {
       sseAbortRef.current?.abort();
     };
-  }, [convId]);
+  }, [convId, annotation?.id, scene?.exercise_id, scene?.bank_question_id]);
 
   // 自动跟随仅在用户本来就贴底时生效（距底 <80px）：连续流式刷新把正在上翻
   // 阅读的用户拽回底部是反交互的（v0.5.3 体检 P3）
@@ -272,6 +274,7 @@ export default function AssistantPanel({
           } else if (ev.type === "tool_call" && ev.name) {
             if (ev.needs_confirm) {
               // 写类/删除类/沙箱等敏感工具：后端已挂起等待授权，弹卡而非状态行
+              setConfirmError("");
               setPendingConfirm({
                 name: ev.name,
                 seq: ev.confirm_seq ?? 0,
@@ -382,15 +385,16 @@ export default function AssistantPanel({
   const answerConfirm = async (approve: boolean, remember: boolean) => {
     if (!convId || !pendingConfirm || confirmBusy) return;
     setConfirmBusy(true);
+    setConfirmError("");
     try {
       await api.assistant.confirmTool(convId, { approve, remember });
       setPendingConfirm(null);
     } catch (e) {
       // 仅 409（超时已被服务端跳过）静默收起；网络/服务异常保留卡片提示重试，
       // 否则表现为「点了没反应、AI 卡 3 分钟超时」（v0.5.2 体检 P2）
-      const status = (e as { status?: number }).status;
-      if (status === 409) {
+      if (e instanceof ApiError && e.status === 409) {
         setPendingConfirm(null);
+        setConfirmError("");
       } else {
         setConfirmError("授权提交失败，请重试");
       }

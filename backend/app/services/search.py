@@ -93,7 +93,9 @@ async def backfill_fts(db: AsyncSession) -> None:
     await db.commit()
 
 
-async def search(db: AsyncSession, query: str, limit: int = 30) -> list[dict]:
+async def search(
+    db: AsyncSession, query: str, limit: int = 30, course_id: str | None = None
+) -> list[dict]:
     await ensure_fts(db)
     # FTS5 查询语法容错：按词拆分 AND，引号包住防注入语法
     terms = [t for t in re.split(r"\s+", query.strip()) if t]
@@ -101,15 +103,24 @@ async def search(db: AsyncSession, query: str, limit: int = 30) -> list[dict]:
         return []
     match = " AND ".join('"%s"' % t.replace('"', '""') for t in terms)
     try:
-        rows = (
-            await db.execute(
-                text(
-                    "SELECT document_id, section_id, heading, snippet(fts_sections, 3, '<mark>', '</mark>', '…', 12) "
-                    "FROM fts_sections WHERE fts_sections MATCH :q ORDER BY rank LIMIT :l"
-                ),
-                {"q": match, "l": limit},
+        if course_id:
+            sql = (
+                "SELECT fts_sections.document_id, fts_sections.section_id, fts_sections.heading, "
+                "snippet(fts_sections, 3, '<mark>', '</mark>', '…', 12) "
+                "FROM fts_sections "
+                "JOIN documents ON documents.id = fts_sections.document_id "
+                "WHERE fts_sections MATCH :q AND documents.course_id = :cid "
+                "ORDER BY fts_sections.rank LIMIT :l"
             )
-        ).all()
+            params: dict = {"q": match, "cid": course_id, "l": limit}
+        else:
+            sql = (
+                "SELECT document_id, section_id, heading, "
+                "snippet(fts_sections, 3, '<mark>', '</mark>', '…', 12) "
+                "FROM fts_sections WHERE fts_sections MATCH :q ORDER BY rank LIMIT :l"
+            )
+            params = {"q": match, "l": limit}
+        rows = (await db.execute(text(sql), params)).all()
     except Exception:  # noqa: BLE001 语法不支持等
         return []
 

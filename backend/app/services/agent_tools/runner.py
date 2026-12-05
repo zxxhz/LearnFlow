@@ -15,6 +15,12 @@ from app.services.agent_tools.registry import (
     TOOL_LABELS,
     execute_tool,
 )
+from app.services.llm.errors import (
+    LLMAuthError,
+    LLMConnectionError,
+    LLMRateLimitError,
+    LLMServiceError,
+)
 from app.services.llm.openai_compat import OpenAICompatAdapter
 
 logger = logging.getLogger(__name__)
@@ -40,6 +46,33 @@ def _summarize_args(args: dict[str, Any]) -> str:
     return "；".join(parts) or "（无参数）"
 
 
+def _flatten_tool_history(history: list[dict]) -> list[dict]:
+    """当后续流式接口不支持 tool_calls / role=tool 消息时，将其折叠为纯文本上下文。"""
+    flattened: list[dict] = []
+    tool_summaries: list[str] = []
+    for msg in history:
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            calls = [
+                f"{tc.get('function', {}).get('name', '')}({tc.get('function', {}).get('arguments', '')})"
+                for tc in (msg.get("tool_calls") or [])
+            ]
+            content = (msg.get("content") or "").strip()
+            note = f"{content}\n[已调用工具：{'; '.join(calls)}]".strip()
+            tool_summaries.append(note)
+        elif role == "tool":
+            tool_summaries.append(f"[工具返回结果] {msg.get('content', '')}")
+        else:
+            if tool_summaries:
+                flattened.append({"role": "assistant", "content": "\n".join(tool_summaries)})
+                tool_summaries.clear()
+            flattened.append(msg)
+    if tool_summaries:
+        flattened.append({"role": "assistant", "content": "\n".join(tool_summaries)})
+        flattened.append({"role": "user", "content": "请基于以上工具执行结果继续回答。"})
+    return flattened
+
+
 async def stream_agent_with_tools(
     adapter: OpenAICompatAdapter,
     messages: list[dict],
@@ -49,6 +82,7 @@ async def stream_agent_with_tools(
     max_tool_steps: int = 2,
     context: dict[str, Any] | None = None,
     confirm_sensitive: Callable[[str, dict, int], Awaitable[bool]] | None = None,
+    is_auto_approved: Callable[[str], bool] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """支持工具调用的 Agent 执行器。
 
@@ -66,12 +100,16 @@ async def stream_agent_with_tools(
     final_content: str | None = None
     tool_seq = 0
 
-    for _ in range(max_tool_steps):
+    for step in range(max_tool_steps):
         try:
             msg = await adapter.chat_raw(history, tools=tools_to_use)
+        except (LLMAuthError, LLMRateLimitError, LLMConnectionError):
+            raise
         except Exception as e:
-            logger.warning(f"Tool Calling 评估失败，降级到纯文本流式: {e}")
-            break
+            if step == 0:
+                logger.warning("Tool Calling 评估失败，降级到纯文本流式: %s", e)
+                break
+            raise
 
         tool_calls = getattr(msg, "tool_calls", None)
         if not tool_calls:
@@ -105,7 +143,11 @@ async def stream_agent_with_tools(
             except Exception:
                 args = {}
 
-            need_confirm = bool(confirm_sensitive) and fn_name in SENSITIVE_TOOLS
+            need_confirm = (
+                bool(confirm_sensitive)
+                and fn_name in SENSITIVE_TOOLS
+                and not (is_auto_approved is not None and is_auto_approved(fn_name))
+            )
             if need_confirm:
                 tool_seq += 1
                 yield {
@@ -175,10 +217,26 @@ async def stream_agent_with_tools(
         return
 
     # 工具交互完成或未获得预生成文本时，进行流式回答
-    deltas = await adapter.chat(history, stream=True)
+    has_tool_history = any(m.get("role") == "tool" for m in history)
+    chat_kwargs: dict[str, Any] = {"stream": True}
+    if has_tool_history:
+        chat_kwargs["tools"] = tools_to_use
+    deltas = await adapter.chat(history, **chat_kwargs)
+    yielded_any = False
     try:
-        async for delta in deltas:
-            yield {"type": "delta", "text": delta}
+        try:
+            async for delta in deltas:
+                yielded_any = True
+                yield {"type": "delta", "text": delta}
+        except LLMServiceError:
+            if not has_tool_history or yielded_any:
+                raise
+            # 某些兼容网关不支持携带 tool_calls/tool 历史的流式请求或拒绝 tools 参数：
+            # 折叠为纯文本上下文后重流一次
+            await deltas.aclose()
+            deltas = await adapter.chat(_flatten_tool_history(history), stream=True)
+            async for delta in deltas:
+                yield {"type": "delta", "text": delta}
     finally:
         try:
             await deltas.aclose()

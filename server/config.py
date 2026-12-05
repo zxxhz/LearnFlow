@@ -75,9 +75,12 @@ try:
         # 系统与在线更新配置（固定官方仓库与现行版本，支持安全隔离的 Watchtower 代理更新）
         server_version: str = os.getenv("SERVER_VERSION", SERVER_VERSION)
         github_repo: str = "zxxhz/LearnFlow"
-        watchtower_url: str = os.getenv("WATCHTOWER_URL", "http://watchtower:8080/v1/update").strip()
-        watchtower_token: str = os.getenv("WATCHTOWER_TOKEN", os.getenv("WATCHTOWER_HTTP_API_TOKEN", "learnflow_update_secret")).strip()
+        watchtower_url: str = os.getenv("WATCHTOWER_URL", "").strip()
+        watchtower_token: str = os.getenv("WATCHTOWER_TOKEN", os.getenv("WATCHTOWER_HTTP_API_TOKEN", "")).strip()
         update_command: str = os.getenv("UPDATE_COMMAND", "").strip()
+        allow_private_llm_url: bool = _get_bool_env("ALLOW_PRIVATE_LLM_URL", False)
+        max_relay_body_bytes: int = int(os.getenv("MAX_RELAY_BODY_BYTES", str(50 * 1024 * 1024)))
+        max_proxy_body_bytes: int = int(os.getenv("MAX_PROXY_BODY_BYTES", str(25 * 1024 * 1024)))
 
         def is_auth_enabled(self) -> bool:
             """判断是否开启鉴权。
@@ -140,13 +143,22 @@ except ImportError:
         )
         github_repo: str = "zxxhz/LearnFlow"
         watchtower_url: str = Field(
-            default_factory=lambda: os.getenv("WATCHTOWER_URL", "http://watchtower:8080/v1/update").strip()
+            default_factory=lambda: os.getenv("WATCHTOWER_URL", "").strip()
         )
         watchtower_token: str = Field(
-            default_factory=lambda: os.getenv("WATCHTOWER_TOKEN", os.getenv("WATCHTOWER_HTTP_API_TOKEN", "learnflow_update_secret")).strip()
+            default_factory=lambda: os.getenv("WATCHTOWER_TOKEN", os.getenv("WATCHTOWER_HTTP_API_TOKEN", "")).strip()
         )
         update_command: str = Field(
             default_factory=lambda: os.getenv("UPDATE_COMMAND", "").strip()
+        )
+        allow_private_llm_url: bool = Field(
+            default_factory=lambda: _get_bool_env("ALLOW_PRIVATE_LLM_URL", False)
+        )
+        max_relay_body_bytes: int = Field(
+            default_factory=lambda: int(os.getenv("MAX_RELAY_BODY_BYTES", str(50 * 1024 * 1024)))
+        )
+        max_proxy_body_bytes: int = Field(
+            default_factory=lambda: int(os.getenv("MAX_PROXY_BODY_BYTES", str(25 * 1024 * 1024)))
         )
 
         def is_auth_enabled(self) -> bool:

@@ -8,17 +8,21 @@
 - POST /api/relay/ai-mode：动态切换 AI 模式（cloud/local/auto）及热更新服务端大模型配置。
 - GET /api/relay/health 或 /health：健康检查接口。
 """
+import json
+import logging
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from server.auth import require_token
 from server.config import save_persisted_config, settings
 from server.db import relay_db
-from server.llm import server_llm_service
+from server.llm import server_llm_service, validate_llm_base_url
 from server.tunnel import tunnel_manager
+
+logger = logging.getLogger("server.api_sync")
 
 router = APIRouter(prefix="/api/relay", tags=["relay"])
 
@@ -50,12 +54,44 @@ class AiModeUpdateRequest(BaseModel):
     server_llm_model: Optional[str] = None
 
 
+async def _read_sync_body(request: Request) -> dict[str, Any]:
+    max_bytes = settings.max_relay_body_bytes
+    cl = request.headers.get("content-length")
+    if cl:
+        try:
+            if int(cl) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"同步请求体超过上限 ({max_bytes} 字节)",
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"同步请求体超过上限 ({max_bytes} 字节)",
+            )
+        chunks.append(chunk)
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="同步请求体必须为合法 JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="同步请求体必须为 JSON 对象")
+    return data
+
+
 @router.post("/sync/push")
 async def sync_push(
-    payload: dict[str, Any] = Body(...),
+    request: Request,
     _: bool = Depends(require_token),
 ):
     """接收本地客户端上传的结构化数据，批量保存至云端 SQLite。"""
+    payload = await _read_sync_body(request)
     try:
         result = await relay_db.save_sync_payload(payload)
         return {
@@ -65,10 +101,11 @@ async def sync_push(
             "counts": result["counts"],
         }
     except Exception as e:
+        logger.exception("数据落库异常")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"数据落库异常: {e}",
-        )
+            detail="数据落库异常",
+        ) from e
 
 
 @router.get("/sync/pull")
@@ -81,10 +118,11 @@ async def sync_pull(_: bool = Depends(require_token)):
             **data,
         }
     except Exception as e:
+        logger.exception("数据拉取失败")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"数据拉取失败: {e}",
-        )
+            detail="数据拉取失败",
+        ) from e
 
 
 def _mask_key(key: str) -> str:
@@ -124,7 +162,12 @@ async def update_ai_mode(
     if req.ai_mode is not None:
         updates["ai_mode"] = req.ai_mode
     if req.server_llm_base_url is not None:
-        updates["server_llm_base_url"] = req.server_llm_base_url.rstrip("/")
+        try:
+            updates["server_llm_base_url"] = validate_llm_base_url(
+                req.server_llm_base_url, resolve_dns=False
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
     if req.server_llm_api_key is not None:
         updates["server_llm_api_key"] = req.server_llm_api_key.strip()
     if req.server_llm_model is not None:

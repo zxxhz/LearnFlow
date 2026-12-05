@@ -290,10 +290,12 @@ export default function BlockView({
     }
   };
 
-  // 自动执行初次绘图：利用 IntersectionObserver 在滑到/接近该代码块（300px 提前量）时自动绘制，
-  // 学习者滑到此处时，直接就能看到渲染好的漂亮坐标系曲线图，无需手动点击。
+  // 自动执行初次绘图：利用 IntersectionObserver 在滑到/接近该代码块（300px 提前量）时自动绘制；
+  // 仅依赖源文本 code（不在用户每敲一个字时重触发绘图，编辑后通过「重新绘图」按钮按需渲染）。
+  const plotSvgRef = useRef(plotSvg);
+  plotSvgRef.current = plotSvg;
   useEffect(() => {
-    if (!plottable || plotSvg) return;
+    if (!plottable || plotSvgRef.current) return;
     const target = innerRef.current || codeRef.current;
     if (!target) return;
 
@@ -302,7 +304,7 @@ export default function BlockView({
       setPlotBusy(true);
       setPlotErr("");
       api.math
-        .render({ expressions: displayCode })
+        .render({ expressions: code })
         .then((res) => {
           if (!cancelled) setPlotSvg(res.svg);
         })
@@ -322,11 +324,11 @@ export default function BlockView({
         const entry = entries[0];
         if (entry && entry.isIntersecting) {
           observer.disconnect();
-          if (cancelled) return;
+          if (cancelled || plotSvgRef.current) return;
           setPlotBusy(true);
           setPlotErr("");
           api.math
-            .render({ expressions: displayCode })
+            .render({ expressions: code })
             .then((res) => {
               if (!cancelled) setPlotSvg(res.svg);
             })
@@ -345,7 +347,7 @@ export default function BlockView({
       cancelled = true;
       observer.disconnect();
     };
-  }, [plottable, displayCode, plotSvg]);
+  }, [plottable, code]);
 
   // KaTeX（非代码块，同步渲染）
   useEffect(() => {

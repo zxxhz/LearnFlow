@@ -5,8 +5,8 @@ FROM node:20-alpine AS frontend-builder
 WORKDIR /app/frontend
 
 # 优先拷贝依赖清单利用层缓存
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm install
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
 
 # 拷贝前端源码并执行全量打包，显式输出到 dist 目录供阶段 2 复制
 COPY frontend/ ./
@@ -39,8 +39,12 @@ COPY server/ /app/server/
 # 从阶段 1 拷贝打包好的前端静态资源至 /app/static
 COPY --from=frontend-builder /app/frontend/dist /app/static
 
-# 创建持久化数据目录
-RUN mkdir -p /app/data
+# 创建非 root 运行用户与持久化数据目录
+RUN groupadd -r learnflow && useradd -r -g learnflow -d /app -s /sbin/nologin learnflow \
+    && mkdir -p /app/data \
+    && chown -R learnflow:learnflow /app/data /app/server /app/static
+
+USER learnflow
 
 # 声明持久化卷与暴露端口
 VOLUME ["/app/data"]

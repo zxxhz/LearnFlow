@@ -13,7 +13,7 @@ import shutil
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.base import new_id, utcnow_iso
@@ -155,7 +155,8 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "list_courses",
-            "description": "查看学员的全部课程列表（含每章生成进度）。用于回答「我有哪些课」「学到哪了」。"
+            "description": "查看学员的全部课程列表（含每章生成进度）。用于回答「我有哪些课」「学到哪了」。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -195,35 +196,46 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "list_exercises",
-            "description": "查看某章的闯关练习列表与学员作答状态（题目内容已脱敏）。"
+            "description": "查看某章的闯关练习列表与学员作答状态（题目内容已脱敏）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "string", "description": "章节文档 ID"},
+                },
+                "required": ["document_id"],
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "list_wrong_questions",
-            "description": "查看错题本：最近一次作答未通过的闯关练习（跨课程），含作答与知识点归属。"
+            "description": "查看错题本：最近一次作答未通过的闯关练习（跨课程），含作答与知识点归属。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
         "type": "function",
         "function": {
             "name": "get_study_report",
-            "description": "查看学习报告：各课程章节进度、薄弱知识点、学习时长热力、Token 用量。回答「我最近学得怎么样」。"
+            "description": "查看学习报告：各课程章节进度、薄弱知识点、学习时长热力、Token 用量。回答「我最近学得怎么样」。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
         "type": "function",
         "function": {
             "name": "get_learner_profile",
-            "description": "查看学习者画像与当前活跃的认知盲区（含证据溯源）。用于因材施教与盲区跟进。"
+            "description": "查看学习者画像与当前活跃的认知盲区（含证据溯源）。用于因材施教与盲区跟进。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
         "type": "function",
         "function": {
             "name": "list_banks",
-            "description": "查看全部题库及统计（题量/已答/正确率/错题数）。"
+            "description": "查看全部题库及统计（题量/已答/正确率/错题数）。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -249,7 +261,8 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "list_mindmaps",
-            "description": "查看全部思维导图列表（标题/节点数/来源）。"
+            "description": "查看全部思维导图列表（标题/节点数/来源）。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -268,28 +281,38 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "list_annotations",
-            "description": "查看某章讲义的划线与批注列表（颜色/备注/状态）。"
+            "description": "查看某章讲义的划线与批注列表（颜色/备注/状态）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "document_id": {"type": "string", "description": "章节文档 ID"},
+                },
+                "required": ["document_id"],
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "check_app_update",
-            "description": "检查 LearnFlow 桌面端是否有新版本（只读检查，不安装）。"
+            "description": "检查 LearnFlow 桌面端是否有新版本（只读检查，不安装）。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
         "type": "function",
         "function": {
             "name": "list_backups",
-            "description": "查看本地数据备份文件列表（名称/大小/时间）。"
+            "description": "查看本地数据备份文件列表（名称/大小/时间）。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
         "type": "function",
         "function": {
             "name": "get_sync_status",
-            "description": "查看与云端中转服务端的连接状态与同步配置。"
+            "description": "查看与云端中转服务端的连接状态与同步配置。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     # ===== v0.5.6 全量工具扩权：写类（执行前弹学员授权确认卡） =====
@@ -435,7 +458,14 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "generate_bridge_exercises",
-            "description": "为学员卡住的主线难题生成 1-2 道阶梯式搭桥小题。"
+            "description": "为学员卡住的主线难题生成 1-2 道阶梯式搭桥小题。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "exercise_id": {"type": "string", "description": "卡住的主线练习题 ID"},
+                },
+                "required": ["exercise_id"],
+            },
         },
     },
     {
@@ -629,7 +659,8 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "create_backup",
-            "description": "立即创建一次本地数据全量备份（zip，含数据库/讲义/题库）。"
+            "description": "立即创建一次本地数据全量备份（zip，含数据库/讲义/题库）。",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -925,27 +956,40 @@ async def _tool_lookup_past_mistakes(
     like = f"%{keyword}%"
     hits: list[dict[str, Any]] = []
 
-    # 课程练习错题（只看从未通过的最近一次失败作答）
+    # 课程练习错题（只看每题最近一次作答仍未通过的错题，与错题本同口径）
+    rn_ex = func.row_number().over(
+        partition_by=ExerciseAttempt.exercise_id,
+        order_by=ExerciseAttempt.created_at.desc(),
+    ).label("rn")
+    latest_ex_sq = select(
+        ExerciseAttempt.exercise_id.label("eid"),
+        ExerciseAttempt.content.label("content"),
+        ExerciseAttempt.passed.label("passed"),
+        ExerciseAttempt.created_at.label("created_at"),
+        rn_ex,
+    ).subquery()
+
     ex_rows = (
         await db.execute(
-            select(ExerciseAttempt, Exercise, Document)
-            .join(Exercise, Exercise.id == ExerciseAttempt.exercise_id)
+            select(latest_ex_sq.c.content, latest_ex_sq.c.created_at, Exercise, Document)
+            .join(Exercise, Exercise.id == latest_ex_sq.c.eid)
             .outerjoin(Document, Document.id == Exercise.document_id)
             .outerjoin(KnowledgePoint, KnowledgePoint.id == Exercise.knowledge_point_id)
             .where(
-                ExerciseAttempt.passed.is_(False),
+                latest_ex_sq.c.rn == 1,
+                latest_ex_sq.c.passed.is_(False),
                 or_(
                     Exercise.title.like(like),
                     Exercise.task_md.like(like),
-                    ExerciseAttempt.content.like(like),
+                    latest_ex_sq.c.content.like(like),
                     KnowledgePoint.title.like(like),
                 ),
             )
-            .order_by(ExerciseAttempt.created_at.desc())
+            .order_by(latest_ex_sq.c.created_at.desc())
             .limit(6)
         )
     ).all()
-    for att, ex, doc in ex_rows:
+    for att_content, att_created_at, ex, doc in ex_rows:
         href = f"/read/{doc.id}?section={ex.knowledge_point_id}" if doc else ""
         hits.append(
             {
@@ -953,8 +997,8 @@ async def _tool_lookup_past_mistakes(
                 "title": ex.title,
                 "course": doc.title if doc else "",
                 "task_excerpt": _clip(ex.task_md, 220),
-                "user_answer_excerpt": _clip(att.content, 220),
-                "created_at": att.created_at,
+                "user_answer_excerpt": _clip(att_content, 220),
+                "created_at": att_created_at,
                 "references": [
                     {
                         "label": f"历史错题：{ex.title}" + (f"（《{doc.title}》）" if doc else ""),
@@ -966,34 +1010,49 @@ async def _tool_lookup_past_mistakes(
         if len(hits) >= 3:
             break
 
-    # 题库错题
+    # 题库错题（每题最近一次未撤回作答仍未通过）
     if len(hits) < 3:
+        rn_bank = func.row_number().over(
+            partition_by=BankAttempt.question_id,
+            order_by=BankAttempt.created_at.desc(),
+        ).label("rn")
+        latest_bank_sq = (
+            select(
+                BankAttempt.question_id.label("qid"),
+                BankAttempt.content.label("content"),
+                BankAttempt.passed.label("passed"),
+                BankAttempt.created_at.label("created_at"),
+                rn_bank,
+            )
+            .where(BankAttempt.is_revoked.is_(False))
+            .subquery()
+        )
         bank_rows = (
             await db.execute(
-                select(BankAttempt, BankQuestion)
-                .join(BankQuestion, BankQuestion.id == BankAttempt.question_id)
+                select(latest_bank_sq.c.content, latest_bank_sq.c.created_at, BankQuestion)
+                .join(BankQuestion, BankQuestion.id == latest_bank_sq.c.qid)
                 .where(
-                    BankAttempt.passed.is_(False),
-                    BankAttempt.is_revoked.is_(False),
+                    latest_bank_sq.c.rn == 1,
+                    latest_bank_sq.c.passed.is_(False),
                     or_(
                         BankQuestion.title.like(like),
                         BankQuestion.ai_explanation.like(like),
                         BankQuestion.explanation.like(like),
                     ),
                 )
-                .order_by(BankAttempt.created_at.desc())
+                .order_by(latest_bank_sq.c.created_at.desc())
                 .limit(6)
             )
         ).all()
-        for att, q in bank_rows:
+        for att_content, att_created_at, q in bank_rows:
             hits.append(
                 {
                     "source": "bank_question",
                     "title": f"题库第 {q.seq} 题",
                     "course": "",
                     "task_excerpt": _clip(q.title, 220),
-                    "user_answer_excerpt": f"学员作答：{att.content}（正确答案：{q.answer_raw or q.answer}）",
-                    "created_at": att.created_at,
+                    "user_answer_excerpt": f"学员作答：{att_content}（正确答案：{q.answer_raw or q.answer}）",
+                    "created_at": att_created_at,
                     "references": [
                         {
                             "label": f"历史错题：题库第 {q.seq} 题",
@@ -1763,19 +1822,33 @@ async def _tool_create_mindmap(db: AsyncSession, args: dict[str, Any]) -> dict[s
     depth = max(2, min(depth, 5))
 
     if course_id:
-        tree = await generate_mindmap_from_course(db, course_id, depth)
-        title = topic or "课程导图"
+        res = await generate_mindmap_from_course(db, course_id, depth)
+        course_obj = res.get("course") if isinstance(res, dict) else None
+        title = topic or (res.get("title") if isinstance(res, dict) else "") or (
+            course_obj.title if course_obj else "课程导图"
+        )
+        mm_topic = topic or (course_obj.title if course_obj else "")
+        source = "course"
     else:
         if not topic:
             return {"error": "请提供导图主题或课程 ID"}
-        tree = await generate_mindmap_tree(topic, depth, source_text, db)
-        title = topic
-    if not isinstance(tree, dict) or not tree:
+        res = await generate_mindmap_tree(topic, depth, source_text, db)
+        title = (res.get("title") if isinstance(res, dict) else "") or topic
+        mm_topic = topic
+        source = "generate"
+    root = res.get("root") if isinstance(res, dict) else None
+    if not isinstance(root, dict) or not root:
         return {"error": "导图生成结果为空，请重试"}
 
     mm = await create_mindmap(
         db,
-        MindMapCreate(title=title[:120], topic=topic[:200], root=tree, source="generate"),
+        MindMapCreate(
+            title=str(title)[:120],
+            topic=str(mm_topic)[:200],
+            root=root,
+            source=source,
+            course_id=(course_id[:32] if course_id else None),
+        ),
     )
     return {
         "status": "success",

@@ -6,6 +6,7 @@
 3. 纯 Python 标准库 sqlite3 实现，开启 WAL 模式保证高并发读性能与极致稳定性。
 """
 import asyncio
+from contextlib import contextmanager
 import threading
 import json
 import logging
@@ -49,19 +50,30 @@ class RelayDatabase:
                 cls._bank_write_locks[bank_id] = lock
             return lock
 
-    def _get_connection(self) -> sqlite3.Connection:
+    @contextmanager
+    def _get_connection(self):
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            yield conn
+            if conn.in_transaction:
+                conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def init_db_sync(self):
         """同步初始化表结构。"""
         with self._get_connection() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript("""
             CREATE TABLE IF NOT EXISTS courses (
                 id TEXT PRIMARY KEY,
@@ -127,6 +139,7 @@ class RelayDatabase:
                 user_answer TEXT DEFAULT '',
                 is_correct INTEGER DEFAULT 1,
                 is_doubtful INTEGER DEFAULT 0,
+                is_revoked INTEGER DEFAULT 0,
                 created_at TEXT,
                 raw_json TEXT
             );
@@ -275,7 +288,40 @@ class RelayDatabase:
         now_str = _now_iso()
 
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
+
+            def _is_stale_incoming(existing_ts: str, incoming_ts: str) -> bool:
+                """新者胜比较：空串视为最旧，仅在 incoming < existing 时拒绝旧快照覆盖。"""
+                return bool(existing_ts) and incoming_ts < existing_ts
+
+            def _fetch_existing_ts(table: str, ids: list[str]) -> dict[str, str]:
+                out_ts: dict[str, str] = {}
+                for i in range(0, len(ids), 500):
+                    ch = ids[i : i + 500]
+                    ph = ",".join("?" * len(ch))
+                    cursor.execute(f"SELECT id, updated_at FROM {table} WHERE id IN ({ph})", ch)
+                    for row in cursor.fetchall():
+                        out_ts[str(row[0])] = str(row[1] or "")
+                return out_ts
+
+            def _fetch_existing_raw(table: str, ids: list[str], extra_col: str = "") -> dict[str, tuple[str, int]]:
+                out_raw: dict[str, tuple[str, int]] = {}
+                cols = f"id, raw_json{', ' + extra_col if extra_col else ''}"
+                for i in range(0, len(ids), 500):
+                    ch = ids[i : i + 500]
+                    ph = ",".join("?" * len(ch))
+                    cursor.execute(f"SELECT {cols} FROM {table} WHERE id IN ({ph})", ch)
+                    for row in cursor.fetchall():
+                        ts = ""
+                        if row[1]:
+                            try:
+                                ts = str((json.loads(row[1]) or {}).get("updated_at") or "")
+                            except Exception:
+                                ts = ""
+                        extra_v = int(row[2] or 0) if extra_col else 0
+                        out_raw[str(row[0])] = (ts, extra_v)
+                return out_raw
 
             # 墓碑过滤前置（v0.5.8 全量体检 P2-3）：此前仅凭本包携带的墓碑过滤
             # banks/questions/attempts/mistakes，另一设备尚未 pull 删除时 push 的
@@ -292,9 +338,15 @@ class RelayDatabase:
                 c for c in (payload.get("courses") or [])
                 if str(c.get("id") or "") not in _tomb_ids
             ]
+            _existing_course_ts = _fetch_existing_ts(
+                "courses", [str(c["id"]) for c in courses if c.get("id")]
+            )
             for c in courses:
                 cid = c.get("id")
                 if not cid:
+                    continue
+                incoming_c_ts = str(c.get("updated_at") or "")
+                if _is_stale_incoming(_existing_course_ts.get(str(cid), ""), incoming_c_ts):
                     continue
                 cursor.execute(
                     """
@@ -336,10 +388,16 @@ class RelayDatabase:
                 if str(d.get("id") or "") not in _tomb_ids
                 and str(d.get("course_id") or "") not in _tomb_ids
             ]
+            _existing_doc_ts = _fetch_existing_ts(
+                "documents", [str(d["id"]) for d in documents if d.get("id")]
+            )
             for d in documents:
                 did = d.get("id")
                 cid = d.get("course_id")
                 if not did or not cid:
+                    continue
+                incoming_d_ts = str(d.get("updated_at") or "")
+                if _is_stale_incoming(_existing_doc_ts.get(str(did), ""), incoming_d_ts):
                     continue
                 cursor.execute(
                     """
@@ -378,9 +436,15 @@ class RelayDatabase:
             banks = payload.get("banks") or payload.get("question_banks") or []
             # 墓碑先行过滤（v0.5.8 体检 P1；P2-3 起全集前置见函数开头）
             banks = [b for b in banks if str(b.get("id") or "") not in _tomb_ids]
+            _existing_bank_ts = _fetch_existing_ts(
+                "question_banks", [str(b["id"]) for b in banks if b.get("id")]
+            )
             for b in banks:
                 bid = b.get("id")
                 if not bid:
+                    continue
+                incoming_b_ts = str(b.get("updated_at") or "")
+                if _is_stale_incoming(_existing_bank_ts.get(str(bid), ""), incoming_b_ts):
                     continue
                 cursor.execute(
                     """
@@ -417,10 +481,17 @@ class RelayDatabase:
                 if str(q.get("id") or "") not in _tomb_ids
                 and str(q.get("bank_id") or "") not in _tomb_ids
             ]
+            _existing_q_raw = _fetch_existing_raw(
+                "bank_questions", [str(q["id"]) for q in questions if q.get("id")]
+            )
             for q in questions:
                 qid = q.get("id")
                 bid = q.get("bank_id")
                 if not qid or not bid:
+                    continue
+                incoming_q_ts = str(q.get("updated_at") or "")
+                existing_q_ts = _existing_q_raw.get(str(qid), ("", 0))[0]
+                if _is_stale_incoming(existing_q_ts, incoming_q_ts):
                     continue
                 opts = q.get("options", [])
                 opts_str = json.dumps(opts, ensure_ascii=False) if isinstance(opts, (list, dict)) else str(opts)
@@ -598,12 +669,24 @@ class RelayDatabase:
                 and str(a.get("bank_id") or "") not in _tomb_ids
                 and str(a.get("question_id") or "") not in _tomb_ids
             ]
+            _existing_att_raw = _fetch_existing_raw(
+                "bank_attempts", [str(a["id"]) for a in attempts if a.get("id")], extra_col="is_revoked"
+            )
             for att in attempts:
                 aid = att.get("id")
                 bid = att.get("bank_id")
                 qid = att.get("question_id")
                 if not aid or not bid or not qid:
                     continue
+                incoming_a_ts = str(att.get("updated_at") or "")
+                existing_a_ts, existing_revoked = _existing_att_raw.get(str(aid), ("", 0))
+                if _is_stale_incoming(existing_a_ts, incoming_a_ts):
+                    continue
+                incoming_revoked = bool(att.get("is_revoked", False))
+                # 保护已撤回状态不被无 updated_at 的旧快照翻回 False
+                if existing_revoked and not incoming_revoked and not incoming_a_ts:
+                    incoming_revoked = True
+                    att = {**att, "is_revoked": True}
                 # 字段兼容（v0.5.1 体检 P1）：桌面端 BankAttempt 列名是 passed/content，
                 # 此前只读 user_answer/is_correct → 本地键不存在时 is_correct 恒缺省 True，
                 # 云端统计变成 100% 正确率。以 passed/content 为主，旧字段名兜底。
@@ -629,7 +712,7 @@ class RelayDatabase:
                         str(user_ans),
                         1 if passed_val else 0,
                         1 if att.get("is_doubtful", False) else 0,
-                        1 if att.get("is_revoked", False) else 0,
+                        1 if incoming_revoked else 0,
                         att.get("created_at", now_str),
                         json.dumps(att, ensure_ascii=False),
                     ),
@@ -641,9 +724,15 @@ class RelayDatabase:
                 mm for mm in (payload.get("mindmaps") or [])
                 if str(mm.get("id") or "") not in _tomb_ids
             ]
+            _existing_mm_ts = _fetch_existing_ts(
+                "mindmaps", [str(mm["id"]) for mm in mindmaps if mm.get("id")]
+            )
             for mm in mindmaps:
                 mmid = mm.get("id")
                 if not mmid:
+                    continue
+                incoming_m_ts = str(mm.get("updated_at") or "")
+                if _is_stale_incoming(_existing_mm_ts.get(str(mmid), ""), incoming_m_ts):
                     continue
                 nodes_val = mm.get("nodes", [])
                 nodes_str = json.dumps(nodes_val, ensure_ascii=False) if isinstance(nodes_val, (list, dict)) else str(nodes_val)
@@ -677,10 +766,16 @@ class RelayDatabase:
                 if str(a.get("id") or "") not in _tomb_ids
                 and str(a.get("document_id") or "") not in _tomb_ids
             ]
+            _existing_ann_ts = _fetch_existing_ts(
+                "annotations", [str(a["id"]) for a in annotations if a.get("id")]
+            )
             for a in annotations:
                 aid = a.get("id")
                 did = a.get("document_id")
                 if not aid or not did:
+                    continue
+                incoming_ann_ts = str(a.get("updated_at") or "")
+                if _is_stale_incoming(_existing_ann_ts.get(str(aid), ""), incoming_ann_ts):
                     continue
                 anchor_val = a.get("anchor", {})
                 anchor_str = json.dumps(anchor_val, ensure_ascii=False) if isinstance(anchor_val, dict) else str(anchor_val)
@@ -1201,6 +1296,7 @@ class RelayDatabase:
                     SELECT question_id, is_correct, is_doubtful,
                            ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn
                     FROM bank_attempts
+                    WHERE is_revoked = 0
                 ) a
                 JOIN bank_questions q ON q.id = a.question_id
                 WHERE a.rn = 1 AND (a.is_correct = 0 OR a.is_doubtful = 1)
@@ -1236,14 +1332,14 @@ class RelayDatabase:
                            SUM(CASE WHEN is_correct = 0 THEN 1 ELSE 0 END) AS wrong_count,
                            MAX(created_at) AS last_attempt_at
                     FROM bank_attempts
-                    WHERE bank_id = ?
+                    WHERE bank_id = ? AND is_revoked = 0
                     GROUP BY question_id
                 ) s ON s.question_id = q.id
                 JOIN (
                     SELECT question_id, is_correct, is_doubtful,
                            ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn
                     FROM bank_attempts
-                    WHERE bank_id = ?
+                    WHERE bank_id = ? AND is_revoked = 0
                 ) a ON a.question_id = q.id AND a.rn = 1
                 WHERE q.bank_id = ? AND (a.is_correct = 0 OR a.is_doubtful = 1)
                 ORDER BY s.last_attempt_at DESC
@@ -1395,19 +1491,32 @@ class RelayDatabase:
             "misconceptions": [],
             "updated_at": now_str,
         }
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                INSERT INTO learner_profile (id, data, updated_at)
-                VALUES ('local', ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    data = excluded.data,
-                    updated_at = excluded.updated_at
-                """,
-                (json.dumps(fresh, ensure_ascii=False), now_str),
-            )
-            conn.commit()
+        with self._profile_lock:
+            current = self.get_learner_profile_sync()
+            old_m_ids = [
+                str(m.get("id"))
+                for m in (current.get("misconceptions") or [])
+                if isinstance(m, dict) and m.get("id")
+            ]
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                for mid in old_m_ids:
+                    cursor.execute(
+                        "INSERT INTO sync_tombstones (object_id, kind, deleted_at) VALUES (?, 'misconception', ?) "
+                        "ON CONFLICT(object_id) DO NOTHING",
+                        (mid, now_str),
+                    )
+                cursor.execute(
+                    """
+                    INSERT INTO learner_profile (id, data, updated_at)
+                    VALUES ('local', ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        data = excluded.data,
+                        updated_at = excluded.updated_at
+                    """,
+                    (json.dumps(fresh, ensure_ascii=False), now_str),
+                )
+                conn.commit()
         return fresh
 
     async def reset_learner_profile(self) -> dict[str, Any]:
@@ -1428,6 +1537,12 @@ class RelayDatabase:
 
             with self._get_connection() as conn:
                 cursor = conn.cursor()
+                if misconception_id:
+                    cursor.execute(
+                        "INSERT INTO sync_tombstones (object_id, kind, deleted_at) VALUES (?, 'misconception', ?) "
+                        "ON CONFLICT(object_id) DO NOTHING",
+                        (misconception_id, now_str),
+                    )
                 cursor.execute(
                     """
                     INSERT INTO learner_profile (id, data, updated_at)
@@ -1509,7 +1624,7 @@ class RelayDatabase:
                 FROM (
                     SELECT question_id, is_correct, is_doubtful,
                            ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn
-                    FROM bank_attempts WHERE bank_id = ?
+                    FROM bank_attempts WHERE bank_id = ? AND is_revoked = 0
                 ) WHERE rn = 1
                 """,
                 (bank_id,),
@@ -1770,7 +1885,7 @@ class RelayDatabase:
                 # v0.5.3 已改全量重判，云端独立刷题路径此刻对齐）
                 cursor.execute(
                     """
-                    SELECT id, user_answer, is_correct, is_doubtful
+                    SELECT id, user_answer, is_correct, is_doubtful, raw_json
                     FROM bank_attempts WHERE question_id = ?
                     ORDER BY created_at
                     """,
@@ -1784,9 +1899,15 @@ class RelayDatabase:
                     for r in att_rows
                 ):
                     if bool(new_passed) != bool(att_row[2]):
+                        try:
+                            att_raw = json.loads(att_row[4]) if att_row[4] else {}
+                        except Exception:
+                            att_raw = {}
+                        att_raw["passed"] = bool(new_passed)
+                        att_raw["updated_at"] = raw_d["updated_at"]
                         cursor.execute(
-                            "UPDATE bank_attempts SET is_correct = ? WHERE id = ?",
-                            (1 if new_passed else 0, att_row[0]),
+                            "UPDATE bank_attempts SET is_correct = ?, raw_json = ? WHERE id = ?",
+                            (1 if new_passed else 0, json.dumps(att_raw, ensure_ascii=False), att_row[0]),
                         )
                 if att_row is not None:
                     att_id = att_row[0]
@@ -1830,6 +1951,7 @@ class RelayDatabase:
     def save_question_ai_explanation_sync(self, question_id: str, ai_explanation: str) -> None:
         """持久化保存云端生成的错题 AI 解析。"""
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             cursor.execute("SELECT raw_json FROM bank_questions WHERE id = ?", (question_id,))
             row = cursor.fetchone()
@@ -1837,6 +1959,7 @@ class RelayDatabase:
                 return
             raw_d = json.loads(row[0]) if row[0] else {}
             raw_d["ai_explanation"] = ai_explanation
+            raw_d["updated_at"] = _now_iso()
             cursor.execute(
                 "UPDATE bank_questions SET raw_json = ? WHERE id = ?",
                 (json.dumps(raw_d, ensure_ascii=False), question_id),

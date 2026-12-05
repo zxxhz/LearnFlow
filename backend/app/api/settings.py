@@ -72,8 +72,18 @@ def _load_llm_json(row: AppSetting) -> dict:
 def _masked_out(row: AppSetting) -> SettingsOut:
     llm_data = _load_llm_json(row)
     llm = LLMConfig(**{k: v for k, v in llm_data.items() if k in LLMConfig.model_fields})
-    scenes = ScenesConfig(**(llm_data.get("scenes") or {}))
-    prefs = Preferences(**json.loads(row.preferences))
+    raw_scenes = llm_data.get("scenes")
+    try:
+        scenes = ScenesConfig(**raw_scenes) if isinstance(raw_scenes, dict) else ScenesConfig()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("本地设置 scenes 字段损坏（%s），已回落默认配置", e)
+        scenes = ScenesConfig()
+    try:
+        raw_prefs = json.loads(row.preferences)
+        prefs = Preferences(**raw_prefs) if isinstance(raw_prefs, dict) else Preferences()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("本地设置 preferences 字段损坏（%s），已回落默认配置", e)
+        prefs = Preferences()
     return SettingsOut.masked(llm, scenes, prefs)
 
 

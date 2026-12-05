@@ -869,6 +869,8 @@ export interface RelayConfig {
   enabled: boolean;
   server_url: string;
   token?: string;
+  has_server_token?: boolean;
+  server_token_masked?: string;
   auto_sync?: boolean;
   ai_mode?: RelayAiMode;
   effective_ai_mode?: "cloud" | "local";

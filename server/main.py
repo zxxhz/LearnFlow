@@ -94,6 +94,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("AI 执行模式: %s", settings.ai_mode)
     logger.info("服务端内置 LLM 配置就绪: %s (模型: %s)", settings.is_server_llm_configured(), settings.server_llm_model)
     logger.info("Token鉴权启用: %s (强制模式: %s)", settings.is_auth_enabled(), settings.relay_auth_required)
+    if settings.relay_auth_required and not settings.relay_server_token:
+        logger.warning(
+            "安全提示: RELAY_AUTH_REQUIRED=true 但 RELAY_SERVER_TOKEN 为空，当前所有受保护接口将拒绝访问；"
+            "请配置 RELAY_SERVER_TOKEN 后重启服务。"
+        )
     logger.info("静态资源目录: %s", settings.static_dir)
     logger.info("数据存储目录: %s", settings.data_dir)
 
@@ -320,10 +325,44 @@ async def get_default_bank_prompt():
     return {"default_prompt": DEFAULT_BANK_AI_PROMPT}
 
 
+async def _read_json_dict(request: Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="请求体必须为合法 JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
+    return data
+
+
+async def _read_limited_body(request: Request, max_bytes: int) -> bytes:
+    cl = request.headers.get("content-length")
+    if cl:
+        try:
+            if int(cl) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"请求体超过上限 ({max_bytes} 字节)",
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"请求体超过上限 ({max_bytes} 字节)",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/api/banks/polish-prompt")
 async def polish_bank_prompt(request: Request):
     """润色题库 AI 提示词。"""
-    body = await request.json()
+    body = await _read_json_dict(request)
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
@@ -355,11 +394,12 @@ async def submit_bank_attempt(body: BankAttemptRequest):
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "POST", "/api/banks/attempts", body=json.dumps(body.model_dump()).encode("utf-8")
             )
-            # 本地成功后云端也备份落库（保证离线与双向同步数据一致）
-            try:
-                await relay_db.submit_bank_attempt(body.question_id, body.content, body.is_doubtful)
-            except Exception as e:
-                logger.warning("作答云端备份落库失败（不影响本地结果）: %s", e)
+            # 仅本地成功时云端备份落库（保证离线与双向同步数据一致）
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.submit_bank_attempt(body.question_id, body.content, body.is_doubtful)
+                except Exception as e:
+                    logger.warning("作答云端备份落库失败（不影响本地结果）: %s", e)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
         except Exception as e:
             logger.warning("作答隧道转发本地失败，回退云端判分: %s", e)
@@ -457,23 +497,58 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
     mode = (settings.ai_mode or "auto").lower()
     body_bytes = json.dumps(body.model_dump()).encode("utf-8")
 
+    if mode == "local" and not tunnel_manager.is_worker_online():
+        raise HTTPException(status_code=503, detail="本地 AI 节点未连接，当前设置为「强制本地模式 (local)」")
+
     if mode in ("local", "auto") and tunnel_manager.is_worker_online():
-        try:
-            stream_iter = tunnel_manager.dispatch_request(
-                method="POST",
-                path=f"/api/banks/questions/{question_id}/ai-explain",
-                headers=dict(request.headers),
-                body=body_bytes,
-            )
-            return StreamingResponse(
-                stream_iter,
-                media_type="text/event-stream",
-                headers=SSE_HEADERS,
-            )
-        except Exception as e:
-            if mode == "local":
-                raise HTTPException(status_code=503, detail=f"本地节点调用失败: {e}")
-            logger.warning("本地 Worker 异常，回退云端 LLM: %s", e)
+        async def _worker_explain_gen():
+            emitted = False
+            try:
+                async for chunk in tunnel_manager.dispatch_request(
+                    method="POST",
+                    path=f"/api/banks/questions/{question_id}/ai-explain",
+                    headers=dict(request.headers),
+                    body=body_bytes,
+                ):
+                    emitted = True
+                    yield chunk
+                return
+            except (WorkerOfflineError, WorkerRequestTimeoutError) as e:
+                logger.warning("ai-explain 本地 Worker 异常: %s", e)
+                if emitted or mode == "local" or not settings.is_server_llm_configured():
+                    err_detail = "本地节点流式中途中断，本次解析不完整，请重试。" if emitted else "本地节点调用失败，请稍后重试。"
+                    yield f"data: {json.dumps({'type': 'error', 'detail': err_detail}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    return
+
+            # 未下发过本地分片且 auto 模式云端已配置：平滑回退云端解析
+            q_fb = await relay_db.get_question_by_id(question_id)
+            if not q_fb:
+                yield f"data: {json.dumps({'type': 'error', 'detail': '题目不存在'}, ensure_ascii=False)}\n\n".encode("utf-8")
+                return
+            bank_fb = await relay_db.get_bank(q_fb["bank_id"]) or {}
+            sys_p, msgs = build_server_explain_messages(bank_fb, q_fb, body.picked)
+            acc: list[str] = []
+            try:
+                async for delta in server_llm_service.stream_chat(msgs, system_prompt=sys_p):
+                    acc.append(delta)
+                    yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n".encode("utf-8")
+            except Exception as exc:
+                logger.error("云端回退解析异常: %s", exc)
+                yield f"data: {json.dumps({'type': 'error', 'detail': '云端解析服务调用失败'}, ensure_ascii=False)}\n\n".encode("utf-8")
+                return
+            full = "".join(acc).strip()
+            if full:
+                try:
+                    await relay_db.save_question_ai_explanation(question_id, full)
+                except Exception as save_err:
+                    logger.warning("缓存云端 AI 解析失败: %s", save_err)
+            yield b'data: {"type": "done"}\n\n'
+
+        return StreamingResponse(
+            _worker_explain_gen(),
+            media_type="text/event-stream",
+            headers=SSE_HEADERS,
+        )
 
     if not settings.is_server_llm_configured():
         raise HTTPException(status_code=400, detail="服务端尚未配置大模型，请在设置中配置 SERVER_LLM_API_KEY")
@@ -492,7 +567,8 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
                 accumulated.append(delta)
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
         except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
+            logger.error("云端 AI 解析流异常: %s", exc)
+            yield f"data: {json.dumps({'type': 'error', 'detail': '云端解析服务调用失败'}, ensure_ascii=False)}\n\n"
             return
 
         full_text = "".join(accumulated).strip()
@@ -514,16 +590,17 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
 @app.patch("/api/banks/questions/{question_id}")
 async def update_bank_question(question_id: str, request: Request):
     """更新题目内容或答案（纠错改题）。"""
-    body = await request.json()
+    body = await _read_json_dict(request)
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "PATCH", f"/api/banks/questions/{question_id}", body=json.dumps(body).encode("utf-8")
             )
-            try:
-                await relay_db.update_bank_question(question_id, body)
-            except Exception as e:
-                logger.warning("改题云端备份失败（不影响本地结果）: %s", e)
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.update_bank_question(question_id, body)
+                except Exception as e:
+                    logger.warning("改题云端备份失败（不影响本地结果）: %s", e)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
         except Exception as e:
             logger.warning("改题隧道转发本地失败，回退云端原生改题: %s", e)
@@ -537,13 +614,13 @@ async def update_bank_question(question_id: str, request: Request):
 @app.patch("/api/banks/{bank_id}")
 async def update_bank(bank_id: str, request: Request):
     """更新题库名称或自定义 AI 提示词。"""
-    body = await request.json()
+    body = await _read_json_dict(request)
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "PATCH", f"/api/banks/{bank_id}", body=json.dumps(body).encode("utf-8")
             )
-            if "ai_prompt" in body:
+            if 200 <= status_code < 300 and "ai_prompt" in body:
                 try:
                     await relay_db.update_bank_prompt(bank_id, str(body["ai_prompt"]))
                 except Exception as e:
@@ -620,7 +697,9 @@ async def get_server_settings():
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, body = await tunnel_manager.dispatch_full("GET", "/api/settings")
-            return Response(content=body, status_code=status_code, media_type="application/json")
+            if status_code < 400:
+                return Response(content=body, status_code=status_code, media_type="application/json")
+            logger.debug("GET /api/settings 隧道返回 %s，降级返回云端配置", status_code)
         except Exception:
             pass
 
@@ -678,8 +757,12 @@ async def update_study_profile(request: Request):
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "PUT", "/api/study/profile", body=body_bytes
             )
-            # 本地更新成功后，也同步更新云端数据库
-            await relay_db.update_learner_profile(background_summary=bg, socratic_mode=sm)
+            # 仅本地更新成功后才同步更新云端数据库
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.update_learner_profile(background_summary=bg, socratic_mode=sm)
+                except Exception as backup_err:
+                    logger.warning("画像云端备份落库失败（不影响本地结果）: %s", backup_err)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
         except Exception as e:
             logger.warning("画像更新隧道转发本地失败，回退云端独立执行: %s", e)
@@ -695,7 +778,11 @@ async def reset_study_profile():
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, body = await tunnel_manager.dispatch_full("POST", "/api/study/profile/reset")
-            await relay_db.reset_learner_profile()
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.reset_learner_profile()
+                except Exception as backup_err:
+                    logger.warning("重置画像云端备份失败（不影响本地结果）: %s", backup_err)
             return Response(content=body, status_code=status_code, media_type="application/json")
         except Exception:
             pass
@@ -711,7 +798,11 @@ async def delete_study_misconception(misconception_id: str):
             status_code, _, body = await tunnel_manager.dispatch_full(
                 "DELETE", f"/api/study/profile/misconceptions/{misconception_id}"
             )
-            await relay_db.delete_misconception(misconception_id)
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.delete_misconception(misconception_id)
+                except Exception as backup_err:
+                    logger.warning("删除盲区云端备份失败（不影响本地结果）: %s", backup_err)
             return Response(content=body, status_code=status_code, media_type="application/json")
         except Exception:
             pass
@@ -796,7 +887,7 @@ async def proxy_api_catch_all(request: Request, full_path: str):
     accept_header = request.headers.get("accept", "")
     is_stream_expected = "text/event-stream" in accept_header
 
-    body = await request.body()
+    body = await _read_limited_body(request, settings.max_proxy_body_bytes)
     query_params = dict(request.query_params)
     headers = dict(request.headers)
 
@@ -808,26 +899,40 @@ async def proxy_api_catch_all(request: Request, full_path: str):
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"detail": "本地客户端未连接，无法读取该实时流", "worker_online": False},
             )
-        try:
-            stream_iter = tunnel_manager.dispatch_request(
-                method=request.method,
-                path=path,
-                headers=headers,
-                query_params=query_params,
-                body=b"",
-            )
-            return StreamingResponse(
-                stream_iter,
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
-            )
-        except Exception as e:
-            logger.error("SSE 读流隧道透传异常: %s", e)
-            return JSONResponse(status_code=500, content={"detail": f"实时流传透异常: {e}"})
+        async def _sse_read_gen():
+            try:
+                async for chunk in tunnel_manager.dispatch_request(
+                    method=request.method,
+                    path=path,
+                    headers=headers,
+                    query_params=query_params,
+                    body=b"",
+                ):
+                    yield chunk
+            except (WorkerOfflineError, WorkerRequestTimeoutError) as e:
+                logger.warning("SSE 读流隧道透传中断: %s", e)
+                yield (
+                    "data: "
+                    + json.dumps({"type": "error", "detail": str(e)}, ensure_ascii=False)
+                    + "\n\n"
+                ).encode("utf-8")
+            except Exception as e:
+                logger.error("SSE 读流隧道透传异常: %s", e)
+                yield (
+                    "data: "
+                    + json.dumps({"type": "error", "detail": "实时流传透异常"}, ensure_ascii=False)
+                    + "\n\n"
+                ).encode("utf-8")
+
+        return StreamingResponse(
+            _sse_read_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # 1. 真 LLM 问答/生成的流式请求：统一进入 dispatch_ai_request
     is_llm_qa = request.method == "POST" and (
@@ -836,6 +941,11 @@ async def proxy_api_catch_all(request: Request, full_path: str):
         or path.endswith(_LLM_QA_SUFFIXES)
     )
     if is_llm_qa:
+        if (settings.ai_mode or "auto").lower() == "local" and not tunnel_manager.is_worker_online():
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": "本地 AI 节点未连接，当前设置为「强制本地模式 (local)」，请启动本地客户端。", "worker_online": False},
+            )
         try:
             stream_iter = dispatch_ai_request(
                 method=request.method,
@@ -855,7 +965,7 @@ async def proxy_api_catch_all(request: Request, full_path: str):
             )
         except Exception as e:
             logger.error("AI 调度转发异常: %s", e)
-            return JSONResponse(status_code=500, content={"detail": f"AI 调度转发异常: {e}"})
+            return JSONResponse(status_code=500, content={"detail": "AI 调度转发异常"})
 
     # 2. 普通 REST 请求
     if not tunnel_manager.is_worker_online():
@@ -889,7 +999,7 @@ async def proxy_api_catch_all(request: Request, full_path: str):
         )
     except Exception as e:
         logger.error("反向代理通用请求异常: %s", e)
-        return JSONResponse(status_code=500, content={"detail": f"中转转发请求异常: {e}"})
+        return JSONResponse(status_code=500, content={"detail": "中转转发请求异常"})
 
 
 # ----------------------------------------------------
