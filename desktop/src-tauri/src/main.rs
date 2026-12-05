@@ -399,7 +399,7 @@ fn main() {
                     if spawned {
                         let died = {
                             let state = handle.state::<Backend>();
-                            match state.0.lock() {
+                            let res = match state.0.lock() {
                                 Ok(mut guard) => match guard.as_mut() {
                                     Some(pw) => pw
                                         .child
@@ -409,7 +409,8 @@ fn main() {
                                     None => true,
                                 },
                                 Err(_) => true,
-                            }
+                            };
+                            res
                         };
                         if died {
                             break;
@@ -439,13 +440,14 @@ fn main() {
                     }
                     let child_exited = {
                         let state = handle.state::<Backend>();
-                        match state.0.lock() {
+                        let res = match state.0.lock() {
                             Ok(mut guard) => match guard.as_mut() {
                                 Some(pw) => matches!(pw.child.try_wait(), Ok(Some(_))),
                                 None => false,
                             },
                             Err(_) => false,
-                        }
+                        };
+                        res
                     };
                     if !child_exited && backend_ready(port) {
                         continue;
