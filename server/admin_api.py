@@ -1,0 +1,589 @@
+"""管理后台 API（/api/admin/*）。
+
+独立管理员会话 + 强制 TOTP 二次验证；用户/Key 手动创建、随机生成默认 key、
+禁用/轮换即时断开 Worker；站点备案配置；最后使用时间查看。
+管理员接口不读取、不展示任何用户的私有 LLM 配置或 AI 用量。
+"""
+from __future__ import annotations
+
+import hmac
+import re
+import urllib.parse
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from server.admin_auth import (
+    ADMIN_COOKIE_NAME,
+    ADMIN_SESSION_HOURS,
+    MAX_PENDING_ATTEMPTS,
+    PENDING_TTL_SECONDS,
+    admin_rate_limiter,
+    build_otpauth_uri,
+    check_same_origin,
+    clear_setup_token_file,
+    client_ip_of,
+    ensure_setup_token,
+    generate_recovery_codes,
+    generate_totp_secret,
+    get_optional_admin_session,
+    hash_password,
+    hash_pending_token,
+    is_https_request,
+    make_qr_data_uri,
+    new_pending_token,
+    new_session_tokens,
+    require_admin,
+    session_expiry_iso,
+    verify_password,
+    verify_recovery_code,
+    verify_totp,
+)
+from server.admin_db import (
+    admin_db,
+    generate_api_key,
+    hash_api_key,
+    make_key_prefix,
+)
+from server.api_system import get_version_info, perform_system_update
+from server.config import settings
+from server.tunnel import tunnel_manager
+
+router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
+_KEY_RE = re.compile(r"^[A-Za-z0-9._~-]{16,128}$")
+
+
+def _client_ip(request: Request) -> str:
+    return client_ip_of(request)
+
+
+def _verify_setup_token(provided: str) -> bool:
+    expected = ensure_setup_token()
+    return bool(provided) and hmac.compare_digest(provided.strip(), expected)
+
+
+def _session_response(payload: dict[str, Any], admin_id: int, username: str, request: Request) -> JSONResponse:
+    raw, session_hash, csrf = new_session_tokens()
+    expires = session_expiry_iso()
+    admin_db.create_session(
+        session_hash,
+        admin_id,
+        csrf,
+        expires,
+        ip=_client_ip(request),
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    body = {
+        **payload,
+        "authenticated": True,
+        "admin": {"username": username},
+        "csrf_token": csrf,
+        "expires_at": expires,
+    }
+    resp = JSONResponse(body)
+    resp.set_cookie(
+        ADMIN_COOKIE_NAME,
+        raw,
+        max_age=ADMIN_SESSION_HOURS * 3600,
+        path="/",
+        samesite="lax",
+        httponly=True,
+        secure=is_https_request(request),
+    )
+    return resp
+
+
+def _audit(request: Request, action: str, target: str = "", detail: str = "", admin_username: str = "") -> None:
+    admin_db.add_audit(
+        admin_username=admin_username or "",
+        action=action,
+        target=target,
+        ip=_client_ip(request),
+        detail=detail,
+    )
+
+
+def _mask_recovery_count(stored_json: str) -> int:
+    import json
+
+    try:
+        data = json.loads(stored_json or "[]")
+        return len(data) if isinstance(data, list) else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+# ---------------- 公共：会话状态 / 首次初始化 / 登录 ----------------
+@router.get("/session")
+async def get_session(request: Request):
+    sess = get_optional_admin_session(request)
+    needs_setup = not admin_db.has_admin()
+    if sess:
+        return {
+            "needs_setup": False,
+            "authenticated": True,
+            "admin": {"username": sess["admin_username"]},
+            "csrf_token": sess["csrf_token"],
+            "expires_at": sess["expires_at"],
+        }
+    return {"needs_setup": needs_setup, "authenticated": False}
+
+
+class SetupRequest(BaseModel):
+    setup_token: str = Field(min_length=1)
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/setup")
+async def admin_setup(req: SetupRequest, request: Request):
+    """首次初始化管理员：校验一次性初始化码，创建账号并返回 TOTP 绑定信息。"""
+    check_same_origin(request)
+    if admin_db.has_admin():
+        raise HTTPException(status_code=409, detail="管理员已初始化，请直接登录")
+    ip = _client_ip(request)
+    rl_key = f"setup:{ip}"
+    if admin_rate_limiter.is_blocked(rl_key):
+        raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
+    if not _verify_setup_token(req.setup_token):
+        admin_rate_limiter.record_failure(rl_key)
+        raise HTTPException(status_code=400, detail="初始化码错误")
+    username = req.username.strip()
+    if not USERNAME_RE.match(username):
+        raise HTTPException(status_code=400, detail="用户名需为 3-64 位字母/数字/下划线/点/短横线")
+    password = req.password
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="密码至少 8 位")
+
+    admin_id = admin_db.create_admin(username, hash_password(password))
+    secret = generate_totp_secret()
+    pending = new_pending_token()
+    admin_db.create_pending(
+        hash_pending_token(pending),
+        kind="setup",
+        admin_id=admin_id,
+        secret=secret,
+        ttl_seconds=PENDING_TTL_SECONDS,
+    )
+    clear_setup_token_file()
+    admin_rate_limiter.reset(rl_key)
+    _audit(request, "admin.setup.created", target=username, admin_username=username)
+    uri = build_otpauth_uri(secret, username)
+    return {
+        "ok": True,
+        "step": "enroll",
+        "pending_token": pending,
+        "username": username,
+        "secret": secret,
+        "otpauth_uri": uri,
+        "qr_data_uri": make_qr_data_uri(uri),
+        "message": "请用验证器 App 扫描二维码或手动录入密钥，然后输入 6 位验证码完成绑定",
+    }
+
+
+class PendingVerifyRequest(BaseModel):
+    pending_token: str = Field(min_length=1)
+    code: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/setup/verify")
+async def admin_setup_verify(req: PendingVerifyRequest, request: Request):
+    check_same_origin(request)
+    ip = _client_ip(request)
+    rl_key = f"setup-verify:{ip}"
+    if admin_rate_limiter.is_blocked(rl_key):
+        raise HTTPException(status_code=429, detail="验证尝试次数过多，请稍后再试")
+    pending_hash = hash_pending_token(req.pending_token)
+    pending = admin_db.get_pending(pending_hash)
+    if not pending or pending["kind"] != "setup" or not pending.get("admin_id"):
+        raise HTTPException(status_code=400, detail="绑定会话已失效，请重新初始化")
+    if pending["attempts"] >= MAX_PENDING_ATTEMPTS:
+        admin_db.delete_pending(pending_hash)
+        raise HTTPException(status_code=429, detail="验证尝试次数过多，请重新初始化")
+    if not verify_totp(pending["secret"], req.code):
+        admin_db.bump_pending_attempt(pending_hash)
+        admin_rate_limiter.record_failure(rl_key)
+        raise HTTPException(status_code=400, detail="验证码错误，请检查验证器时间后重试")
+
+    admin = admin_db.get_admin_by_id(int(pending["admin_id"]))
+    if not admin:
+        raise HTTPException(status_code=400, detail="管理员账号不存在")
+    codes, codes_hash = generate_recovery_codes()
+    admin_db.update_admin_totp(admin["id"], pending["secret"], True, codes_hash)
+    admin_db.delete_pending(pending_hash)
+    admin_db.mark_admin_login(admin["id"])
+    admin_rate_limiter.reset(rl_key)
+    _audit(request, "admin.setup.completed", target=admin["username"], admin_username=admin["username"])
+    return _session_response(
+        {"ok": True, "recovery_codes": codes, "message": "2FA 绑定成功，请妥善保存恢复码"},
+        admin["id"],
+        admin["username"],
+        request,
+    )
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/login")
+async def admin_login(req: LoginRequest, request: Request):
+    check_same_origin(request)
+    ip = _client_ip(request)
+    username = req.username.strip()
+    rl_key = f"login:{ip}:{username.lower()}"
+    if admin_rate_limiter.is_blocked(rl_key):
+        raise HTTPException(status_code=429, detail="登录失败次数过多，请 5 分钟后再试")
+    admin = admin_db.get_admin_by_username(username)
+    if not admin or not verify_password(req.password, admin["password_hash"]):
+        admin_rate_limiter.record_failure(rl_key)
+        _audit(request, "admin.login.failed", target=username, detail="password", admin_username=username)
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    admin_rate_limiter.reset(rl_key)
+
+    pending = new_pending_token()
+    if admin["totp_enabled"] and admin["totp_secret"]:
+        admin_db.create_pending(
+            hash_pending_token(pending),
+            kind="login",
+            admin_id=admin["id"],
+            ttl_seconds=PENDING_TTL_SECONDS,
+        )
+        return {"ok": True, "step": "totp", "pending_token": pending}
+
+    # 未绑定 2FA（例如 CLI 重置后），密码通过后强制先绑定 TOTP
+    secret = generate_totp_secret()
+    admin_db.create_pending(
+        hash_pending_token(pending),
+        kind="enroll",
+        admin_id=admin["id"],
+        secret=secret,
+        ttl_seconds=PENDING_TTL_SECONDS,
+    )
+    uri = build_otpauth_uri(secret, admin["username"])
+    return {
+        "ok": True,
+        "step": "enroll",
+        "pending_token": pending,
+        "secret": secret,
+        "otpauth_uri": uri,
+        "qr_data_uri": make_qr_data_uri(uri),
+        "message": "当前管理员尚未绑定 2FA，请先绑定验证器",
+    }
+
+
+@router.post("/login/verify")
+async def admin_login_verify(req: PendingVerifyRequest, request: Request):
+    check_same_origin(request)
+    ip = _client_ip(request)
+    pending_hash = hash_pending_token(req.pending_token)
+    pending = admin_db.get_pending(pending_hash)
+    if not pending or pending["kind"] not in ("login", "enroll") or not pending.get("admin_id"):
+        raise HTTPException(status_code=400, detail="登录验证已过期，请重新输入账号密码")
+    admin = admin_db.get_admin_by_id(int(pending["admin_id"]))
+    if not admin:
+        raise HTTPException(status_code=400, detail="管理员账号不存在")
+    rl_key = f"totp:{ip}:{admin['id']}"
+    if admin_rate_limiter.is_blocked(rl_key):
+        raise HTTPException(status_code=429, detail="验证码尝试次数过多，请稍后再试")
+    if pending["attempts"] >= MAX_PENDING_ATTEMPTS:
+        admin_db.delete_pending(pending_hash)
+        raise HTTPException(status_code=429, detail="验证码尝试次数过多，请重新登录")
+
+    code = req.code.strip()
+    ok = False
+    new_codes_plain: Optional[list[str]] = None
+    if pending["kind"] == "enroll":
+        if verify_totp(pending["secret"], code):
+            codes, codes_hash = generate_recovery_codes()
+            new_codes_plain = codes
+            admin_db.update_admin_totp(admin["id"], pending["secret"], True, codes_hash)
+            ok = True
+    else:
+        if verify_totp(admin["totp_secret"], code):
+            ok = True
+        else:
+            matched, remaining_json = verify_recovery_code(code, admin["recovery_codes"])
+            if matched:
+                admin_db.update_admin_recovery_codes(admin["id"], remaining_json)
+                admin["recovery_codes"] = remaining_json
+                ok = True
+
+    if not ok:
+        admin_db.bump_pending_attempt(pending_hash)
+        admin_rate_limiter.record_failure(rl_key)
+        _audit(request, "admin.login.failed", target=admin["username"], detail="totp", admin_username=admin["username"])
+        raise HTTPException(status_code=401, detail="验证码或恢复码错误")
+
+    admin_db.delete_pending(pending_hash)
+    admin_db.mark_admin_login(admin["id"])
+    admin_rate_limiter.reset(rl_key)
+    _audit(request, "admin.login.success", target=admin["username"], admin_username=admin["username"])
+    payload: dict[str, Any] = {"ok": True}
+    if new_codes_plain is not None:
+        payload["recovery_codes"] = new_codes_plain
+        payload["message"] = "2FA 绑定成功，请妥善保存恢复码"
+    else:
+        payload["recovery_codes_remaining"] = _mask_recovery_count(admin["recovery_codes"])
+    return _session_response(payload, admin["id"], admin["username"], request)
+
+
+@router.post("/logout")
+async def admin_logout(request: Request, sess: dict = Depends(require_admin)):
+    admin_db.delete_session(sess["session_hash"])
+    _audit(request, "admin.logout", target=sess["admin_username"], admin_username=sess["admin_username"])
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(ADMIN_COOKIE_NAME, path="/")
+    return resp
+
+
+# ---------------- 概览 ----------------
+@router.get("/overview")
+async def admin_overview(sess: dict = Depends(require_admin)):
+    counts = admin_db.count_api_users()
+    tunnel = tunnel_manager.get_aggregate_status()
+    return {
+        "ok": True,
+        "server_version": settings.server_version,
+        "user_count": counts["total"],
+        "enabled_user_count": counts["enabled"],
+        "workers_online": tunnel_manager.count_active_workers(),
+        "admin_username": sess["admin_username"],
+    }
+
+
+# ---------------- 用户与 Key ----------------
+def _user_with_runtime(user: dict[str, Any]) -> dict[str, Any]:
+    out = dict(user)
+    out["worker_online"] = tunnel_manager.has_worker_for_user(str(user["id"]))
+    return out
+
+
+@router.get("/users")
+async def admin_list_users(sess: dict = Depends(require_admin)):
+    return {"ok": True, "users": [_user_with_runtime(u) for u in admin_db.list_api_users()]}
+
+
+class CreateUserRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    note: str = Field(default="", max_length=200)
+    key: Optional[str] = None
+
+
+def _validate_custom_key(raw: str) -> str:
+    key = raw.strip()
+    if not _KEY_RE.match(key):
+        raise HTTPException(
+            status_code=400,
+            detail="自定义密钥需为 16-128 位字母/数字/下划线/点/波浪线/短横线",
+        )
+    return key
+
+
+@router.post("/users")
+async def admin_create_user(req: CreateUserRequest, request: Request, sess: dict = Depends(require_admin)):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="用户名称不能为空")
+    note = (req.note or "").strip()
+    custom = (req.key or "").strip()
+    if custom:
+        full_key = _validate_custom_key(custom)
+        if admin_db.key_hash_exists(hash_api_key(full_key)):
+            raise HTTPException(status_code=409, detail="该密钥已被其他用户使用")
+    else:
+        full_key = generate_api_key()
+        while admin_db.key_hash_exists(hash_api_key(full_key)):
+            full_key = generate_api_key()
+    user = admin_db.create_api_user(
+        name=name,
+        note=note,
+        key_hash=hash_api_key(full_key),
+        key_prefix=make_key_prefix(full_key),
+    )
+    _audit(request, "user.create", target=user["id"], detail=name, admin_username=sess["admin_username"])
+    return {
+        "ok": True,
+        "user": _user_with_runtime(user),
+        "key": full_key,
+        "message": "用户已创建；完整密钥仅本次显示，请立即复制保存",
+    }
+
+
+class UpdateUserRequest(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=64)
+    note: Optional[str] = Field(default=None, max_length=200)
+    enabled: Optional[bool] = None
+
+
+@router.patch("/users/{user_id}")
+async def admin_update_user(
+    user_id: str,
+    req: UpdateUserRequest,
+    request: Request,
+    sess: dict = Depends(require_admin),
+):
+    existing = admin_db.get_api_user_by_id(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    name = req.name.strip() if req.name is not None else None
+    if name is not None and not name:
+        raise HTTPException(status_code=400, detail="用户名称不能为空")
+    note = req.note.strip() if req.note is not None else None
+    user = admin_db.update_api_user(user_id, name=name, note=note, enabled=req.enabled)
+    if req.enabled is False:
+        await tunnel_manager.disconnect_user(user_id, reason="account disabled")
+    _audit(
+        request,
+        "user.update",
+        target=user_id,
+        detail=f"enabled={req.enabled}" if req.enabled is not None else "profile",
+        admin_username=sess["admin_username"],
+    )
+    return {"ok": True, "user": _user_with_runtime(user or existing)}
+
+
+class RotateKeyRequest(BaseModel):
+    key: Optional[str] = None
+
+
+@router.post("/users/{user_id}/rotate")
+async def admin_rotate_user_key(
+    user_id: str,
+    req: RotateKeyRequest,
+    request: Request,
+    sess: dict = Depends(require_admin),
+):
+    existing = admin_db.get_api_user_by_id(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    custom = (req.key or "").strip()
+    if custom:
+        full_key = _validate_custom_key(custom)
+    else:
+        full_key = generate_api_key()
+    key_hash = hash_api_key(full_key)
+    if admin_db.key_hash_exists(key_hash):
+        raise HTTPException(status_code=409, detail="该密钥已被使用")
+    user = admin_db.rotate_api_key(user_id, key_hash, make_key_prefix(full_key))
+    await tunnel_manager.disconnect_user(user_id, reason="key rotated")
+    _audit(request, "user.rotate_key", target=user_id, detail=existing["name"], admin_username=sess["admin_username"])
+    return {
+        "ok": True,
+        "user": _user_with_runtime(user or existing),
+        "key": full_key,
+        "message": "密钥已重新生成；旧密钥立即失效，完整新密钥仅本次显示",
+    }
+
+
+# ---------------- 站点备案配置 ----------------
+class SiteSettingsRequest(BaseModel):
+    icp_number: Optional[str] = Field(default=None, max_length=120)
+    icp_url: Optional[str] = Field(default=None, max_length=500)
+    police_number: Optional[str] = Field(default=None, max_length=120)
+    police_url: Optional[str] = Field(default=None, max_length=500)
+
+
+def _validate_optional_url(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise HTTPException(status_code=400, detail=f"{field_name} 含非法字符")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail=f"{field_name} 必须为合法的 http/https 链接")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail=f"{field_name} 不允许包含认证信息")
+    return cleaned
+
+
+@router.get("/site-settings")
+async def admin_get_site_settings(sess: dict = Depends(require_admin)):
+    return {"ok": True, "settings": admin_db.get_site_settings()}
+
+
+@router.put("/site-settings")
+async def admin_update_site_settings(
+    req: SiteSettingsRequest,
+    request: Request,
+    sess: dict = Depends(require_admin),
+):
+    updates: dict[str, str] = {}
+    if req.icp_number is not None:
+        updates["icp_number"] = req.icp_number.strip()
+    if req.icp_url is not None:
+        updates["icp_url"] = _validate_optional_url(req.icp_url, "ICP 备案链接")
+    if req.police_number is not None:
+        updates["police_number"] = req.police_number.strip()
+    if req.police_url is not None:
+        updates["police_url"] = _validate_optional_url(req.police_url, "公安备案链接")
+    settings_out = admin_db.set_site_settings(updates)
+    _audit(
+        request,
+        "site.settings.update",
+        target="site_settings",
+        detail=",".join(sorted(updates.keys())),
+        admin_username=sess["admin_username"],
+    )
+    return {"ok": True, "settings": settings_out, "message": "备案信息已保存并立即生效"}
+
+
+# ---------------- 管理员安全 ----------------
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/password")
+async def admin_change_password(
+    req: ChangePasswordRequest, request: Request, sess: dict = Depends(require_admin)
+):
+    admin = admin_db.get_admin_by_id(sess["admin_id"])
+    if not admin or not verify_password(req.current_password, admin["password_hash"]):
+        raise HTTPException(status_code=400, detail="当前密码错误")
+    if len(req.new_password) < 8:
+        raise HTTPException(status_code=400, detail="新密码至少 8 位")
+    admin_db.update_admin_password(admin["id"], hash_password(req.new_password))
+    admin_db.delete_admin_sessions(admin["id"])
+    _audit(request, "admin.password.changed", target=admin["username"], admin_username=admin["username"])
+    return _session_response(
+        {"ok": True, "message": "密码已修改，其他会话已全部退出"},
+        admin["id"],
+        admin["username"],
+        request,
+    )
+
+
+class RegenerateRecoveryRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=64)
+
+
+@router.post("/recovery-codes")
+async def admin_regenerate_recovery_codes(
+    req: RegenerateRecoveryRequest, request: Request, sess: dict = Depends(require_admin)
+):
+    admin = admin_db.get_admin_by_id(sess["admin_id"])
+    if not admin or not verify_totp(admin["totp_secret"], req.code):
+        raise HTTPException(status_code=400, detail="当前 TOTP 验证码错误")
+    codes, codes_hash = generate_recovery_codes()
+    admin_db.update_admin_recovery_codes(admin["id"], codes_hash)
+    _audit(request, "admin.recovery_codes.regenerated", target=admin["username"], admin_username=admin["username"])
+    return {"ok": True, "recovery_codes": codes, "message": "新的恢复码已生成，旧恢复码全部失效"}
+
+
+# ---------------- 系统版本 / 更新（管理后台） ----------------
+@router.get("/system/version")
+async def admin_system_version(sess: dict = Depends(require_admin)):
+    return await get_version_info()
+
+
+@router.post("/system/update")
+async def admin_trigger_update(request: Request, sess: dict = Depends(require_admin)):
+    _audit(request, "system.update.triggered", target="server", admin_username=sess["admin_username"])
+    return await perform_system_update()

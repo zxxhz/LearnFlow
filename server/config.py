@@ -240,6 +240,6 @@ def save_persisted_config(updates: dict[str, Any]) -> dict[str, Any]:
     return current_data
 
 
-# 初始化时自动载入持久化配置
-load_persisted_config()
+# 初始化时不再自动载入旧版全局 server_config.json：
+# 新版每个 API 账号独立配置自己的云端大模型 API，管理员不可见；旧配置由人工迁移。
 

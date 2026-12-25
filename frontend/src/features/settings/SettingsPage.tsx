@@ -644,11 +644,11 @@ export default function SettingsPage() {
           打开应用时会自动检查一次（静默，失败不影响使用）；仓库发布 GitHub Release 后生效。
         </p>
 
-        {/* 云端服务端在线更新（内嵌于关于区块，含版本对比、Docker 容器标识与一键升级） */}
+        {/* 服务端在线更新已收归管理员后台（/admin），普通用户不再显示更新入口 */}
         {isRelayServer && (
-          <div className="mt-4 border-t border-gray-100 dark:border-gray-800 pt-4">
-            <ServerUpdateCard embedded />
-          </div>
+          <p className="mt-4 border-t border-gray-100 dark:border-gray-800 pt-4 text-xs text-gray-400 dark:text-gray-500">
+            服务端版本更新仅管理员可在管理后台操作。
+          </p>
         )}
       </section>
     </div>

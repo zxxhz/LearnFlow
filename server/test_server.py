@@ -150,90 +150,71 @@ def test_database():
     print("✅ server.db 模块测试全部通过！")
 
 
-# 2. 测试 Auth 与 HTTP API 模块
+# 2. 测试 Auth 与 HTTP API 模块（新：公开首页 + 用户 API key 鉴权）
 def test_auth_and_api():
     print(">>> 正在测试 server.auth 与 API 路由模块...")
-    from server.config import settings
-    from server.db import relay_db
+    from server.auth import auth_rate_limiter
     from server.main import app
+    from server._test_support import IsolatedEnv
+    from starlette.testclient import TestClient
 
-    client = TestClient(app)
-    # 裸 TestClient 不触发 lifespan（内含 relay_db.init_db），需显式建表；
-    # 否则依赖本地残留 relay.db 的表结构，在新环境必挂 no such table
-    relay_db.init_db_sync()
+    env = IsolatedEnv().start()
+    try:
+        client = TestClient(app)
 
-    # 1. 默认开放模式测试 (RELAY_AUTH_REQUIRED=False 且 Token 为空)
-    settings.relay_auth_required = False
-    settings.relay_server_token = ""
+        # 公开探针与空白首页
+        r = client.get("/health")
+        assert r.status_code == 200
+        assert r.json()["status"] == "ok"
 
-    # 测试 /health
-    r = client.get("/health")
-    assert r.status_code == 200
-    assert r.json()["status"] == "ok"
+        r_home = client.get("/", headers={"accept": "text/html"})
+        assert r_home.status_code == 200
+        assert "<script" not in r_home.text.lower()
+        assert "LearnFlow" not in r_home.text
 
-    # 测试 /api/relay/status
-    r = client.get("/api/relay/status")
-    assert r.status_code == 200
-    data = r.json()
-    assert data["status"] == "running"
-    assert data["is_relay_server"] is True
-    assert data["auth"]["enabled"] is False
+        # 未携带 key 访问受保护 API -> 401 JSON
+        r = client.get("/api/relay/status")
+        assert r.status_code == 401
 
-    # 测试 /api/relay/config
-    r_cfg = client.get("/api/relay/config")
-    assert r_cfg.status_code == 200
-    cfg_data = r_cfg.json()
-    assert cfg_data["is_relay_server"] is True
-    assert cfg_data["status"] == "running"
-    assert cfg_data["worker_online"] is False
+        # 未携带 key 访问 /app 网页 -> 401 并包含友好密钥录入页
+        r = client.get("/app/", headers={"accept": "text/html"})
+        assert r.status_code == 401
+        assert "中转服务访问验证" in r.text
+        assert "token-input" in r.text
 
-    # 2. 测试开启鉴权模式
-    settings.relay_auth_required = True
-    settings.relay_server_token = "secret-token-123"
+        # 创建独立测试环境与用户 key
+        user, key = env.create_user(name="鉴权测试用户")
+        headers = {"x-server-token": key}
 
-    # 未携带 Token 访问受限 API -> 应返回 401 JSON
-    r = client.get("/api/courses")
-    assert r.status_code == 401
-    assert "未通过中转鉴权" in r.json()["detail"]
+        r = client.get("/api/relay/status", headers=headers)
+        assert r.status_code == 200
+        data = r.json()
+        assert data["status"] == "running"
+        assert data["auth"]["enabled"] is True
 
-    # 未携带 Token 访问 HTML 页面 -> 应返回 401 并包含友好 Token 录入界面
-    r = client.get("/", headers={"accept": "text/html"})
-    assert r.status_code == 401
-    assert "中转服务访问验证" in r.text
-    assert "token-input" in r.text
+        # 兼容 x-access-token / query / Cookie
+        assert client.get("/api/relay/status", headers={"x-access-token": key}).status_code == 200
+        assert client.get(f"/api/relay/status?token={key}").status_code == 200
+        assert client.get("/api/relay/status", cookies={"lf_server_token": key}).status_code == 200
+        assert client.get("/api/relay/status", cookies={"lf_token": key}).status_code == 200
 
-    # 静态资源免除鉴权
-    r = client.get("/favicon.ico")
-    # 静态文件或 404/200，但绝不是 401
-    assert r.status_code != 401
+        # 错误 key -> 401
+        assert client.get("/api/relay/status", headers={"x-server-token": "wrong-key"}).status_code == 401
 
-    # a. Header 鉴权: x-server-token
-    r = client.get("/api/relay/status", headers={"x-server-token": "secret-token-123"})
-    assert r.status_code == 200
+        # 普通用户 key 不能访问管理端 API
+        assert client.get("/api/admin/users", headers=headers).status_code == 401
 
-    # a2. Header 鉴权: x-access-token
-    r = client.get("/api/relay/status", headers={"x-access-token": "secret-token-123"})
-    assert r.status_code == 200
+        # 最后使用时间被刷新
+        from server.admin_db import admin_db
+        listed = admin_db.get_api_user_by_id(user["id"])
+        assert listed is not None and listed["last_used_at"]
 
-    # b. Query 参数鉴权: ?token=...
-    r = client.get("/api/relay/status?token=secret-token-123")
-    assert r.status_code == 200
+        # 禁用后立即 401
+        admin_db.update_api_user(user["id"], enabled=False)
+        assert client.get("/api/relay/status", headers=headers).status_code == 401
+    finally:
+        env.stop()
 
-    # c. Cookie 鉴权: lf_server_token=...
-    r = client.get("/api/relay/status", cookies={"lf_server_token": "secret-token-123"})
-    assert r.status_code == 200
-
-    # c2. Cookie 鉴权: lf_token=...
-    r = client.get("/api/relay/status", cookies={"lf_token": "secret-token-123"})
-    assert r.status_code == 200
-
-    # 错误 Token -> 401
-    r = client.get("/api/relay/status", headers={"x-server-token": "wrong-token"})
-    assert r.status_code == 401
-
-    # 恢复配置
-    settings.relay_auth_required = False
-    settings.relay_server_token = ""
     print("✅ server.auth 与 API 鉴权测试全部通过！")
 
 
@@ -507,172 +488,186 @@ def test_database_banks_stats():
 # 4. 测试云端大模型模式与完整数据拉取 (task-4)
 def test_cloud_ai_and_sync():
     print(">>> 正在测试云端 AI 模式调度与全量数据 Pull...")
-    from server.config import settings
     from server.db import relay_db
     from server.llm import server_llm_service
     from server.main import app
+    from server._test_support import IsolatedEnv
+    from starlette.testclient import TestClient
 
-    client = TestClient(app)
-    # 裸 TestClient 不触发 lifespan，显式建表保证 sync pull 等数据接口可用
-    relay_db.init_db_sync()
-
-    # 1. 测试 AI 模式查询与更新 API
-    r = client.get("/api/relay/ai-mode")
-    assert r.status_code == 200
-    assert "ai_mode" in r.json()
-
-    # 更新为 cloud 模式
-    r = client.post(
-        "/api/relay/ai-mode",
-        json={
-            "ai_mode": "cloud",
-            "server_llm_model": "test-cloud-model",
-            "server_llm_api_key": "sk-mock-key-123",
-            "server_llm_base_url": "https://api.test-llm.com/v1",
-        },
-    )
-    assert r.status_code == 200
-    assert r.json()["ai_mode"] == "cloud"
-    assert settings.ai_mode == "cloud"
-    assert settings.is_server_llm_configured() is True
-
-    # 2. Mock 云端大模型流式生成
-    original_stream_chat = server_llm_service.stream_chat
-
-    async def mock_stream_chat(messages, system_prompt="", model=None, temperature=0.7):
-        yield "云端导师："
-        yield "这是服务端直出的流式回答。"
-
-    server_llm_service.stream_chat = mock_stream_chat
-
+    env = IsolatedEnv().start()
     try:
-        # 发起 AI 助教请求（云端直出）
-        r_ai = client.post(
-            "/api/tutor/chat",
-            json={"message": "云端模式测试问题"},
-            headers={"accept": "text/event-stream"},
-        )
-        assert r_ai.status_code == 200
-        assert "text/event-stream" in r_ai.headers["content-type"]
-        body_text = r_ai.text
-        assert '{"type": "delta", "text": "云端导师："}' in body_text
-        assert '{"type": "delta", "text": "这是服务端直出的流式回答。"}' in body_text
-        assert '{"type": "done"}' in body_text
+        client = TestClient(app)
+        relay_db.init_db_sync()  # 兼容兜底库初始化（HTTP 请求使用租户库）
+        user, key = env.create_user(name="云端测试用户")
+        headers = {"x-server-token": key}
 
-        # 3. 测试数据全量 Pull 端点
-        # 先 push 结构化数据
-        push_res = client.post(
-            "/api/relay/sync/push",
+        # 1. 当前账号 AI 模式查询与私有配置保存
+        r = client.get("/api/relay/ai-mode", headers=headers)
+        assert r.status_code == 200
+        initial = r.json()
+        assert "ai_mode" in initial
+        assert initial["server_llm_configured"] is False
+        assert initial["ai_usage"]["today"]["calls"] == 0
+
+        r = client.post(
+            "/api/relay/ai-mode",
+            headers=headers,
             json={
-                "courses": [{"id": "course-pull-1", "title": "云端 Pull 测试课程"}],
-                "documents": [{"id": "doc-pull-1", "course_id": "course-pull-1", "chapter_index": 1, "title": "第一节", "content": "# 讲义正文"}],
-                "banks": [{"id": "bank-pull-1", "name": "云端题库"}],
-                "bank_questions": [{"id": "bq-pull-1", "bank_id": "bank-pull-1", "title": "题目1", "answer": "B"}],
-                "bank_attempts": [{"id": "att-1", "bank_id": "bank-pull-1", "question_id": "bq-pull-1", "user_answer": "B", "is_correct": 1}],
-                "mistakes": [{"id": "mistake-pull-1", "bank_id": "bank-pull-1", "question_id": "bq-pull-1", "wrong_count": 1}],
-                "mindmaps": [{"id": "mm-pull-1", "title": "导图1"}],
-                "learner_profile": {"level": "advanced"},
+                "ai_mode": "cloud",
+                "server_llm_model": "test-cloud-model",
+                "server_llm_api_key": "sk-mock-key-123",
+                "server_llm_base_url": "https://api.test-llm.com/v1",
             },
         )
-        assert push_res.status_code == 200
-        assert push_res.json()["ok"] is True
+        assert r.status_code == 200, r.text
+        saved = r.json()
+        assert saved["ai_mode"] == "cloud"
+        assert saved["server_llm_configured"] is True
+        assert saved["server_llm_model"] == "test-cloud-model"
+        assert saved["server_llm_api_key_masked"] != "sk-mock-key-123"
+        assert "sk-mock-key-123" not in r.text
 
-        # 调用 pull 端点
-        pull_res = client.get("/api/relay/sync/pull")
-        assert pull_res.status_code == 200
-        pull_data = pull_res.json()
-        assert pull_data["ok"] is True
-        assert any(c["id"] == "course-pull-1" for c in pull_data["courses"])
-        assert any(d["id"] == "doc-pull-1" and d["content"] == "# 讲义正文" for d in pull_data["documents"])
-        assert any(b["id"] == "bank-pull-1" for b in pull_data["banks"])
-        assert any(q["id"] == "bq-pull-1" for q in pull_data["bank_questions"])
-        assert any(a["id"] == "att-1" for a in pull_data["bank_attempts"])
-        assert any(m["id"] == "mistake-pull-1" for m in pull_data["mistakes"])
-        assert any(mm["id"] == "mm-pull-1" for mm in pull_data["mindmaps"])
-        assert pull_data["learner_profile"]["level"] == "advanced"
+        # 另一用户看不到该 LLM 配置
+        _, key2 = env.create_user(name="另一用户")
+        r_other = client.get("/api/relay/ai-mode", headers={"x-server-token": key2})
+        assert r_other.status_code == 200
+        assert r_other.json()["server_llm_configured"] is False
+        assert r_other.json()["server_llm_api_key_masked"] == ""
 
-        # 4. 测试 /api/study/profile 离线读取与修改
-        r_prof = client.get("/api/study/profile")
-        assert r_prof.status_code == 200
-        prof_data = r_prof.json()
-        assert prof_data["id"] == "local"
-        assert "background_summary" in prof_data
+        # 2. Mock 云端大模型流式生成
+        original_stream_chat = server_llm_service.stream_chat
 
-        # 测试 PUT 修改画像
-        r_update_prof = client.put(
-            "/api/study/profile",
-            json={"background_summary": "测试云端画像修改", "socratic_mode": False},
-        )
-        assert r_update_prof.status_code == 200
-        assert r_update_prof.json()["background_summary"] == "测试云端画像修改"
-        assert r_update_prof.json()["socratic_mode"] is False
+        async def mock_stream_chat(messages, system_prompt="", model=None, temperature=0.7, scene=""):
+            yield "云端导师："
+            yield "这是服务端直出的流式回答。"
 
-        # 测试 GET /api/study/today 学情中枢
-        r_today = client.get("/api/study/today")
-        assert r_today.status_code == 200
-        today_data = r_today.json()
-        assert "active_misconceptions" in today_data
+        server_llm_service.stream_chat = mock_stream_chat
 
+        try:
+            # 发起 AI 助教请求（云端直出）
+            r_ai = client.post(
+                "/api/tutor/chat",
+                json={"message": "云端模式测试问题"},
+                headers={**headers, "accept": "text/event-stream"},
+            )
+            assert r_ai.status_code == 200
+            assert "text/event-stream" in r_ai.headers["content-type"]
+            body_text = r_ai.text
+            assert '{"type": "delta", "text": "云端导师："}' in body_text
+            assert '{"type": "delta", "text": "这是服务端直出的流式回答。"}' in body_text
+            assert '{"type": "done"}' in body_text
+
+            # 3. 测试数据全量 Pull 端点（租户隔离）
+            push_res = client.post(
+                "/api/relay/sync/push",
+                headers=headers,
+                json={
+                    "courses": [{"id": "course-pull-1", "title": "云端 Pull 测试课程"}],
+                    "documents": [{"id": "doc-pull-1", "course_id": "course-pull-1", "chapter_index": 1, "title": "第一节", "content": "# 讲义正文"}],
+                    "banks": [{"id": "bank-pull-1", "name": "云端题库"}],
+                    "bank_questions": [{"id": "bq-pull-1", "bank_id": "bank-pull-1", "title": "题目1", "answer": "B"}],
+                    "bank_attempts": [{"id": "att-1", "bank_id": "bank-pull-1", "question_id": "bq-pull-1", "user_answer": "B", "is_correct": 1}],
+                    "mistakes": [{"id": "mistake-pull-1", "bank_id": "bank-pull-1", "question_id": "bq-pull-1", "wrong_count": 1}],
+                    "mindmaps": [{"id": "mm-pull-1", "title": "导图1"}],
+                    "learner_profile": {"level": "advanced"},
+                },
+            )
+            assert push_res.status_code == 200, push_res.text
+            assert push_res.json()["ok"] is True
+
+            pull_res = client.get("/api/relay/sync/pull", headers=headers)
+            assert pull_res.status_code == 200
+            pull_data = pull_res.json()
+            assert pull_data["ok"] is True
+            assert any(c["id"] == "course-pull-1" for c in pull_data["courses"])
+            assert any(d["id"] == "doc-pull-1" and d["content"] == "# 讲义正文" for d in pull_data["documents"])
+            assert any(b["id"] == "bank-pull-1" for b in pull_data["banks"])
+            assert any(q["id"] == "bq-pull-1" for q in pull_data["bank_questions"])
+            assert any(a["id"] == "att-1" for a in pull_data["bank_attempts"])
+            assert any(m["id"] == "mistake-pull-1" for m in pull_data["mistakes"])
+            assert any(mm["id"] == "mm-pull-1" for mm in pull_data["mindmaps"])
+            assert pull_data["learner_profile"]["level"] == "advanced"
+
+            # 另一用户拉取不到上述数据
+            pull_other = client.get("/api/relay/sync/pull", headers={"x-server-token": key2})
+            assert pull_other.status_code == 200
+            assert not any(c["id"] == "course-pull-1" for c in pull_other.json()["courses"])
+
+            # 4. 测试 /api/study/profile 离线读取与修改
+            r_prof = client.get("/api/study/profile", headers=headers)
+            assert r_prof.status_code == 200
+            prof_data = r_prof.json()
+            assert prof_data["id"] == "local"
+            assert "background_summary" in prof_data
+
+            r_update_prof = client.put(
+                "/api/study/profile",
+                headers={**headers, "content-type": "application/json"},
+                json={"background_summary": "测试云端画像修改", "socratic_mode": False},
+            )
+            assert r_update_prof.status_code == 200, r_update_prof.text
+            assert r_update_prof.json()["background_summary"] == "测试云端画像修改"
+            assert r_update_prof.json()["socratic_mode"] is False
+
+            r_today = client.get("/api/study/today", headers=headers)
+            assert r_today.status_code == 200
+            today_data = r_today.json()
+            assert "active_misconceptions" in today_data
+        finally:
+            server_llm_service.stream_chat = original_stream_chat
     finally:
-        server_llm_service.stream_chat = original_stream_chat
-        settings.ai_mode = "auto"
-        settings.server_llm_api_key = ""
+        env.stop()
 
     print("✅ 云端 AI 模式与全量数据 Pull 测试全部通过！")
 
 
-# 5. 测试系统版本检测与在线更新接口
+# 5. 测试系统版本检测与在线更新接口（公开版本检查 + 管理会话保护更新）
 def test_system_version_and_update():
     print(">>> 正在测试 server.api_system 模块...")
-    from server.db import relay_db
     from server.main import app
+    from server._test_support import IsolatedEnv
+    from starlette.testclient import TestClient
 
-    client = TestClient(app)
-    relay_db.init_db_sync()  # 裸 TestClient 不触发 lifespan，显式建表
-
-    # 1. 测试版本查询端点
-    r = client.get("/api/relay/system/version")
-    assert r.status_code == 200
-    data = r.json()
-    assert "current_version" in data
-    assert "latest_version" in data
-    assert "in_container" in data
-    assert "can_auto_update" in data
-    assert "update_driver" in data
-
-    # 2. 测试在线更新触发端点 (未鉴权拦截)
-    # 当有 token 限制时
-    from server.config import settings
-    old_token = settings.relay_server_token
-    settings.relay_server_token = "test-update-secret"
+    env = IsolatedEnv().start()
     try:
-        r_unauth = client.post("/api/relay/system/update")
+        client = TestClient(app)
+        user, key = env.create_user(name="系统测试用户")
+        headers = {"x-server-token": key}
+
+        # 1. 版本查询公开可访问
+        r = client.get("/api/relay/system/version")
+        assert r.status_code == 200
+        data = r.json()
+        assert "current_version" in data
+        assert "latest_version" in data
+        assert "in_container" in data
+        assert "can_auto_update" in data
+        assert "update_driver" in data
+
+        # 2. 普通用户 key 不能触发服务端在线更新（需管理员会话）
+        r_unauth = client.post("/api/admin/system/update")
         assert r_unauth.status_code == 401
+        r_key = client.post("/api/admin/system/update", headers=headers)
+        assert r_key.status_code == 401
+        r_legacy = client.post("/api/relay/system/update", headers=headers)
+        assert r_legacy.status_code in (401, 403)
 
-        # 携带 token 鉴权成功
-        r_auth = client.post(
-            "/api/relay/system/update",
-            headers={"x-server-token": "test-update-secret"}
+        # 3. 当前账号大模型连通性测试（未鉴权 401，带 key 有效）
+        r_need_auth = client.post("/api/relay/ai-mode/test", json={})
+        assert r_need_auth.status_code == 401
+        r_test = client.post(
+            "/api/relay/ai-mode/test",
+            headers=headers,
+            json={
+                "server_llm_base_url": "http://invalid-test-url.local",
+                "server_llm_api_key": "sk-test",
+                "server_llm_model": "test-model",
+            },
         )
-        assert r_auth.status_code == 200
-        res = r_auth.json()
-        assert "status" in res
-        assert "message" in res
-        assert "driver" in res
+        assert r_test.status_code == 200
+        assert r_test.json()["ok"] is False  # invalid url 应优雅返回 ok: False 而不是 500
     finally:
-        settings.relay_server_token = old_token
-
-    # 3. 测试在线大模型连通性测试接口
-    r_test = client.post(
-        "/api/relay/ai-mode/test",
-        json={
-            "server_llm_base_url": "http://invalid-test-url.local",
-            "server_llm_api_key": "sk-test",
-            "server_llm_model": "test-model",
-        },
-    )
-    assert r_test.status_code == 200
-    assert r_test.json()["ok"] is False  # invalid url 应优雅返回 ok: False 而不是 500
+        env.stop()
 
     print("✅ server.api_system 系统版本与在线更新测试全部通过！")
 
@@ -680,23 +675,16 @@ def test_system_version_and_update():
 # 8. 测试服务端独立模式题库刷题完整链路 (draw_round, submit_attempt, wrong, stats, etc.)
 def test_standalone_bank_drilling():
     print(">>> 正在测试服务端独立运行时的题库刷题链路 (无本地 Worker)...")
-    from server.config import settings
-    from server.db import relay_db
     from server.main import app
+    from server._test_support import IsolatedEnv
+    from starlette.testclient import TestClient
 
-    old_auth = settings.relay_auth_required
-    settings.relay_auth_required = False
-
+    env = IsolatedEnv().start()
     try:
-        relay_db.init_db_sync()
-        with relay_db._get_connection() as conn:
-            conn.execute("DELETE FROM bank_attempts WHERE bank_id = 'drill_b1'")
-            conn.execute("DELETE FROM bank_questions WHERE bank_id = 'drill_b1'")
-            conn.execute("DELETE FROM question_banks WHERE id = 'drill_b1'")
-            conn.commit()
         client = TestClient(app)
+        user, key = env.create_user(name="刷题测试用户")
+        headers = {"x-server-token": key}
 
-        # 构造并注入测试题库与题目
         mock_bank_payload = {
             "banks": [
                 {
@@ -738,10 +726,11 @@ def test_standalone_bank_drilling():
                 },
             ],
         }
-        relay_db.save_sync_payload_sync(mock_bank_payload)
+        r_seed = client.post("/api/relay/sync/push", json=mock_bank_payload, headers=headers)
+        assert r_seed.status_code == 200, r_seed.text
 
         # 1. 查询题库统计 (GET /api/banks/{id}/stats)
-        r_stats = client.get("/api/banks/drill_b1/stats")
+        r_stats = client.get("/api/banks/drill_b1/stats", headers=headers)
         assert r_stats.status_code == 200, r_stats.text
         s_data = r_stats.json()
         assert s_data["question_count"] == 3
@@ -749,7 +738,7 @@ def test_standalone_bank_drilling():
         assert s_data["wrong_count"] == 0
 
         # 2. 抽题组轮 (POST /api/banks/{id}/round)
-        r_round = client.post("/api/banks/drill_b1/round", json={"mode": "all", "size": 10})
+        r_round = client.post("/api/banks/drill_b1/round", json={"mode": "all", "size": 10}, headers=headers)
         assert r_round.status_code == 200, r_round.text
         rnd = r_round.json()
         assert rnd["bank_id"] == "drill_b1"
@@ -762,6 +751,7 @@ def test_standalone_bank_drilling():
         # 3. 提交单选题正确作答 (POST /api/banks/attempts)
         r_att1 = client.post(
             "/api/banks/attempts",
+            headers=headers,
             json={"question_id": "dq1", "content": ["B"], "is_doubtful": False},
         )
         assert r_att1.status_code == 200, r_att1.text
@@ -772,6 +762,7 @@ def test_standalone_bank_drilling():
         # 4. 提交多选题错误作答 (少选)
         r_att2 = client.post(
             "/api/banks/attempts",
+            headers=headers,
             json={"question_id": "dq2", "content": ["A"], "is_doubtful": False},
         )
         assert r_att2.status_code == 200, r_att2.text
@@ -780,28 +771,28 @@ def test_standalone_bank_drilling():
         assert "A、C" in res2["correct_answer"]
 
         # 5. 校验做题后统计数据实时刷新
-        r_stats2 = client.get("/api/banks/drill_b1/stats")
+        r_stats2 = client.get("/api/banks/drill_b1/stats", headers=headers)
         s2 = r_stats2.json()
         assert s2["answered"] == 2
         assert s2["wrong_count"] == 1
         assert s2["correct"] == 1
 
         # 6. 错题模式抽轮 (mode="wrong")
-        r_wrong_rnd = client.post("/api/banks/drill_b1/round", json={"mode": "wrong", "size": 10})
+        r_wrong_rnd = client.post("/api/banks/drill_b1/round", json={"mode": "wrong", "size": 10}, headers=headers)
         assert r_wrong_rnd.status_code == 200, r_wrong_rnd.text
         w_rnd = r_wrong_rnd.json()
         assert len(w_rnd["questions"]) == 1
         assert w_rnd["questions"][0]["id"] == "dq2"
 
         # 7. 做新题模式抽轮 (mode="new")
-        r_new_rnd = client.post("/api/banks/drill_b1/round", json={"mode": "new", "size": 10})
+        r_new_rnd = client.post("/api/banks/drill_b1/round", json={"mode": "new", "size": 10}, headers=headers)
         assert r_new_rnd.status_code == 200, r_new_rnd.text
         n_rnd = r_new_rnd.json()
         assert len(n_rnd["questions"]) == 1
         assert n_rnd["questions"][0]["id"] == "dq3"
 
         # 8. 查询错题池 (GET /api/banks/{id}/wrong)
-        r_wb = client.get("/api/banks/drill_b1/wrong")
+        r_wb = client.get("/api/banks/drill_b1/wrong", headers=headers)
         assert r_wb.status_code == 200
         wb_list = r_wb.json()
         assert len(wb_list) == 1
@@ -812,34 +803,29 @@ def test_standalone_bank_drilling():
         # 9. 题目纠错 (PATCH /api/banks/questions/{id})
         r_patch = client.patch(
             "/api/banks/questions/dq2",
+            headers=headers,
             json={"answer": "A", "explanation": "修正为只有2是偶数"},
         )
-        assert r_patch.status_code == 200
+        assert r_patch.status_code == 200, r_patch.text
         patch_res = r_patch.json()
         assert patch_res["question"]["answer"] == "A"
         # 验证纠错后对历史作答自动重判并出池
         assert patch_res["recalibrated_result"]["passed"] is True
 
         # 再次查看错题池：重判改对后错题池应已出池变为空
-        r_wb2 = client.get("/api/banks/drill_b1/wrong")
+        r_wb2 = client.get("/api/banks/drill_b1/wrong", headers=headers)
         assert len(r_wb2.json()) == 0
 
         # 10. 默认提示词与学习打点
-        r_dp = client.get("/api/banks/default-prompt")
+        r_dp = client.get("/api/banks/default-prompt", headers=headers)
         assert r_dp.status_code == 200
         assert "核心考点" in r_dp.json()["default_prompt"]
 
-        r_ping = client.post("/api/study/ping", json={"seconds": 30})
+        r_ping = client.post("/api/study/ping", json={"seconds": 30}, headers=headers)
         assert r_ping.status_code == 200
         assert r_ping.json()["ok"] is True
-
     finally:
-        with relay_db._get_connection() as conn:
-            conn.execute("DELETE FROM bank_attempts WHERE bank_id = 'drill_b1'")
-            conn.execute("DELETE FROM bank_questions WHERE bank_id = 'drill_b1'")
-            conn.execute("DELETE FROM question_banks WHERE id = 'drill_b1'")
-            conn.commit()
-        settings.relay_auth_required = old_auth
+        env.stop()
 
     print("✅ 服务端独立模式题库刷题完整链路测试通过！")
 

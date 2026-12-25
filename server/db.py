@@ -14,7 +14,7 @@ import random
 import re
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -195,6 +195,26 @@ class RelayDatabase:
                 kind TEXT NOT NULL,
                 deleted_at TEXT
             );
+
+            -- 每用户租户库内的私有配置（如云端大模型 API 配置）；管理员面板不可见
+            CREATE TABLE IF NOT EXISTS user_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT
+            );
+
+            -- 每用户私有 AI 用量明细（云端大模型调用），仅用户本人接口可读
+            CREATE TABLE IF NOT EXISTS ai_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                scene TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                calls INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_usage_date ON ai_usage(date);
             """)
 
             # 轻量迁移：create 风格 DDL 不给已存在的表加列，按列名探测补齐（幂等）
@@ -2011,4 +2031,152 @@ class RelayDatabase:
         await asyncio.to_thread(self.record_study_ping_sync, seconds)
 
 
-relay_db = RelayDatabase()
+    # ==========================
+    # 每用户私有设置与 AI 用量（位于租户库）
+    # ==========================
+    def get_user_settings_sync(self) -> dict[str, str]:
+        with self._get_connection() as conn:
+            rows = conn.execute("SELECT key, value FROM user_settings").fetchall()
+            return {str(r[0]): str(r[1]) for r in rows}
+
+    def set_user_settings_sync(self, updates: dict[str, str]) -> None:
+        now_str = _now_iso()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for k, v in updates.items():
+                conn.execute(
+                    """
+                    INSERT INTO user_settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(k), str(v), now_str),
+                )
+            conn.commit()
+
+    def record_ai_usage_sync(
+        self,
+        scene: str,
+        model: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        date_str = datetime.now(timezone.utc).date().isoformat()
+        now_str = _now_iso()
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO ai_usage (date, scene, model, prompt_tokens, completion_tokens, calls, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (
+                    date_str,
+                    (scene or "")[:200],
+                    (model or "")[:120],
+                    int(prompt_tokens or 0),
+                    int(completion_tokens or 0),
+                    now_str,
+                ),
+            )
+            conn.commit()
+
+    async def record_ai_usage(
+        self,
+        scene: str,
+        model: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        await asyncio.to_thread(
+            self.record_ai_usage_sync, scene, model, prompt_tokens, completion_tokens
+        )
+
+    def get_ai_usage_summary_sync(self, days: int = 30) -> dict[str, Any]:
+        days = max(1, min(int(days or 30), 365))
+        today = datetime.now(timezone.utc).date()
+        day_list = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+        start_date = day_list[0]
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT date, model, SUM(calls) AS calls, "
+                "SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens "
+                "FROM ai_usage WHERE date >= ? GROUP BY date, model",
+                (start_date,),
+            ).fetchall()
+            today_row = conn.execute(
+                "SELECT COALESCE(SUM(calls),0) AS calls, "
+                "COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, "
+                "COALESCE(SUM(completion_tokens),0) AS completion_tokens "
+                "FROM ai_usage WHERE date = ?",
+                (today.isoformat(),),
+            ).fetchone()
+            all_row = conn.execute(
+                "SELECT COALESCE(SUM(calls),0) AS calls, "
+                "COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, "
+                "COALESCE(SUM(completion_tokens),0) AS completion_tokens FROM ai_usage"
+            ).fetchone()
+
+        by_day: dict[str, dict[str, int]] = {
+            d: {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0} for d in day_list
+        }
+        by_model: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            date_key = str(r["date"])
+            bucket = by_day.setdefault(
+                date_key, {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+            )
+            calls = int(r["calls"] or 0)
+            pt = int(r["prompt_tokens"] or 0)
+            ct = int(r["completion_tokens"] or 0)
+            bucket["calls"] += calls
+            bucket["prompt_tokens"] += pt
+            bucket["completion_tokens"] += ct
+            model_key = str(r["model"] or "未知模型")
+            mb = by_model.setdefault(
+                model_key, {"model": model_key, "calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+            )
+            mb["calls"] += calls
+            mb["prompt_tokens"] += pt
+            mb["completion_tokens"] += ct
+
+        for bucket in by_day.values():
+            bucket["tokens"] = bucket["prompt_tokens"] + bucket["completion_tokens"]
+        day_rows = [
+            {"date": d, **by_day[d]} for d in sorted(by_day.keys())
+        ]
+        model_rows = []
+        for m in sorted(by_model.values(), key=lambda x: x["calls"], reverse=True):
+            m["tokens"] = m["prompt_tokens"] + m["completion_tokens"]
+            model_rows.append(m)
+
+        def _pack(row: Any) -> dict[str, int]:
+            pt = int(row["prompt_tokens"] or 0) if row else 0
+            ct = int(row["completion_tokens"] or 0) if row else 0
+            return {
+                "calls": int(row["calls"] or 0) if row else 0,
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "tokens": pt + ct,
+            }
+
+        return {
+            "days": day_rows,
+            "by_model": model_rows,
+            "today": _pack(today_row),
+            "totals": _pack(all_row),
+            "window_days": days,
+            "note": "仅统计当前账号通过本服务端云端大模型产生的调用；本地节点与连接测试不计入。",
+        }
+
+
+class _ScopedRelayDatabase:
+    """请求级代理：委托给当前 API 用户的租户库（无上下文时回退到旧 relay.db）。"""
+
+    def __getattr__(self, name: str):
+        from server.tenancy import get_current_db
+
+        return getattr(get_current_db(), name)
+
+
+_relay_db_instance = RelayDatabase()
+relay_db = _ScopedRelayDatabase()

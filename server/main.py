@@ -11,10 +11,12 @@
    - 普通非 AI 请求：本地在线时反向代理，本地离线时友好提示。
 """
 import contextlib
+import html
 import json
 import logging
 import mimetypes
 import re
+import urllib.parse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,19 +27,35 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from server.admin_api import router as admin_router
+from server.admin_auth import ensure_setup_token, is_https_request, setup_token_path
+from server.admin_db import admin_db
 from server.api_sync import router as sync_router
 from server.api_system import router as system_router
-from server.auth import RelayAuthMiddleware, extract_token_from_scope, verify_token
+from server.auth import (
+    RelayAuthMiddleware,
+    auth_rate_limiter,
+    extract_client_ip,
+    extract_token_from_scope,
+    render_token_entry_html,
+)
 from server.config import settings
 from server.db import relay_db
 from server.llm import dispatch_ai_request, server_llm_service
 from server.prompt import DEFAULT_BANK_AI_PROMPT, build_server_explain_messages
+from server.tenancy import (
+    get_current_ai_usage_summary,
+    get_current_llm_config,
+    is_current_llm_configured,
+)
 from server.tunnel import (
     WorkerOfflineError,
     WorkerRequestTimeoutError,
     handle_relay_websocket,
     tunnel_manager,
 )
+
+ADMIN_UI_DIR = (Path(__file__).resolve().parent / "admin_ui").resolve()
 
 SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -91,20 +109,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """服务端生命周期管理。"""
     logger.info("LearnFlow 云端中转服务端正在启动...")
     logger.info("配置端口: %s", settings.port)
-    logger.info("AI 执行模式: %s", settings.ai_mode)
-    logger.info("服务端内置 LLM 配置就绪: %s (模型: %s)", settings.is_server_llm_configured(), settings.server_llm_model)
-    logger.info("Token鉴权启用: %s (强制模式: %s)", settings.is_auth_enabled(), settings.relay_auth_required)
-    if settings.relay_auth_required and not settings.relay_server_token:
-        logger.warning(
-            "安全提示: RELAY_AUTH_REQUIRED=true 但 RELAY_SERVER_TOKEN 为空，当前所有受保护接口将拒绝访问；"
-            "请配置 RELAY_SERVER_TOKEN 后重启服务。"
-        )
     logger.info("静态资源目录: %s", settings.static_dir)
     logger.info("数据存储目录: %s", settings.data_dir)
 
-    # 初始化云端 SQLite 数据库
-    await relay_db.init_db()
-    logger.info("云端 SQLite 数据库就绪: %s", relay_db.db_path)
+    # 初始化管理端数据库与每用户租户数据目录
+    admin_db.init_db_sync()
+    if not admin_db.has_admin():
+        token = ensure_setup_token()
+        logger.warning(
+            "尚未初始化管理员：请访问 /admin，使用一次性初始化码完成建号与 2FA 绑定。"
+            "初始化码: %s（同样保存在 %s，也可通过环境变量 ADMIN_SETUP_TOKEN 指定）",
+            token,
+            setup_token_path(),
+        )
+    else:
+        logger.info("管理后台已就绪: /admin（用户访问入口: /app，公开首页: /）")
 
     yield
 
@@ -182,7 +201,8 @@ class SecurityHeadersMiddleware:
 # 最后挂载 = 最外层：鉴权页 / SPA / API 全部响应都带上安全头
 app.add_middleware(SecurityHeadersMiddleware)
 
-# 挂载数据同步与状态 API 路由
+# 挂载数据同步、状态 API 与管理后台路由
+app.include_router(admin_router)
 app.include_router(sync_router)
 app.include_router(system_router)
 
@@ -201,29 +221,28 @@ async def websocket_relay_endpoint(websocket: WebSocket):
 # ----------------------------------------------------
 @app.get("/health")
 async def health_check():
-    """轻量级探针检测。"""
+    """轻量级探针检测（公开，供 Docker / 反代健康检查）。"""
     return {
         "status": "ok",
         "service": "LearnFlow-Relay-Server",
         "worker_online": tunnel_manager.is_worker_online(),
-        "ai_mode": settings.ai_mode,
-        "auth_enabled": settings.is_auth_enabled(),
+        "auth_enabled": True,
     }
 
 
 @app.post("/auth/verify")
 async def auth_verify(request: Request):
-    """鉴权表单校验成功后由服务端下发 HttpOnly Cookie。
-
-    A3（v0.5.10 体检）：JS 的 document.cookie 无法覆盖 query 兼容路径此前落下的
-    同名 HttpOnly Cookie——令牌轮换后旧 Cookie 失效，新令牌经 JS 写入被静默拒绝，
-    用户死循环卡在录入页。现由本端点（经 x-server-token 头携带候选令牌，由
-    鉴权中间件先行校验）以 Set-Cookie 服务端覆盖，再由前端 reload。
-    """
+    """SPA 密钥录入页校验成功后下发 HttpOnly Cookie（仅用户 API key）。"""
+    client_ip = extract_client_ip(request.scope)
+    if auth_rate_limiter.is_blocked(client_ip):
+        raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
     token, _source = extract_token_from_scope(request.scope)
-    if not verify_token(token):
-        # 中间件已拦 401，防御性兜底
-        raise HTTPException(status_code=401, detail="访问令牌错误或已失效")
+    user = admin_db.get_api_user_by_key(token) if token else None
+    if not user or not user.get("enabled"):
+        auth_rate_limiter.record_failure(client_ip)
+        raise HTTPException(status_code=401, detail="访问密钥错误或已失效")
+    auth_rate_limiter.reset(client_ip)
+    admin_db.touch_api_user_last_used(str(user["id"]), ip=client_ip, force=True)
     resp = JSONResponse({"ok": True})
     resp.set_cookie(
         "lf_server_token",
@@ -232,7 +251,7 @@ async def auth_verify(request: Request):
         path="/",
         samesite="lax",
         httponly=True,
-        secure=request.url.scheme == "https",
+        secure=is_https_request(request),
     )
     return resp
 
@@ -373,15 +392,19 @@ async def polish_bank_prompt(request: Request):
             # P1-1：吞异常会让「隧道转发本地」分支静默失效且无任何告警，必须留痕
             logger.warning("polish-prompt 隧道转发本地失败，回退云端: %s", e)
 
-    if not settings.is_server_llm_configured():
-        raise HTTPException(status_code=400, detail="服务端尚未配置大模型，请在设置中配置 SERVER_LLM_API_KEY")
+    if not is_current_llm_configured():
+        raise HTTPException(status_code=400, detail="当前账号尚未配置云端大模型，请在设置中配置自己的 SERVER_LLM_API_KEY")
 
     prompt = (body.get("prompt") or "").strip() or DEFAULT_BANK_AI_PROMPT
     bank_name = (body.get("bank_name") or "").strip()
     system_prompt = "你是一位精通教学大纲与试题解析的资深教研专家，擅长优化大模型题库解析提示词。"
     user_msg = f"题库名称：{bank_name or '综合题库'}\n\n待润色的原提示词：\n{prompt}\n\n请输出一段结构严密、去AI腔且富含针对性教学引导规则的高质量题库解析系统提示词。"
     accumulated = []
-    async for delta in server_llm_service.stream_chat([{"role": "user", "content": user_msg}], system_prompt=system_prompt):
+    async for delta in server_llm_service.stream_chat(
+        [{"role": "user", "content": user_msg}],
+        system_prompt=system_prompt,
+        scene="/api/banks/polish-prompt",
+    ):
         accumulated.append(delta)
     return {"polished_prompt": "".join(accumulated).strip()}
 
@@ -494,7 +517,8 @@ async def draw_bank_round(bank_id: str, body: BankRoundRequest):
 @app.post("/api/banks/questions/{question_id}/ai-explain")
 async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, request: Request):
     """刷题错题 AI 流式深度解答（服务端独立运行时利用服务端配置的 LLM 直出）。"""
-    mode = (settings.ai_mode or "auto").lower()
+    cfg = get_current_llm_config()
+    mode = (cfg.get("ai_mode") or "auto").lower()
     body_bytes = json.dumps(body.model_dump()).encode("utf-8")
 
     if mode == "local" and not tunnel_manager.is_worker_online():
@@ -515,7 +539,7 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
                 return
             except (WorkerOfflineError, WorkerRequestTimeoutError) as e:
                 logger.warning("ai-explain 本地 Worker 异常: %s", e)
-                if emitted or mode == "local" or not settings.is_server_llm_configured():
+                if emitted or mode == "local" or not cfg.get("configured"):
                     err_detail = "本地节点流式中途中断，本次解析不完整，请重试。" if emitted else "本地节点调用失败，请稍后重试。"
                     yield f"data: {json.dumps({'type': 'error', 'detail': err_detail}, ensure_ascii=False)}\n\n".encode("utf-8")
                     return
@@ -529,7 +553,9 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
             sys_p, msgs = build_server_explain_messages(bank_fb, q_fb, body.picked)
             acc: list[str] = []
             try:
-                async for delta in server_llm_service.stream_chat(msgs, system_prompt=sys_p):
+                async for delta in server_llm_service.stream_chat(
+                    msgs, system_prompt=sys_p, scene=f"/api/banks/questions/{question_id}/ai-explain"
+                ):
                     acc.append(delta)
                     yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n".encode("utf-8")
             except Exception as exc:
@@ -550,8 +576,8 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
             headers=SSE_HEADERS,
         )
 
-    if not settings.is_server_llm_configured():
-        raise HTTPException(status_code=400, detail="服务端尚未配置大模型，请在设置中配置 SERVER_LLM_API_KEY")
+    if not cfg.get("configured"):
+        raise HTTPException(status_code=400, detail="当前账号尚未配置云端大模型，请在设置中配置自己的 SERVER_LLM_API_KEY")
 
     q = await relay_db.get_question_by_id(question_id)
     if not q:
@@ -563,7 +589,9 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
 
     async def gen():
         try:
-            async for delta in server_llm_service.stream_chat(messages, system_prompt=sys_prompt):
+            async for delta in server_llm_service.stream_chat(
+                messages, system_prompt=sys_prompt, scene=f"/api/banks/questions/{question_id}/ai-explain"
+            ):
                 accumulated.append(delta)
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
         except Exception as exc:
@@ -703,10 +731,11 @@ async def get_server_settings():
         except Exception:
             pass
 
+    cfg = get_current_llm_config()
     return {
         "llm": {
-            "base_url": settings.server_llm_base_url,
-            "model": settings.server_llm_model,
+            "base_url": cfg["base_url"],
+            "model": cfg["model"],
         },
         "scenes": {},
         "preferences": {
@@ -941,7 +970,8 @@ async def proxy_api_catch_all(request: Request, full_path: str):
         or path.endswith(_LLM_QA_SUFFIXES)
     )
     if is_llm_qa:
-        if (settings.ai_mode or "auto").lower() == "local" and not tunnel_manager.is_worker_online():
+        cfg = get_current_llm_config()
+        if (cfg.get("ai_mode") or "auto").lower() == "local" and not tunnel_manager.is_worker_online():
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"detail": "本地 AI 节点未连接，当前设置为「强制本地模式 (local)」，请启动本地客户端。", "worker_online": False},
@@ -1003,77 +1033,156 @@ async def proxy_api_catch_all(request: Request, full_path: str):
 
 
 # ----------------------------------------------------
-# 5. 静态文件托管与 SPA 前端路由回退
+# 5. 公开空白首页、管理后台静态页与 /app 前端 SPA 托管
 # ----------------------------------------------------
-def _render_welcome_page() -> str:
-    """当 static_dir 未构建前端产物时，提供友好的服务端在线欢迎页。"""
-    return """<!DOCTYPE html>
+def _render_blank_homepage() -> str:
+    """对外公开首页：非纯白空背景、无导航/无脚本/无介绍，仅底部悬挂备案号与链接。"""
+    site = admin_db.get_site_settings()
+
+    def _filing_link(number: str, url: str) -> str:
+        num = (number or "").strip()
+        if not num:
+            return ""
+        safe_num = html.escape(num)
+        link = (url or "").strip()
+        if link:
+            try:
+                parsed = urllib.parse.urlsplit(link)
+                if parsed.scheme.lower() in ("http", "https") and parsed.netloc and not parsed.username:
+                    return (
+                        f'<a href="{html.escape(link, quote=True)}" target="_blank" '
+                        f'rel="noopener noreferrer">{safe_num}</a>'
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        return f"<span>{safe_num}</span>"
+
+    items = [
+        _filing_link(site.get("icp_number", ""), site.get("icp_url", "")),
+        _filing_link(site.get("police_number", ""), site.get("police_url", "")),
+    ]
+    links = [x for x in items if x]
+    footer = (
+        '<footer class="filing">' + '<span class="sep">·</span>'.join(links) + "</footer>"
+        if links
+        else ""
+    )
+    return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LearnFlow 云端中转服务端 · 运行中</title>
+    <meta name="robots" content="noindex,nofollow">
+    <title></title>
     <style>
-        body {
-            margin: 0; padding: 24px; min-height: 100vh; display: flex;
-            align-items: center; justify-content: center; background: #0f172a;
-            color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        }
-        .box {
-            background: #1e293b; border: 1px solid #334155; border-radius: 16px;
-            padding: 36px 32px; max-width: 520px; width: 100%; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
-        }
-        h1 { margin-top: 0; font-size: 22px; color: #38bdf8; display: flex; align-items: center; gap: 10px; }
-        p { color: #94a3b8; font-size: 14px; line-height: 1.6; }
-        .tag { background: #0369a1; color: #e0f2fe; padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
-        code { background: #0b1120; padding: 2px 6px; border-radius: 4px; color: #38bdf8; font-size: 13px; }
-        .api-list { margin: 18px 0; background: #0b1120; border-radius: 10px; padding: 14px; font-size: 13px; }
-        .api-list div { padding: 4px 0; display: flex; justify-content: space-between; }
-        .api-list a { color: #38bdf8; text-decoration: none; }
+        html, body {{ margin: 0; padding: 0; min-height: 100%; }}
+        body {{
+            min-height: 100vh;
+            background: #15171c;
+            display: flex;
+            align-items: flex-end;
+            justify-content: center;
+            padding: 0 14px 16px;
+            box-sizing: border-box;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }}
+        .filing {{
+            color: #7c8494;
+            font-size: 12px;
+            line-height: 1.8;
+            text-align: center;
+        }}
+        .filing a {{
+            color: #7c8494;
+            text-decoration: none;
+            margin: 0 4px;
+            display: inline-block;
+        }}
+        .filing a:hover {{ color: #c8cfdb; text-decoration: underline; }}
+        .filing .sep {{ margin: 0 8px; opacity: 0.6; }}
     </style>
 </head>
 <body>
-    <div class="box">
-        <h1>🚀 LearnFlow 云端中转服务 <span class="tag">正常运行中</span></h1>
-        <p>自建中转服务端已就绪！支持云端大模型模式（Cloud AI）、反向隧道（Local AI）以及本地与云端数据双向同步。</p>
-        <div class="api-list">
-            <div><span>系统状态：</span><a href="/api/relay/status" target="_blank">/api/relay/status</a></div>
-            <div><span>AI 模式状态：</span><a href="/api/relay/ai-mode" target="_blank">/api/relay/ai-mode</a></div>
-            <div><span>健康探针：</span><a href="/api/relay/health" target="_blank">/api/relay/health</a></div>
-            <div><span>WebSocket 隧道：</span><span>/ws/relay</span></div>
-        </div>
-        <p style="font-size: 12px; color: #64748b;">
-            前端静态产物提示：若需在此直接访问 Web 页面，请执行 <code>cd frontend && pnpm build</code> 生成静态页面。
-        </p>
-    </div>
+{footer}
 </body>
 </html>"""
 
 
-@app.get("/{static_file:path}")
-async def serve_static_or_spa(static_file: str):
-    """静态文件托管与 SPA 单页回退。"""
+def _render_app_unavailable_page() -> str:
+    return """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>LearnFlow</title></head>
+<body style="font-family: sans-serif; padding: 32px;">前端页面尚未构建，请重新构建服务端镜像后访问 /app/。</body></html>"""
+
+
+@app.get("/", include_in_schema=False)
+async def serve_public_homepage():
+    """公开首页：空白页面 + 底部备案号（登录后的 /app 与管理后台不显示备案信息）。"""
+    return HTMLResponse(
+        content=_render_blank_homepage(),
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
+    )
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon_empty():
+    return Response(status_code=204)
+
+
+@app.get("/robots.txt", include_in_schema=False)
+async def robots_txt():
+    return Response(content="User-agent: *\nDisallow: /\n", media_type="text/plain")
+
+
+@app.get("/admin", include_in_schema=False)
+@app.get("/admin/", include_in_schema=False)
+@app.get("/admin/{rest:path}", include_in_schema=False)
+async def serve_admin_ui(rest: str = ""):
+    """管理后台独立静态界面（/admin 与 /admin/assets/*）。"""
+    index_html = ADMIN_UI_DIR / "index.html"
+    if rest:
+        target = (ADMIN_UI_DIR / rest.lstrip("/")).resolve()
+        try:
+            target.relative_to(ADMIN_UI_DIR)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        if target.is_file():
+            media_type, _ = mimetypes.guess_type(str(target))
+            return FileResponse(
+                target,
+                media_type=media_type,
+                headers={"Cache-Control": "no-store"},
+            )
+    if not index_html.is_file():
+        raise HTTPException(status_code=404, detail="Admin UI not found")
+    return FileResponse(
+        index_html, media_type="text/html", headers={"Cache-Control": "no-store"}
+    )
+
+
+@app.get("/app", include_in_schema=False)
+@app.get("/app/", include_in_schema=False)
+@app.get("/app/{static_file:path}", include_in_schema=False)
+async def serve_app_spa(static_file: str = ""):
+    """LearnFlow 网页 SPA（挂载在 /app/，由 API key 鉴权进入）。"""
     static_root = settings.static_dir.resolve()
-    target_path = (static_root / static_file).resolve()
+    if static_file:
+        target_path = (static_root / static_file).resolve()
+        try:
+            target_path.relative_to(static_root)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        if target_path.is_file():
+            media_type, _ = mimetypes.guess_type(str(target_path))
+            return FileResponse(target_path, media_type=media_type)
+        if static_file.startswith("assets/"):
+            raise HTTPException(status_code=404, detail="Not Found")
 
-    # 安全检查：防止路径遍历
-    try:
-        target_path.relative_to(static_root)
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Forbidden")
-
-    # 1. 尝试直接提供具体静态文件
-    if target_path.is_file():
-        media_type, _ = mimetypes.guess_type(str(target_path))
-        return FileResponse(target_path, media_type=media_type)
-
-    # 2. SPA 回退：尝试返回 index.html
     index_html = static_root / "index.html"
     if index_html.is_file():
-        return FileResponse(index_html, media_type="text/html")
-
-    # 3. 若前端未构建 index.html，返回服务端在线欢迎页
-    return HTMLResponse(content=_render_welcome_page())
+        return FileResponse(
+            index_html, media_type="text/html", headers={"Cache-Control": "no-cache"}
+        )
+    return HTMLResponse(content=_render_app_unavailable_page(), status_code=503)
 
 
 def run():

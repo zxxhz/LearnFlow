@@ -22,8 +22,9 @@ from typing import Any, Optional
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from server.auth import verify_token
+from server.admin_db import admin_db
 from server.config import settings
+from server.tenancy import get_current_user_id
 
 logger = logging.getLogger("server.tunnel")
 
@@ -59,6 +60,7 @@ _DROP_RESPONSE_HEADERS = frozenset({"transfer-encoding", "content-length", "conn
 class WorkerConnection:
     worker_id: str
     websocket: WebSocket
+    user_id: str = ""
     client_id: str = "learnflow-local"
     client_name: str = "本地客户端"
     version: str = "1.0.0"
@@ -70,36 +72,52 @@ class WorkerConnection:
 
 
 class TunnelManager:
-    """反向隧道全局管理器。"""
+    """反向隧道全局管理器（按 API 用户归属隔离 Worker）。"""
 
     def __init__(self):
         self._workers: dict[str, WorkerConnection] = {}
         self._lock = asyncio.Lock()
 
-    def is_worker_online(self) -> bool:
-        """检查是否有活跃的本地 Worker。"""
+    @staticmethod
+    def _scope_user(user_id: Optional[str]) -> Optional[str]:
+        """未显式指定时优先使用当前请求用户；无请求上下文则返回 None（表示全局/任意）。"""
+        if user_id is not None:
+            return user_id
+        try:
+            return get_current_user_id()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def is_worker_online(self, user_id: Optional[str] = None) -> bool:
+        """检查当前用户是否有活跃的本地 Worker（无上下文时检查任意 Worker）。"""
+        scope = self._scope_user(user_id)
         now = time.time()
         for worker in self._workers.values():
-            # 60 秒内有心跳则视为在线
-            if now - worker.last_heartbeat < 60:
+            if now - worker.last_heartbeat < 60 and (scope is None or worker.user_id == scope):
                 return True
         return False
 
-    def get_active_worker(self) -> Optional[WorkerConnection]:
-        """获取当前最优活跃 Worker。"""
+    def has_worker_for_user(self, user_id: str) -> bool:
+        now = time.time()
+        return any(
+            now - w.last_heartbeat < 60 and w.user_id == user_id for w in self._workers.values()
+        )
+
+    def get_active_worker(self, user_id: Optional[str] = None) -> Optional[WorkerConnection]:
+        """获取当前用户最优活跃 Worker。"""
+        scope = self._scope_user(user_id)
         now = time.time()
         for worker in reversed(list(self._workers.values())):
-            if now - worker.last_heartbeat < 60:
+            if now - worker.last_heartbeat < 60 and (scope is None or worker.user_id == scope):
                 return worker
         return None
 
-    def get_status(self) -> dict[str, Any]:
-        """获取当前隧道连接状态摘要。"""
-        active_worker = self.get_active_worker()
+    def _status_for_worker(self, active_worker: Optional[WorkerConnection]) -> dict[str, Any]:
         worker_info = None
         if active_worker:
             worker_info = {
                 "worker_id": active_worker.worker_id,
+                "user_id": active_worker.user_id,
                 "client_id": active_worker.client_id,
                 "client_name": active_worker.client_name,
                 "version": active_worker.version,
@@ -108,19 +126,58 @@ class TunnelManager:
                 "capabilities": active_worker.capabilities,
                 "pending_requests_count": len(active_worker.pending_requests),
             }
-
         return {
-            "online": self.is_worker_online(),
-            "worker_count": len(self._workers),
+            "online": active_worker is not None,
+            "worker_count": 1 if active_worker else 0,
             "worker_info": worker_info,
         }
 
-    async def register(self, websocket: WebSocket, client_info: dict) -> WorkerConnection:
-        """注册新接入的本地客户端 Worker。"""
+    def get_status(self, user_id: Optional[str] = None, aggregate: bool = False) -> dict[str, Any]:
+        """获取隧道连接状态摘要；aggregate=True 或当前无用户上下文时汇总全部。"""
+        scope = None if aggregate else self._scope_user(user_id)
+        now = time.time()
+        if scope is None:
+            active_workers = [
+                w for w in self._workers.values() if now - w.last_heartbeat < 60
+            ]
+            active_worker = active_workers[-1] if active_workers else None
+            worker_info = None
+            if active_worker:
+                worker_info = {
+                    "worker_id": active_worker.worker_id,
+                    "user_id": active_worker.user_id,
+                    "client_id": active_worker.client_id,
+                    "client_name": active_worker.client_name,
+                    "version": active_worker.version,
+                    "connected_at": active_worker.connected_at,
+                    "last_heartbeat_seconds_ago": round(now - active_worker.last_heartbeat, 1),
+                    "capabilities": active_worker.capabilities,
+                    "pending_requests_count": len(active_worker.pending_requests),
+                }
+            return {
+                "online": bool(active_workers),
+                "worker_count": len(active_workers),
+                "worker_info": worker_info,
+            }
+        active_worker = self.get_active_worker(scope)
+        return self._status_for_worker(active_worker)
+
+    def get_aggregate_status(self) -> dict[str, Any]:
+        return self.get_status(aggregate=True)
+
+    def count_active_workers(self) -> int:
+        now = time.time()
+        return sum(1 for w in self._workers.values() if now - w.last_heartbeat < 60)
+
+    async def register(
+        self, websocket: WebSocket, client_info: dict, user_id: str = ""
+    ) -> WorkerConnection:
+        """注册新接入的本地客户端 Worker（绑定到所属 API 用户）。"""
         worker_id = uuid.uuid4().hex[:12]
         worker = WorkerConnection(
             worker_id=worker_id,
             websocket=websocket,
+            user_id=str(user_id or ""),
             client_id=client_info.get("client_id", f"worker-{worker_id}"),
             client_name=client_info.get("client_name", "本地 LearnFlow 节点"),
             version=client_info.get("version", "1.0.0"),
@@ -129,8 +186,9 @@ class TunnelManager:
         async with self._lock:
             self._workers[worker_id] = worker
         logger.info(
-            "本地 Worker 连接注册成功: id=%s, name=%s, version=%s",
+            "本地 Worker 连接注册成功: id=%s, user=%s, name=%s, version=%s",
             worker_id,
+            worker.user_id,
             worker.client_name,
             worker.version,
         )
@@ -146,6 +204,23 @@ class TunnelManager:
             # 通知所有该 worker 上挂起等待响应的请求
             for req_id, q in list(worker.pending_requests.items()):
                 await q.put(("error", "本地 Worker 已断开连接"))
+
+    async def disconnect_user(self, user_id: str, reason: str = "access revoked") -> int:
+        """主动关闭某用户的所有 Worker 连接（禁用/轮换/吊销 key 后立即生效）。"""
+        async with self._lock:
+            targets = [w for w in self._workers.values() if w.user_id == str(user_id)]
+            for w in targets:
+                self._workers.pop(w.worker_id, None)
+        for w in targets:
+            for req_id, q in list(w.pending_requests.items()):
+                await q.put(("error", "访问密钥已失效，本地节点连接已断开"))
+            try:
+                await w.websocket.close(code=4401, reason=reason)
+            except Exception:  # noqa: BLE001
+                pass
+        if targets:
+            logger.info("已断开用户 %s 的 %d 个 Worker 连接", user_id, len(targets))
+        return len(targets)
 
     async def handle_message(self, worker: WorkerConnection, raw_message: str):
         """处理本地 Worker 发送过来的 WebSocket 消息。"""
@@ -248,6 +323,7 @@ class TunnelManager:
         body: Any = None,
         timeout: float = 180.0,
         meta_out: Optional[dict[str, Any]] = None,
+        user_id: Optional[str] = None,
     ) -> AsyncIterator[bytes]:
         """将请求打包通过 WebSocket 派发给本地 Worker，并以异步迭代器流式返回字节块。
 
@@ -257,7 +333,7 @@ class TunnelManager:
         {"status_code": int, "headers": dict}；流式调用方可忽略，聚合调用方（dispatch_full）
         依赖它还原本地真实 HTTP 状态码。
         """
-        worker = self.get_active_worker()
+        worker = self.get_active_worker(user_id)
         if not worker:
             raise WorkerOfflineError("本地 AI 节点未连接，请启动本地 LearnFlow 客户端并在设置中开启中转。")
 
@@ -352,11 +428,12 @@ class TunnelManager:
         query_params: Optional[dict[str, Any]] = None,
         body: Any = None,
         timeout: float = 60.0,
+        user_id: Optional[str] = None,
     ) -> tuple[int, dict[str, str], bytes]:
         """对于普通非流式 REST 请求，聚合全部返回结果。
         返回 (status_code, headers, body_bytes)。
         """
-        worker = self.get_active_worker()
+        worker = self.get_active_worker(user_id)
         if not worker:
             raise WorkerOfflineError("本地 AI 节点未连接，请启动本地 LearnFlow 客户端。")
 
@@ -371,6 +448,7 @@ class TunnelManager:
             body=body,
             timeout=timeout,
             meta_out=meta,
+            user_id=user_id,
         ):
             chunks.append(chunk)
 
@@ -390,28 +468,30 @@ tunnel_manager = TunnelManager()
 
 
 async def handle_relay_websocket(websocket: WebSocket):
-    """WebSocket /ws/relay 核心端点处理函数。"""
-    # 1. 鉴权校验（若启用）
-    if settings.is_auth_enabled():
-        # 从 query 或 header 提取 Token
-        token = websocket.query_params.get("token", "")
-        if not token:
-            token = websocket.headers.get("x-server-token") or websocket.headers.get("x-access-token", "")
-        if not token:
-            cookie_str = websocket.headers.get("cookie", "")
-            for part in cookie_str.split(";"):
-                part = part.strip()
-                if part.startswith("lf_server_token="):
-                    token = urllib.parse.unquote(part[16:]).strip()
-                    break
-                elif part.startswith("lf_token="):
-                    token = urllib.parse.unquote(part[9:]).strip()
-                    break
+    """WebSocket /ws/relay 核心端点处理函数（必须使用有效的用户 API key）。"""
+    token = websocket.query_params.get("token", "")
+    if not token:
+        token = websocket.headers.get("x-server-token") or websocket.headers.get("x-access-token", "")
+    if not token:
+        cookie_str = websocket.headers.get("cookie", "")
+        for part in cookie_str.split(";"):
+            part = part.strip()
+            if part.startswith("lf_server_token="):
+                token = urllib.parse.unquote(part[16:]).strip()
+                break
+            elif part.startswith("lf_token="):
+                token = urllib.parse.unquote(part[9:]).strip()
+                break
 
-        if not verify_token(token):
-            logger.warning("本地 Worker 鉴权失败，拒绝连接")
-            await websocket.close(code=4401, reason="Unauthorized token")
-            return
+    user = admin_db.get_api_user_by_key(token) if token else None
+    if not user or not user.get("enabled"):
+        logger.warning("本地 Worker 鉴权失败，拒绝连接")
+        await websocket.close(code=4401, reason="Unauthorized token")
+        return
+
+    user_id = str(user["id"])
+    client_ip = websocket.client.host if websocket.client else ""
+    admin_db.touch_api_user_last_used(user_id, ip=client_ip, force=True)
 
     await websocket.accept()
 
@@ -422,7 +502,7 @@ async def handle_relay_websocket(websocket: WebSocket):
         "version": websocket.query_params.get("version", "1.0.0"),
     }
 
-    worker = await tunnel_manager.register(websocket, client_info)
+    worker = await tunnel_manager.register(websocket, client_info, user_id=user_id)
 
     # 发送连接建立确认帧
     try:
@@ -440,6 +520,7 @@ async def handle_relay_websocket(websocket: WebSocket):
     try:
         while True:
             raw_text = await websocket.receive_text()
+            admin_db.touch_api_user_last_used(user_id, ip=client_ip, min_interval=60.0)
             await tunnel_manager.handle_message(worker, raw_text)
     except WebSocketDisconnect:
         logger.info("Worker WebSocket 正常断开: %s", worker.worker_id)

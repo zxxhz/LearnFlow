@@ -20,9 +20,18 @@ from urllib.parse import urlparse
 import httpx
 
 from server.config import settings
+from server.tenancy import get_current_llm_config, record_current_ai_usage
 from server.tunnel import WorkerOfflineError, WorkerRequestTimeoutError, tunnel_manager
 
 logger = logging.getLogger("server.llm")
+
+
+def _estimate_prompt_tokens(system_prompt: str, messages: list[dict[str, str]]) -> int:
+    chars = len(system_prompt or "")
+    for m in messages or []:
+        if isinstance(m, dict):
+            chars += len(str(m.get("content") or ""))
+    return max(1, chars // 4)
 
 _BLOCKED_HOSTNAMES = frozenset({"localhost", "watchtower", "metadata.google.internal"})
 
@@ -94,12 +103,13 @@ class ServerLLMService:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
     ) -> dict[str, Any]:
-        """在线测试指定（或当前保存）大模型配置连通性与往返延迟。"""
+        """在线测试指定（或当前用户已保存）大模型配置连通性与往返延迟。"""
         import time
 
-        target_base_url = (base_url or settings.server_llm_base_url).rstrip("/")
-        target_api_key = api_key if api_key is not None else settings.server_llm_api_key
-        target_model = (model or settings.server_llm_model).strip()
+        cfg = get_current_llm_config()
+        target_base_url = (base_url or cfg["base_url"] or settings.server_llm_base_url).rstrip("/")
+        target_api_key = api_key if api_key is not None else cfg["api_key"]
+        target_model = (model or cfg["model"] or settings.server_llm_model).strip()
 
         if not target_base_url:
             return {"ok": False, "message": "Base URL 不能为空"}
@@ -156,18 +166,17 @@ class ServerLLMService:
         system_prompt: str = "你是一个专业、耐心的 AI 助教与智能导师 LearnFlow Tutor，回答生动、清晰、循序渐进。",
         model: Optional[str] = None,
         temperature: float = 0.7,
+        scene: str = "",
     ) -> AsyncIterator[str]:
-        """向服务端配置的 OpenAI 兼容接口发起流式对话请求，逐 chunk yield 文本。"""
+        """向当前账号配置的 OpenAI 兼容接口发起流式对话，并记录用户私有 AI 用量。"""
+        cfg = get_current_llm_config()
         base_url = await asyncio.to_thread(
-            validate_llm_base_url, settings.server_llm_base_url, resolve_dns=True
+            validate_llm_base_url, cfg["base_url"], resolve_dns=True
         )
-        api_key = settings.server_llm_api_key
-        target_model = model or settings.server_llm_model
-
+        api_key = cfg["api_key"]
+        target_model = model or cfg["model"] or settings.server_llm_model
         url = f"{base_url}/chat/completions"
-        headers = {
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
@@ -176,46 +185,88 @@ class ServerLLMService:
             payload_messages.append({"role": "system", "content": system_prompt})
         payload_messages.extend(messages)
 
-        payload = {
-            "model": target_model,
-            "messages": payload_messages,
-            "stream": True,
-            "temperature": temperature,
-        }
+        prompt_estimate = _estimate_prompt_tokens(system_prompt, messages)
+        usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+        completion_chars = 0
+        response_ok = False
+        recorded = False
+
+        def _finalize_usage() -> None:
+            nonlocal recorded
+            if recorded:
+                return
+            recorded = True
+            pt = int(usage.get("prompt_tokens") or prompt_estimate)
+            ct = int(
+                usage.get("completion_tokens")
+                or ((completion_chars + 3) // 4 if completion_chars else 0)
+            )
+            record_current_ai_usage(scene=scene, model=target_model, prompt_tokens=pt, completion_tokens=ct)
 
         client = self._get_client()
         try:
-            async with client.stream("POST", url, headers=headers, json=payload) as response:
-                if response.status_code != 200:
-                    err_body = await response.aread()
-                    logger.warning(
-                        "上游 LLM 返回错误 HTTP %s: %s",
-                        response.status_code,
-                        err_body.decode("utf-8", errors="ignore")[:300],
-                    )
-                    raise RuntimeError(f"上游 LLM 返回错误 HTTP {response.status_code}")
-
-                async for line in response.aiter_lines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if line.startswith("data:"):
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            data_json = json.loads(data_str)
-                            choices = data_json.get("choices", [])
-                            if choices:
-                                delta = choices[0].get("delta", {})
-                                content = delta.get("content", "")
-                                if content:
-                                    yield content
-                        except Exception:
+            for attempt in range(2):
+                include_usage = attempt == 0
+                payload = {
+                    "model": target_model,
+                    "messages": payload_messages,
+                    "stream": True,
+                    "temperature": temperature,
+                }
+                if include_usage:
+                    payload["stream_options"] = {"include_usage": True}
+                async with client.stream("POST", url, headers=headers, json=payload) as response:
+                    if response.status_code == 400 and include_usage:
+                        err_body = await response.aread()
+                        if b"stream_options" in err_body.lower() or b"stream_option" in err_body.lower():
                             continue
+                        logger.warning(
+                            "上游 LLM 返回错误 HTTP 400: %s",
+                            err_body.decode("utf-8", errors="ignore")[:300],
+                        )
+                        raise RuntimeError("上游 LLM 返回错误 HTTP 400")
+                    if response.status_code != 200:
+                        err_body = await response.aread()
+                        logger.warning(
+                            "上游 LLM 返回错误 HTTP %s: %s",
+                            response.status_code,
+                            err_body.decode("utf-8", errors="ignore")[:300],
+                        )
+                        raise RuntimeError(f"上游 LLM 返回错误 HTTP {response.status_code}")
+
+                    response_ok = True
+                    async for line in response.aiter_lines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        if line.startswith("data:"):
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                data_json = json.loads(data_str)
+                                u = data_json.get("usage")
+                                if isinstance(u, dict):
+                                    usage["prompt_tokens"] = int(u.get("prompt_tokens") or usage.get("prompt_tokens") or 0)
+                                    usage["completion_tokens"] = int(u.get("completion_tokens") or usage.get("completion_tokens") or 0)
+                                choices = data_json.get("choices") or []
+                                if choices:
+                                    delta = choices[0].get("delta", {}) or {}
+                                    content = delta.get("content", "")
+                                    if content:
+                                        completion_chars += len(content)
+                                        yield content
+                            except Exception:
+                                continue
+                    _finalize_usage()
+                    return
+            raise RuntimeError("上游 LLM 返回 HTTP 400（stream_options 不兼容）")
         except Exception as e:
             logger.error("云端服务端大模型请求异常: %s", e)
             raise e
+        finally:
+            if response_ok and not recorded:
+                _finalize_usage()
 
     def extract_prompt_from_request(self, path: str, body: Any) -> tuple[str, list[dict[str, str]]]:
         """根据不同的前端请求路径解析用户提问与上下文。"""
@@ -329,7 +380,7 @@ class ServerLLMService:
             return
 
         try:
-            async for delta_text in self.stream_chat(messages, system_prompt=system_prompt):
+            async for delta_text in self.stream_chat(messages, system_prompt=system_prompt, scene=path):
                 sse_frame = f"data: {json.dumps({'type': 'delta', 'text': delta_text}, ensure_ascii=False)}\n\n"
                 yield sse_frame.encode("utf-8")
 
@@ -362,12 +413,14 @@ async def dispatch_ai_request(
        - 若本地 Worker 在线，优先反向代理至本地（保护隐私与离线算力）；
        - 若本地 Worker 离线，自动无缝平滑回退至云端服务端大模型！
     """
-    mode = (settings.ai_mode or "auto").lower()
+    cfg = get_current_llm_config()
+    mode = (cfg.get("ai_mode") or "auto").lower()
+    configured = bool(cfg.get("configured"))
 
     # 1. 强制走云端模式
     if mode == "cloud":
-        if not settings.is_server_llm_configured():
-            err = "当前设置为「云端 AI 模式」，但服务端尚未配置大模型（可在设置中配置或指定 SERVER_LLM_API_KEY）。"
+        if not configured:
+            err = "当前设置为「云端 AI 模式」，但当前账号尚未配置云端大模型（请在设置中填写自己的 Base URL / API Key / Model）。"
             yield f"data: {json.dumps({'type': 'error', 'detail': err}, ensure_ascii=False)}\n\n".encode("utf-8")
             return
 
@@ -426,10 +479,10 @@ async def dispatch_ai_request(
                 # 未产出任何内容，才平滑回退到云端
 
         # 本地离线或异常，回退至云端
-        if settings.is_server_llm_configured():
+        if configured:
             logger.info("[AI Dispatch] [Auto] 本地离线，自动无缝回退到云端内置 LLM 驱动: %s", path)
             async for chunk in server_llm_service.stream_sse_response(path, body):
                 yield chunk
         else:
-            err = "本地 AI 节点未连接，且服务端未配置内置大模型。请启动本地客户端或在服务端配置 SERVER_LLM_API_KEY。"
+            err = "本地 AI 节点未连接，且当前账号未配置云端大模型。请启动本地客户端，或在设置中配置当前账号的云端大模型 API。"
             yield f"data: {json.dumps({'type': 'error', 'detail': err}, ensure_ascii=False)}\n\n".encode("utf-8")

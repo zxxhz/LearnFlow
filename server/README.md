@@ -1,73 +1,56 @@
 # LearnFlow 云端中转服务端 (LearnFlow Relay Server)
 
-> 专为 LearnFlow 打造的自建云端中转与独立学习服务端：内置 Web 静态页面托管、默认强安全 Token 鉴权、WebSocket 反向穿透隧道、SQLite 云端数据持久化、前后端一体化 Docker 容器与 Web/Desktop 双端在线热更新。
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.11%20%7C%203.12-blue?logo=python&logoColor=white" alt="Python Version" />
-  <img src="https://img.shields.io/badge/FastAPI-0.110+-009688?logo=fastapi&logoColor=white" alt="FastAPI" />
-  <img src="https://img.shields.io/badge/Docker-All--in--One-2496ED?logo=docker&logoColor=white" alt="Docker Ready" />
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="License" />
-</p>
+> 自建云端中转与独立学习服务端：公开空白首页（底部悬挂 ICP/公安备案信息）、管理后台（密码 + 2FA）、多用户 API Key 与每用户独立数据/私有 LLM 配置、反向隧道 Worker 隔离、云端 SQLite 数据同步与 Docker 一体化部署。
 
 ---
 
-## 🌟 核心特性
+## 核心特性
 
-- **📱 手机/平板纯 Web 独立学习**：预编译打包前端 Web SPA 界面（HTML/JS/CSS），在公网 VPS 部署后，外网任何手机、平板或浏览器直接访问即可看讲义、刷题与 AI 答疑，本地电脑无需常开。
-- **🔐 默认强制 Token 安全鉴权**：
-  - **默认强安全**：`RELAY_AUTH_REQUIRED` 默认为 `true`，防止公网端口被恶意扫描与未授权调用；
-  - **多源比对**：自动支持从请求头 `x-server-token` / `x-access-token`、URL 参数 `?token=...` 或 Cookie 提取校验；
-  - **优雅交互**：浏览器初次访问未鉴权时，自动呈现自适应深浅色的密码录入页，输入正确后自动植入持久化 Cookie。
-- **🚀 零公网 IP 反向穿透（WebSocket Tunnel）**：本地电脑无需公网 IP 或路由器端口映射，本地 LearnFlow 桌面端启动后自动通过 `/ws/relay` 与本服务端建立双向反向长连接隧道。
-- **💾 云端 SQLite 数据持久化与双向同步**：
-  - 课程、Markdown 讲义正文、题库、错题本与思维导图一键持久化至云端 SQLite 数据库；
-  - 本地电脑关机时，云端依旧支持离线查阅讲义与刷题；外出手机刷题产生的记录，回家打开桌面端秒级双向合并。
-- **⚡ 三种 AI 算力执行模式**：
-  - 🔄 **智能自动 (`auto`，默认推荐)**：本地电脑在线优先调用本地算力与本地模型；本地断开时自动平滑回退由 VPS 云端大模型直出接管，学习绝不中断；
-  - ☁️ **云端服务端模式 (`cloud`)**：强制由服务端直连大模型生成，外出手机轻量学习专属；
-  - 💻 **本地节点模式 (`local`)**：强制通过隧道穿透至本地电脑运行，调用本地显卡算力与代码沙箱，保护代码隐私。
-- **⚙️ 云端大模型 API 在线修改与持久化**：
-  - 告别繁琐的服务器配置文件编辑，直接在网页端或电脑桌面端「设置」页修改 VPS 的大模型 Base URL、API Key 与 Model 名称，支持一键点击测试网络延迟；
-  - 配置自动写入挂载的 `data/server_config.json`，容器重启、升级新镜像配置永不丢失。
-- **🛡️ 权限最小化双容器在线热更新**：
-  - 业务容器 `learnflow-relay` 绝不挂载宿主机 `docker.sock`（彻底消除特权逃逸风险）；
-  - 由 Docker 内部局域网专职运维的 `watchtower` 响应网页/桌面端点击触发，自动拉取新镜像并热重启，15 秒倒计时后页面自动重新载入。
+- **公开空白首页 `/`**：非纯白空背景，无导航/无脚本/无介绍，仅在页面底部显示管理后台配置的 ICP 备案号与公安备案号（带链接）。登录后的网页 SPA（`/app/`）与管理后台（`/admin`）不显示备案信息。
+- **管理后台 `/admin`**：
+  - 首次启动使用一次性初始化码（启动日志输出 / `data/admin_setup_token.txt` / 环境变量 `ADMIN_SETUP_TOKEN`）创建管理员并强制绑定 TOTP 2FA；
+  - 登录：密码（scrypt 加盐哈希）+ TOTP 动态验证码，支持一次性恢复码；
+  - CSRF 校验 + 同源校验 + 登录/验证码限速 + 会话 Cookie（HttpOnly / SameSite=Lax，HTTPS 下 Secure）；
+  - 支持修改密码、重新生成 2FA 恢复码、查看服务端版本并触发在线更新（Watchtower / Docker Socket / 自定义命令）。
+- **多用户 API Key（手动添加）**：
+  - 每个用户绑定一把访问 Key，类似大模型 API Key；普通用户**没有管理后台登录权限**；
+  - 后台添加用户时默认生成 `lfk_` 开头的高强度随机 Key，也支持自定义 Key（16-128 位字母/数字/下划线/点/波浪线/短横线）；
+  - 数据库只保存 Key 的 SHA-256 哈希，完整 Key 仅在创建/重新生成时显示一次；
+  - 支持编辑备注、禁用/启用、重新生成 Key；禁用或轮换后旧 Key 立即失效，并主动断开该用户已连接的 Worker；
+  - 列表展示每个用户的**最后使用时间**（任意有效 API / Worker 请求刷新，节流写入）与最近 IP。
+- **每用户独立数据空间**：
+  - 每个用户一个独立 SQLite 文件：`data/users/<user_id>/relay.db`；
+  - 课程、讲义、题库、作答、错题、思维导图、批注、学习者画像、墓碑与 AI 解析缓存全部按用户隔离；
+  - 反向隧道 `/ws/relay` 的 Worker 绑定所属用户，请求只会派发给同用户的 Worker，云端 AI 回退也只读取该用户的数据。
+- **每用户私有 LLM 配置与 AI 用量**：
+  - 每个 Key（账号）可在网页/桌面端设置页单独配置自己的云端 LLM Base URL、API Key 与 Model（`/api/relay/ai-mode`），**管理后台不展示、不读取**；
+  - 每个账号自己的云端 AI 用量（调用次数、输入/输出 tokens、按天/按模型）仅本人可见：`/api/relay/ai-usage`，并显示在设置页云端大模型配置卡片中；
+  - 旧的全局 `RELAY_SERVER_TOKEN` 与 `SERVER_LLM_API_KEY` / `server_config.json` 不再作为新账号默认配置；旧版 `data/relay.db` 可用 CLI 手动导入指定用户。
+- **三种 AI 执行模式（按用户配置）**：`auto`（本地 Worker 在线优先，离线自动回退该用户配置的云端 LLM）、`cloud`、`local`。
+- **安全更新**：业务容器不挂载 `docker.sock`，由内部 Watchtower 容器响应管理后台触发的更新。
 
 ---
 
-## 🛠️ 快速部署 (Docker Compose 推荐)
-
-在云服务器（VPS）上创建目录并编写 `docker-compose.yml`：
+## 快速部署 (Docker Compose 推荐)
 
 ```yaml
-version: "3.8"
-
 services:
-  # ========================================================
-  # 1. LearnFlow 云端中转服务端 (对外 Web 界面与 API 业务容器)
-  #    【安全设计】：不挂载宿主机 docker.sock，杜绝特权逃逸风险！
-  # ========================================================
   learnflow-relay:
     image: ghcr.io/zxxhz/learnflow-server:latest
     container_name: learnflow-relay
     restart: unless-stopped
-    pull_policy: always # 开机或重启时自动拉取最新一体化镜像
+    pull_policy: always
     ports:
       - "${SERVER_PORT:-8421}:${SERVER_PORT:-8421}"
     environment:
-      # 服务监听端口（改动此处会同时生效于容器内部 Uvicorn 与端口映射）
       - SERVER_PORT=8421
-      # 安全访问密码（建议配置复杂密码；留空且 RELAY_AUTH_REQUIRED=false 则免密开放）
-      - RELAY_SERVER_TOKEN=your_secure_token_here
-      # 默认强制开启 Token 鉴权（true / false）
-      - RELAY_AUTH_REQUIRED=true
-      # AI 执行模式: auto (智能推荐) | cloud (强制云端) | local (强制本地)
-      - AI_MODE=auto
-      # 内部更新通信：通过 Docker 内部虚拟网络向独立的 Watchtower 触发热更新
+      # 可选：固定首次初始化码；不设置则首次启动自动生成到日志与 data/admin_setup_token.txt
+      # - ADMIN_SETUP_TOKEN=your_one_time_setup_token
+      # 可选：管理员会话有效期（小时），默认 12
+      # - ADMIN_SESSION_HOURS=12
       - WATCHTOWER_URL=http://watchtower:8080/v1/update
       - WATCHTOWER_TOKEN=learnflow_update_secret
     volumes:
-      # 持久化存储 SQLite 数据库、讲义缓存及云端大模型配置 (server_config.json)
       - ./data:/app/data
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
@@ -78,10 +61,6 @@ services:
       retries: 3
       start_period: 5s
 
-  # ========================================================
-  # 2. Watchtower 安全更新运维容器 (内部专用，不暴露公网端口)
-  #    【安全设计】：由专职运维容器持有 docker.sock，仅内网响应热更新触发
-  # ========================================================
   watchtower:
     image: containrrr/watchtower:latest
     container_name: learnflow-watchtower
@@ -89,110 +68,101 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      - DOCKER_API_VERSION=1.44         # 解决高版本 Docker Daemon 握手协商
-      - WATCHTOWER_CLEANUP=true         # 更新后自动清理无用旧镜像，释放磁盘空间
-      - WATCHTOWER_LABEL_ENABLE=true    # 仅更新带有 enable=true 标签的容器
-      - WATCHTOWER_HTTP_API_UPDATE=true # 开启内网 HTTP API 触发模式
+      - DOCKER_API_VERSION=1.44
+      - WATCHTOWER_CLEANUP=true
+      - WATCHTOWER_LABEL_ENABLE=true
+      - WATCHTOWER_HTTP_API_UPDATE=true
       - WATCHTOWER_HTTP_API_TOKEN=learnflow_update_secret
-      - WATCHTOWER_POLL_INTERVAL=86400  # 默认巡检间隔（主要依靠 Web 端点击触发更新）
+      - WATCHTOWER_POLL_INTERVAL=86400
 ```
 
-启动服务：
+启动后：
+
+1. 查看日志中的一次性初始化码：`docker compose logs learnflow-relay | grep 初始化码`
+   （或读取 `data/admin_setup_token.txt` / 自行配置 `ADMIN_SETUP_TOKEN`）；
+2. 打开 `https://你的域名/admin`，输入初始化码创建管理员并绑定 TOTP 验证器，保存一次性恢复码；
+3. 在管理后台「用户与 Key」中添加用户并复制生成的访问 Key；
+4. 在管理后台「备案设置」中填写 ICP 备案号/链接与公安备案号/链接，对外首页 `/` 底部立即生效；
+5. 普通用户使用 `https://你的域名/app/`（网页 SPA，首次输入访问 Key）或桌面端配置服务器地址 + 访问 Key；
+6. 用户在设置页「云端服务端大模型 API 配置」中填写自己的 LLM Base URL / API Key / Model，并查看自己的 AI 用量。
+
+> 旧版数据迁移：`docker compose exec learnflow-relay python -m server.admin_cli import-legacy --user-id <用户ID>` 可将旧 `data/relay.db` 复制到指定用户的租户目录（原文件保持不动）。旧 `RELAY_SERVER_TOKEN` 不自动导入。
+
+---
+
+## 环境变量
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :---: | :--- |
+| `SERVER_HOST` | `0.0.0.0` | 服务端监听地址 |
+| `SERVER_PORT` | `8421` | 服务端监听端口 |
+| `DATA_DIR` | `server/data`（容器内 `/app/data`） | 持久化目录：`admin.db`、`users/<id>/relay.db`、初始化码文件等 |
+| `STATIC_DIR` | 自动探测 | 前端构建产物目录（容器内 `/app/static`，前端以 `/app/` 基路径构建） |
+| `ADMIN_SETUP_TOKEN` | 空 | 可选：固定首次初始化码；不设置则自动生成 |
+| `ADMIN_SESSION_HOURS` | `12` | 管理员登录会话有效期（小时） |
+| `WATCHTOWER_URL` / `WATCHTOWER_TOKEN` | 空 | 内网 Watchtower 更新触发端点与密钥 |
+| `UPDATE_COMMAND` | 空 | 可选：自定义在线更新命令（管理后台触发） |
+| `MAX_RELAY_BODY_BYTES` / `MAX_PROXY_BODY_BYTES` | 50MB / 25MB | 请求体上限 |
+| `CORS_ORIGINS` | 空 | 跨源白名单（逗号分隔，默认不放行跨源） |
+
+> `RELAY_AUTH_REQUIRED` / `RELAY_SERVER_TOKEN` / `AI_MODE` / `SERVER_LLM_API_KEY` 等旧环境变量在新版中不再用于用户鉴权与用户 LLM 配置，可移除；旧 `data/server_config.json` 不再自动载入。
+
+---
+
+## 路由与权限
+
+| 路径 | 访问要求 | 说明 |
+| :--- | :---: | :--- |
+| `/` | 公开 | 空白首页 + 底部备案信息（无脚本、无导航） |
+| `/health`、`/api/relay/health` | 公开 | 轻量探针，供 Docker/反代健康检查 |
+| `/api/relay/system/version` | 公开 | 服务端版本信息 |
+| `/admin`、`/admin/assets/*` | 公开壳 + 管理登录 | 独立管理后台静态界面 |
+| `/api/admin/session`、`/api/admin/setup*`、`/api/admin/login*` | 公开（限速 + 同源） | 初始化/登录/2FA 验证 |
+| `/api/admin/*`（其余） | 管理员会话 + CSRF | 用户/Key、备案设置、管理员安全、系统更新 |
+| `/app/*` | 用户访问 Key | LearnFlow 网页 SPA（未鉴权时显示 Key 录入页；静态资源公开） |
+| `/api/*`（除上述公开/管理路径） | 用户访问 Key | 同步、课程/题库查询、AI 问答等（按用户隔离） |
+| `/ws/relay` | 用户访问 Key | Worker 反向隧道（绑定用户，按用户派发） |
+
+Key 可通过 `x-server-token` / `x-access-token` 请求头、`?token=` 查询参数或 `lf_server_token` Cookie 传递；`POST /auth/verify` 用于网页录入 Key 后下发 HttpOnly Cookie。
+
+---
+
+## 管理后台 CLI
+
 ```bash
-docker compose up -d
-```
-查看运行日志：
-```bash
-docker compose logs -f learnflow-relay
-```
-停止服务：
-```bash
-docker compose down
+# 查看/生成首次初始化码
+python -m server.admin_cli setup-token
+
+# 创建/重置管理员（密码至少 8 位；create-admin 首次登录会要求绑定 2FA）
+python -m server.admin_cli create-admin --username admin
+python -m server.admin_cli reset-password --username admin
+python -m server.admin_cli reset-2fa --username admin
+
+# 用户与 Key
+python -m server.admin_cli list-users
+python -m server.admin_cli create-user --name "小明" --note "手机/桌面"
+
+# 手动迁移旧版 relay.db 到指定用户租户目录
+python -m server.admin_cli import-legacy --user-id <用户ID>
 ```
 
 ---
 
-## ⚙️ 环境变量配置
+## 反向代理示例（Nginx）
 
-| 变量名 | 类型 | 默认值 | 说明 |
-| :--- | :---: | :---: | :--- |
-| `SERVER_HOST` | string | `0.0.0.0` | 服务端监听网络地址 |
-| `SERVER_PORT` | int | `8421` | 服务端监听端口（动态生效于容器内部 Uvicorn 与端口映射） |
-| `RELAY_AUTH_REQUIRED` | bool | `true` | **是否强制开启访问鉴权（默认 true 强制开启，保护公网安全）** |
-| `RELAY_SERVER_TOKEN` | string | `""` | 访问安全令牌；若显式设为 `RELAY_AUTH_REQUIRED=false` 且留空才免密开放 |
-| `AI_MODE` | string | `auto` | AI 执行模式：`auto` (智能平滑降级) / `cloud` (强制云端) / `local` (强制本地) |
-| `DATA_DIR` | path | `/app/data` | 云端 SQLite 数据库与持久化数据存储目录（需挂载宿主机卷） |
-| `STATIC_DIR` | path | `/app/static` | 前端打包静态资源目录（镜像内置，无需手动指定） |
-| `WATCHTOWER_URL` | string | `http://watchtower:8080/v1/update` | Docker 内网 Watchtower HTTP API 更新端点 |
-| `WATCHTOWER_TOKEN` | string | `learnflow_update_secret` | 内部更新触发鉴权密钥 |
-
-> **提示**：大语言模型配置（Base URL、API Key 与 Model 名称）**无需在环境变量中硬编码**！直接在手机网页端或电脑桌面端「设置」页面下方的「⚡ 云端服务端大模型 API 配置」中随时在线修改与测速，会自动持久化存入 `./data/server_config.json`，即使升级镜像也永久保留。
-
----
-
-## 🔄 在线热更新机制 (Web 界面一键更新 & 开机自拉取)
-
-本系统支持无需 SSH 登录服务器的高频在线平滑热更新：
-
-1. **开机自拉取最新镜像 (`pull_policy: always`)**：
-   在 `docker-compose.yml` 中默认配置了 `pull_policy: always`，任何时候重启容器，Docker 都会自动检测并拉取 GitHub Packages 上的最新前后端一体化镜像。
-2. **Web 页面一键更新 (Watchtower 安全隔离代理)**：
-   在 LearnFlow 网页端或电脑桌面端「设置」页面下方的 **「云端服务端在线更新」** 卡片中：
-   - 自动检测 GitHub 最新 Release 版本与更新日志；
-   - 点击 **【🚀 立即在线更新服务端】**，业务容器向内部局域网专职运维的 Watchtower 发起安全调用；
-   - 业务容器 `learnflow-relay` 绝不挂载宿主机 `docker.sock`，仅由隔离的 Watchtower 负责拉取新镜像并热重启，15 秒倒计时后页面自动刷新就绪。
-
----
-
-## 📡 核心 API 与端点说明
-
-| 端点 | 请求方法 | 认证 | 说明 |
-| :--- | :---: | :---: | :--- |
-| `/` | `GET` | 按配置 | 前端 SPA 页面（浏览器访问） |
-| `/health` | `GET` | 免除 | 轻量探针与心跳检测接口 |
-| `/api/relay/system/version` | `GET` | 免除 | 查询服务端当前版本、云端最新版本及发布说明 |
-| `/api/relay/system/update` | `POST` | 需鉴权 | 触发服务端在线更新并优雅重启容器 |
-| `/ws/relay` | `WebSocket` | 按配置 | 本地客户端反向隧道长连接接入点 |
-| `/api/relay/status` | `GET` | 免除 | 查询中转服务状态、Worker 在线状态、统计信息 |
-| `/api/relay/ai-mode` | `GET`/`POST` | 按配置 | 查询或动态切换 AI 模式及在线修改大模型配置 |
-| `/api/relay/ai-mode/test` | `POST` | 需鉴权 | 在线测试服务端大模型的网络连通性与往返延迟 |
-| `/api/relay/sync/push` | `POST` | 需鉴权 | 接收本地客户端推送的课程、讲义、题库等数据落库 |
-| `/api/relay/sync/pull` | `GET` | 需鉴权 | 从云端拉取已存储的全部结构化数据快照（供本地双向合并） |
-| `/api/courses` | `GET` | 需鉴权 | 云端优先返回已同步的课程列表（离线可看） |
-| `/api/courses/{id}` | `GET` | 需鉴权 | 获取课程详情及目录（离线可看） |
-| `/api/documents/{id}/content` | `GET` | 需鉴权 | 获取文档正文 Markdown（离线可看） |
-| `/api/banks` | `GET` | 需鉴权 | 获取题库列表（离线可看） |
-| `/api/banks/{id}/wrong` | `GET` | 需鉴权 | 获取错题列表（离线可看） |
-| `/api/mindmaps` | `GET` | 需鉴权 | 获取思维导图列表（离线可看） |
-| `/api/*` (AI / 执行类) | `ALL` | 需鉴权 | 智能分发：本地在线穿透至本地，本地离线服务端直连生成 |
-
----
-
-## 🔒 Nginx / Caddy 反向代理与 HTTPS 配置示例
-
-在生产环境中，强烈建议通过域名反向代理并开启 SSL 证书与 WebSocket 支持：
-
-### Caddy 示例（自带自动 SSL）
-```caddy
-learnflow.yourdomain.com {
-    reverse_proxy 127.0.0.1:8421
-}
-```
-
-### Nginx 示例
 ```nginx
 server {
     listen 80;
-    server_name learnflow.yourdomain.com;
+    server_name your.domain;
     return 301 https://$host$request_uri;
 }
 
 server {
     listen 443 ssl http2;
-    server_name learnflow.yourdomain.com;
+    server_name your.domain;
 
-    ssl_certificate /etc/nginx/ssl/yourdomain.crt;
-    ssl_certificate_key /etc/nginx/ssl/yourdomain.key;
+    ssl_certificate /etc/nginx/ssl/your.domain.crt;
+    ssl_certificate_key /etc/nginx/ssl/your.domain.key;
 
     location / {
         proxy_pass http://127.0.0.1:8421;
@@ -201,14 +171,19 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # 核心：必须开启 WebSocket 反向穿透支持
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        
-        # 延长超时时间，防止长连接中断
         proxy_read_timeout 86400s;
         proxy_send_timeout 86400s;
     }
+}
+```
+
+Caddy 示例：
+
+```caddy
+your.domain {
+    reverse_proxy 127.0.0.1:8421
 }
 ```

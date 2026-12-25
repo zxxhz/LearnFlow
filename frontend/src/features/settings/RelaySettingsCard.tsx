@@ -706,7 +706,7 @@ export default function RelaySettingsCard() {
                     云端服务端大模型 API 配置 (VPS 端)
                   </span>
                   <p className="text-xs text-gray-400 dark:text-gray-500 mt-0.5">
-                    在云端模式或本地离线自动回退时由 VPS 直连该大模型；支持在线修改并永久保存。
+                    仅当前账号私有（管理员不可见）；在云端模式或本地离线自动回退时由 VPS 使用这里配置的 API 直连大模型。
                   </p>
                 </div>
               </div>
@@ -836,6 +836,51 @@ export default function RelaySettingsCard() {
                     </Button>
                   </div>
                 </div>
+
+                {/* 当前账号私有云端 AI 用量（仅用户自己可见，管理员后台不展示） */}
+                {serverLlmConfig?.ai_usage && (
+                  <div className="rounded-lg border border-gray-100 dark:border-gray-800 bg-white/70 dark:bg-gray-900/50 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-gray-800 dark:text-gray-200">
+                        📊 我的云端 AI 用量（仅自己可见）
+                      </span>
+                      <span className="text-[11px] text-gray-400 dark:text-gray-500">
+                        仅统计服务端云端大模型调用
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div className="rounded border border-gray-100 dark:border-gray-800 p-2">
+                        <div className="text-gray-400 dark:text-gray-500">今日</div>
+                        <div className="mt-0.5 font-medium text-gray-800 dark:text-gray-200">
+                          {serverLlmConfig.ai_usage.today.calls} 次 · 输入 {serverLlmConfig.ai_usage.today.prompt_tokens.toLocaleString()} / 输出 {serverLlmConfig.ai_usage.today.completion_tokens.toLocaleString()} tokens
+                        </div>
+                      </div>
+                      <div className="rounded border border-gray-100 dark:border-gray-800 p-2">
+                        <div className="text-gray-400 dark:text-gray-500">累计（近 {serverLlmConfig.ai_usage.window_days} 天 + 历史）</div>
+                        <div className="mt-0.5 font-medium text-gray-800 dark:text-gray-200">
+                          {serverLlmConfig.ai_usage.totals.calls} 次 · 输入 {serverLlmConfig.ai_usage.totals.prompt_tokens.toLocaleString()} / 输出 {serverLlmConfig.ai_usage.totals.completion_tokens.toLocaleString()} tokens
+                        </div>
+                      </div>
+                    </div>
+                    {serverLlmConfig.ai_usage.by_model.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {serverLlmConfig.ai_usage.by_model.map((m) => (
+                          <span
+                            key={m.model}
+                            className="inline-flex items-center rounded-full bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-[11px] text-gray-600 dark:text-gray-300"
+                          >
+                            {m.model} · {m.calls} 次 · {m.tokens.toLocaleString()} tokens
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {serverLlmConfig.ai_usage.note && (
+                      <p className="text-[11px] text-gray-400 dark:text-gray-500">
+                        {serverLlmConfig.ai_usage.note}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

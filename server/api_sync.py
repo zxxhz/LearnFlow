@@ -17,9 +17,15 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from server.auth import require_token
-from server.config import save_persisted_config, settings
+from server.config import settings
 from server.db import relay_db
 from server.llm import server_llm_service, validate_llm_base_url
+from server.tenancy import (
+    get_current_ai_usage_summary,
+    get_current_llm_config,
+    mask_key,
+    save_current_llm_config,
+)
 from server.tunnel import tunnel_manager
 
 logger = logging.getLogger("server.api_sync")
@@ -139,26 +145,35 @@ class AiModeTestRequest(BaseModel):
     server_llm_model: Optional[str] = None
 
 
-@router.get("/ai-mode")
-async def get_ai_mode():
-    """获取当前服务端 AI 执行模式与内置大模型状态。"""
-    return {
-        "ai_mode": settings.ai_mode,
-        "server_llm_configured": settings.is_server_llm_configured(),
-        "server_llm_model": settings.server_llm_model,
-        "server_llm_base_url": settings.server_llm_base_url,
-        "server_llm_api_key_masked": _mask_key(settings.server_llm_api_key),
+def _ai_mode_payload(cfg: dict[str, Any], include_usage: bool = True) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": True,
+        "ai_mode": cfg["ai_mode"],
+        "server_llm_configured": cfg["configured"],
+        "server_llm_model": cfg["model"],
+        "server_llm_base_url": cfg["base_url"],
+        "server_llm_api_key_masked": mask_key(cfg["api_key"]),
         "worker_online": tunnel_manager.is_worker_online(),
     }
+    if include_usage:
+        payload["ai_usage"] = get_current_ai_usage_summary(30)
+    return payload
+
+
+@router.get("/ai-mode")
+async def get_ai_mode():
+    """获取当前账号的 AI 执行模式、私有云端大模型配置与个人 AI 用量。"""
+    return _ai_mode_payload(get_current_llm_config())
 
 
 @router.post("/ai-mode")
+@router.put("/ai-mode")
 async def update_ai_mode(
     req: AiModeUpdateRequest,
     _: bool = Depends(require_token),
 ):
-    """更新服务端 AI 执行模式与大模型配置，并持久化到 data/server_config.json。"""
-    updates = {}
+    """更新当前账号自己的云端大模型配置（对其他用户与管理后台均不可见）。"""
+    updates: dict[str, Optional[str]] = {}
     if req.ai_mode is not None:
         updates["ai_mode"] = req.ai_mode
     if req.server_llm_base_url is not None:
@@ -173,17 +188,16 @@ async def update_ai_mode(
     if req.server_llm_model is not None:
         updates["server_llm_model"] = req.server_llm_model.strip()
 
-    save_persisted_config(updates)
+    cfg = save_current_llm_config(updates)
+    payload = _ai_mode_payload(cfg)
+    payload["message"] = f"AI 配置已更新并保存到当前账号 (当前模式: {cfg['ai_mode']})"
+    return payload
 
-    return {
-        "ok": True,
-        "message": f"AI 配置已更新并持久化保存 (当前模式: {settings.ai_mode})",
-        "ai_mode": settings.ai_mode,
-        "server_llm_configured": settings.is_server_llm_configured(),
-        "server_llm_model": settings.server_llm_model,
-        "server_llm_base_url": settings.server_llm_base_url,
-        "server_llm_api_key_masked": _mask_key(settings.server_llm_api_key),
-    }
+
+@router.get("/ai-usage")
+async def get_ai_usage(days: int = 30, _: bool = Depends(require_token)):
+    """当前账号自己的云端 AI 用量统计（管理员不可见）。"""
+    return get_current_ai_usage_summary(days)
 
 
 @router.post("/ai-mode/test")
@@ -191,15 +205,11 @@ async def test_server_llm_connection(
     req: AiModeTestRequest,
     _: bool = Depends(require_token),
 ):
-    """在线测试服务端内置大模型的连通性与延迟。"""
-    target_base = req.server_llm_base_url or settings.server_llm_base_url
-    target_key = req.server_llm_api_key if req.server_llm_api_key is not None else settings.server_llm_api_key
-    target_model = req.server_llm_model or settings.server_llm_model
-
+    """在线测试当前账号的大模型配置连通性；未填写的字段使用已保存配置。"""
     result = await server_llm_service.test_connection(
-        base_url=target_base,
-        api_key=target_key,
-        model=target_model,
+        base_url=(req.server_llm_base_url or None),
+        api_key=(req.server_llm_api_key if req.server_llm_api_key not in (None, "") else None),
+        model=(req.server_llm_model or None),
     )
     return result
 
@@ -213,22 +223,17 @@ class RelayConfigUpdateRequest(BaseModel):
     auto_sync: Optional[bool] = None
 
 
-@router.get("/config")
-async def relay_server_config():
-    """获取云端服务端视角下的中转与运行配置。
-
-    使 Web 前端直接访问云端服务端时，能够明确感知自身运行在 Relay Server 上，
-    避免将本地 Worker 未连接误判为中转断开，并自适应隐藏客户端专用配置项。
-    """
+def _config_payload() -> dict[str, Any]:
+    cfg = get_current_llm_config()
     tunnel_status = tunnel_manager.get_status()
     worker_online = tunnel_status["online"]
-    configured_ai_mode = settings.ai_mode
+    configured_ai_mode = cfg["ai_mode"]
     effective_ai_mode = (
         "local"
-        if (configured_ai_mode == "local" and worker_online) or (configured_ai_mode == "auto" and worker_online)
+        if (configured_ai_mode == "local" and worker_online)
+        or (configured_ai_mode == "auto" and worker_online)
         else "cloud"
     )
-
     return {
         "is_relay_server": True,
         "role": "server",
@@ -240,10 +245,16 @@ async def relay_server_config():
         "ai_mode": configured_ai_mode,
         "effective_ai_mode": effective_ai_mode,
         "worker_online": worker_online,
-        "server_llm_configured": settings.is_server_llm_configured(),
-        "server_llm_model": settings.server_llm_model,
-        "server_llm_base_url": settings.server_llm_base_url,
+        "server_llm_configured": cfg["configured"],
+        "server_llm_model": cfg["model"],
+        "server_llm_base_url": cfg["base_url"],
     }
+
+
+@router.get("/config")
+async def relay_server_config():
+    """获取当前账号视角下的中转与运行配置。"""
+    return _config_payload()
 
 
 @router.post("/config")
@@ -252,45 +263,26 @@ async def update_relay_server_config(
     req: RelayConfigUpdateRequest,
     _: bool = Depends(require_token),
 ):
-    """更新云端服务端 AI 模式等配置。"""
+    """更新当前账号的 AI 执行模式（服务端地址/Token 由部署配置管理，忽略）。"""
     if req.ai_mode is not None:
         mode = req.ai_mode.strip().lower()
         if mode in ("auto", "local", "cloud"):
-            settings.ai_mode = mode
-            save_persisted_config({"ai_mode": mode})
-
-    tunnel_status = tunnel_manager.get_status()
-    worker_online = tunnel_status["online"]
-    configured_ai_mode = settings.ai_mode
-    effective_ai_mode = (
-        "local"
-        if (configured_ai_mode == "local" and worker_online) or (configured_ai_mode == "auto" and worker_online)
-        else "cloud"
-    )
-
-    return {
-        "is_relay_server": True,
-        "role": "server",
-        "service": "LearnFlow-Relay-Server",
-        "enabled": True,
-        "status": "running",
-        "ai_mode": configured_ai_mode,
-        "effective_ai_mode": effective_ai_mode,
-        "worker_online": worker_online,
-        "server_llm_configured": settings.is_server_llm_configured(),
-    }
+            save_current_llm_config({"ai_mode": mode})
+    return _config_payload()
 
 
 @router.get("/status")
 async def relay_status():
-    """获取中转服务器运行状态（包括 Worker 在线情况、AI 模式与数据存储指标）。"""
+    """获取当前账号的中转运行状态（Worker、AI 配置与个人数据存储指标）。"""
     tunnel_status = tunnel_manager.get_status()
     db_stats = await relay_db.get_db_stats()
     worker_online = tunnel_status["online"]
-    configured_ai_mode = settings.ai_mode
+    cfg = get_current_llm_config()
+    configured_ai_mode = cfg["ai_mode"]
     effective_ai_mode = (
         "local"
-        if (configured_ai_mode == "local" and worker_online) or (configured_ai_mode == "auto" and worker_online)
+        if (configured_ai_mode == "local" and worker_online)
+        or (configured_ai_mode == "auto" and worker_online)
         else "cloud"
     )
 
@@ -299,18 +291,18 @@ async def relay_status():
         "role": "server",
         "status": "running",
         "service": "LearnFlow-Relay-Server",
-        "version": "1.0.0",
+        "version": settings.server_version,
         "server_time": datetime.now(timezone.utc).isoformat(),
         "auth": {
-            "required": settings.relay_auth_required,
-            "enabled": settings.is_auth_enabled(),
+            "required": True,
+            "enabled": True,
         },
         "ai": {
-            "mode": settings.ai_mode,
+            "mode": configured_ai_mode,
             "effective_mode": effective_ai_mode,
-            "server_llm_configured": settings.is_server_llm_configured(),
-            "server_llm_model": settings.server_llm_model,
-            "server_llm_base_url": settings.server_llm_base_url,
+            "server_llm_configured": cfg["configured"],
+            "server_llm_model": cfg["model"],
+            "server_llm_base_url": cfg["base_url"],
         },
         "tunnel": {
             "worker_online": worker_online,
@@ -328,11 +320,11 @@ async def relay_status():
 
 @router.get("/health")
 async def relay_health():
-    """轻量级探针检测。"""
+    """轻量级探针检测（公开）。"""
     return {
         "status": "ok",
         "service": "LearnFlow-Relay-Server",
         "worker_online": tunnel_manager.is_worker_online(),
-        "ai_mode": settings.ai_mode,
-        "auth_enabled": settings.is_auth_enabled(),
+        "ai_mode": "per-user",
+        "auth_enabled": True,
     }

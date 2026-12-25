@@ -961,6 +961,30 @@ export interface ServerUpdateTriggerResult {
   estimated_seconds: number;
 }
 
+export interface ServerAIUsageBucket {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  tokens: number;
+}
+
+export interface ServerAIUsageDay extends ServerAIUsageBucket {
+  date: string;
+}
+
+export interface ServerAIUsageModel extends ServerAIUsageBucket {
+  model: string;
+}
+
+export interface ServerAIUsageSummary {
+  days: ServerAIUsageDay[];
+  by_model: ServerAIUsageModel[];
+  today: ServerAIUsageBucket;
+  totals: ServerAIUsageBucket;
+  window_days: number;
+  note?: string;
+}
+
 export interface ServerLLMConfig {
   ai_mode: RelayAiMode;
   server_llm_configured: boolean;
@@ -968,6 +992,7 @@ export interface ServerLLMConfig {
   server_llm_base_url: string;
   server_llm_api_key_masked?: string;
   worker_online?: boolean;
+  ai_usage?: ServerAIUsageSummary | null;
 }
 
 export interface ServerLLMTestResult {

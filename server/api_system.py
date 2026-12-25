@@ -22,7 +22,7 @@ import urllib.error
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
-from server.auth import require_token
+from server.admin_auth import require_admin
 from server.config import settings
 
 logger = logging.getLogger("server.system")
@@ -176,8 +176,13 @@ class UpdateTriggerResponse(BaseModel):
 
 
 @router.post("/update", response_model=UpdateTriggerResponse)
-async def trigger_system_update(_: bool = Depends(require_token)):
-    """触发服务端在线更新并重启。需要管理 Token 鉴权。"""
+async def trigger_system_update(_: dict = Depends(require_admin)):
+    """触发服务端在线更新并重启（仅管理员会话 + CSRF 校验）。"""
+    return await perform_system_update()
+
+
+async def perform_system_update() -> UpdateTriggerResponse:
+    """执行服务端在线更新（由管理员接口调用）。"""
     logger.info("收到系统在线更新触发请求...")
 
     # 1. 优先尝试自定义命令（若配置）

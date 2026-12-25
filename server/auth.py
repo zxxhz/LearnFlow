@@ -1,18 +1,15 @@
-"""Token 鉴权中间件与依赖项。
+"""用户 API key 鉴权中间件与依赖项。
 
 鉴权逻辑：
-1. 若 settings.is_auth_enabled() 为 False（即未强制鉴权且 Token 为空），完全跳过鉴权，开放访问。
-2. 静态资源（/assets/, /icons/, /favicon.ico 等）一律免鉴权。
-3. 若开启鉴权，按优先级从以下位置提取 Token：
-   a. Header: x-server-token 或 x-access-token
-   b. Query 参数: ?token=...
-   c. Cookie: lf_server_token=... 或 lf_token=...
-4. 使用 secrets.compare_digest 进行安全比对。
-5. 若鉴权未通过：
-   - HTML 请求：返回美观友好的 Token 录入界面；
-   - API / 数据请求：返回 HTTP 401 JSON；
-   - WebSocket 请求：拒绝连接。
-6. 若通过 Query 携带合法 Token 访问网页，自动植入 Cookie 便于后续无缝通行。
+1. 公开路径（空白首页 `/`、`/health`、`/admin` 管理后台壳与 `/api/admin/*`、
+   `/app` 前端静态资源等）直接放行；管理后台自行校验管理员会话 + 2FA。
+2. 其余 HTTP 请求按优先级从 Header (`x-server-token`/`x-access-token`)、
+   Query (`?token=...`)、Cookie (`lf_server_token`/`lf_token`) 提取访问 key。
+3. 通过 admin_db 按 key 哈希查用户；禁用/不存在/已轮换的 key 一律 401。
+4. 鉴权通过后把用户写入请求级 ContextVar，数据库代理、隧道、LLM 调度据此
+   隔离到该用户的独立租户库/Worker/私有配置。
+5. `/app` HTML 未通过鉴权时返回友好密钥录入页；API 返回 401 JSON。
+6. 通过 Query 携带合法 key 访问 HTML 页面时自动植入 Cookie。
 """
 import secrets
 import threading
@@ -26,15 +23,32 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from server.admin_db import admin_db
 from server.config import settings
+from server.tenancy import get_current_user_id, reset_current_auth, set_current_auth
 
-# 免除鉴权的静态资源路径前缀与白名单文件
-STATIC_EXEMPT_PREFIXES = (
+# 免除 API key 鉴权的公开路径前缀（首页空白页、管理后台壳/接口自行鉴权、SPA 静态资源）
+PUBLIC_EXACT = {
+    "/",
+    "/health",
+    "/favicon.ico",
+    "/robots.txt",
+    "/auth/verify",
+    "/api/relay/health",
+    "/api/relay/system/version",
+    "/admin",
+    "/admin/",
+}
+
+PUBLIC_PREFIXES = (
+    "/admin/assets/",
+    "/app/assets/",
     "/assets/",
     "/icons/",
     "/static/",
 )
 
+# 仍免鉴权的静态白名单文件（含 SPA 子路径下常见文件）
 STATIC_EXEMPT_FILES = {
     "/favicon.ico",
     "/favicon.svg",
@@ -43,6 +57,11 @@ STATIC_EXEMPT_FILES = {
     "/manifest.json",
     "/sw.js",
     "/robots.txt",
+    "/app/favicon.ico",
+    "/app/favicon.svg",
+    "/app/manifest.webmanifest",
+    "/app/manifest.json",
+    "/app/sw.js",
 }
 
 
@@ -207,12 +226,12 @@ def render_token_entry_html(title: str = "访问鉴权 · LearnFlow 云端中转
         <form id="token-form" onsubmit="handleTokenSubmit(event)">
             <div class="form-group">
                 <label for="token-input">访问令牌 (Server Token)</label>
-                <input id="token-input" type="password" placeholder="粘贴 RELAY_SERVER_TOKEN..." autofocus autocomplete="off" />
+                <input id="token-input" type="password" placeholder="粘贴管理员分配的访问 Key..." autofocus autocomplete="off" />
             </div>
             <button type="submit" class="btn-submit">立即验证并进入</button>
         </form>
         <p class="footer-tips">
-            提示：Token 在中转服务部署环境变量中设置。<br/>验证通过后将在此浏览器保持免密会话。
+            提示：访问密钥由管理员在后台创建并分配。<br/>验证通过后将在此浏览器保持免密会话。
         </p>
     </div>
     <script>
@@ -293,18 +312,6 @@ def extract_token_from_scope(scope: dict) -> tuple[str, str]:
     return "", ""
 
 
-def verify_token(token: str) -> bool:
-    """比对 Token。"""
-    configured_token = settings.relay_server_token
-    if not settings.is_auth_enabled():
-        return True
-    if not token or not configured_token:
-        return False
-    if not token.isascii() or not configured_token.isascii():
-        return False
-    return secrets.compare_digest(token, configured_token)
-
-
 class AuthFailureRateLimiter:
     """按客户端 IP 限制鉴权失败次数，防止公网口令暴力枚举。"""
 
@@ -345,6 +352,10 @@ class AuthFailureRateLimiter:
         with self._lock:
             self._failures.pop(client_ip, None)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._failures.clear()
+
 
 auth_rate_limiter = AuthFailureRateLimiter()
 
@@ -356,10 +367,23 @@ def extract_client_ip(scope: Scope) -> str:
     return "unknown"
 
 
+def _is_public_path(path: str) -> bool:
+    if path in PUBLIC_EXACT or path in STATIC_EXEMPT_FILES:
+        return True
+    if path == "/api/admin" or path.startswith("/api/admin/"):
+        return True
+    if path == "/admin" or path.startswith("/admin/"):
+        return True
+    if any(path.startswith(prefix) for prefix in PUBLIC_PREFIXES):
+        return True
+    return False
+
+
 class RelayAuthMiddleware:
-    """纯 ASGI Token 鉴权中间件。
+    """纯 ASGI 用户 API key 鉴权中间件（按 key 解析出租户用户）。
 
     不采用 BaseHTTPMiddleware，保障流式响应（SSE、WebSocket）无缓冲损耗。
+    管理后台接口由独立的管理员会话依赖鉴权，不在此处校验。
     """
 
     def __init__(self, app: ASGIApp):
@@ -370,57 +394,28 @@ class RelayAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # 1. 若未启用鉴权，直接放行
-        if not settings.is_auth_enabled():
+        # WebSocket 由 /ws/relay 端点自行鉴权并绑定用户
+        if scope["type"] == "websocket":
             await self.app(scope, receive, send)
             return
 
         path = scope.get("path", "")
-
-        # 2. 静态文件免鉴权
-        if (
-            path in STATIC_EXEMPT_FILES
-            or any(path.startswith(prefix) for prefix in STATIC_EXEMPT_PREFIXES)
-        ):
+        method = scope.get("method", "GET").upper()
+        if method == "OPTIONS" or _is_public_path(path):
             await self.app(scope, receive, send)
             return
 
-        # 3. 提取 Token
         token, source = extract_token_from_scope(scope)
-        is_valid = verify_token(token)
-
-        # 4. WebSocket 鉴权
-        if scope["type"] == "websocket":
-            if not is_valid:
-                # 拒绝连接
-                async def fake_receive():
-                    return {"type": "websocket.disconnect", "code": 4401}
-                # 发送关闭帧 4401 (Unauthorized)
-                await send({"type": "websocket.close", "code": 4401, "reason": "Unauthorized token"})
-                return
-            await self.app(scope, receive, send)
-            return
-
-        # 5. HTTP 请求鉴权判断
+        user = admin_db.get_api_user_by_key(token) if token else None
         client_ip = extract_client_ip(scope)
-        if path == "/auth/verify" and auth_rate_limiter.is_blocked(client_ip):
-            resp = JSONResponse(
-                status_code=429,
-                content={"detail": "验证失败次数过多，请 60 秒后重试", "authenticated": False},
-                headers={"Retry-After": "60"},
-            )
-            await resp(scope, receive, send)
-            return
 
         is_html_req = not path.startswith("/api/") and any(
             k.lower() == b"accept" and b"text/html" in v.lower()
             for k, v in scope.get("headers", [])
         )
 
-        if not is_valid:
-            if path == "/auth/verify":
-                auth_rate_limiter.record_failure(client_ip)
-            error_reason = "访问令牌错误或已失效" if token else "请提供访问令牌"
+        if not user or not user.get("enabled"):
+            error_reason = "访问密钥错误或已失效" if token else "请提供访问密钥"
             if is_html_req:
                 resp = HTMLResponse(
                     status_code=401,
@@ -445,34 +440,37 @@ class RelayAuthMiddleware:
             await resp(scope, receive, send)
             return
 
-        if path == "/auth/verify":
-            auth_rate_limiter.reset(client_ip)
+        user_id = str(user["id"])
+        admin_db.touch_api_user_last_used(user_id, ip=client_ip)
+        ctx_token = set_current_auth(
+            {"user_id": user_id, "user_name": user.get("name", ""), "ip": client_ip}
+        )
+        try:
+            # 若通过 Query 携带有效 key 访问页面，自动植入 Cookie 便于后续资源/API 通行
+            if source == "query" and is_html_req:
+                async def send_with_cookie(message):
+                    if message["type"] == "http.response.start":
+                        headers = list(message.get("headers", []))
+                        cookie_val = (
+                            f"lf_server_token={urllib.parse.quote(token)}; Path=/; "
+                            "SameSite=Lax; Max-Age=2592000; HttpOnly"
+                        )
+                        headers.append((b"set-cookie", cookie_val.encode("latin-1")))
+                        message["headers"] = headers
+                    await send(message)
 
-        # 6. 若通过 Query 携带有效 Token 访问页面，自动植入 Cookie
-        if source == "query" and is_html_req:
-            async def send_with_cookie(message):
-                if message["type"] == "http.response.start":
-                    headers = list(message.get("headers", []))
-                    cookie_val = f"lf_server_token={urllib.parse.quote(token)}; Path=/; SameSite=Lax; Max-Age=2592000; HttpOnly"
-                    headers.append((b"set-cookie", cookie_val.encode("latin-1")))
-                    message["headers"] = headers
-                await send(message)
-
-            await self.app(scope, receive, send_with_cookie)
-            return
-
-        await self.app(scope, receive, send)
+                await self.app(scope, receive, send_with_cookie)
+            else:
+                await self.app(scope, receive, send)
+        finally:
+            reset_current_auth(ctx_token)
 
 
 def require_token(request: Request) -> bool:
-    """FastAPI 依赖项：供单个路由按需调用校验。"""
-    if not settings.is_auth_enabled():
-        return True
-
-    token, _ = extract_token_from_scope(request.scope)
-    if not verify_token(token):
+    """FastAPI 依赖项：要求当前请求已通过 API key 鉴权并绑定租户用户。"""
+    if not get_current_user_id():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="无效的访问令牌 (Invalid Relay Token)",
+            detail="无效的访问密钥 (Invalid Relay Key)",
         )
     return True

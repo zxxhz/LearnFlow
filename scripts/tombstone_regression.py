@@ -24,6 +24,10 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 # server/ 包位于项目根，app/ 包位于 backend/（脚本直跑时两者都不在默认 sys.path）
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT))
@@ -44,8 +48,11 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _pull(server: str) -> dict:
-    with urllib.request.urlopen(f"{server}/api/relay/sync/pull", timeout=30) as resp:
+def _pull(server: str, token: str) -> dict:
+    req = urllib.request.Request(
+        f"{server}/api/relay/sync/pull", headers={"x-server-token": token}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -57,6 +64,8 @@ def _run_step(step: str, app_data_dir: str, server: str) -> None:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=300,
     )
     if proc.returncode != 0:
@@ -131,7 +140,7 @@ def step_seed() -> dict:
             # 旧口径行：updated_at 留空，模拟 0.5.8 前存量数据
             await db.commit()
         payload = await collect_local_sync_payload()
-        res = await push_local_data_to_server(server_url=server)
+        res = await push_local_data_to_server(server_url=server, server_token=os.environ.get("TREG_TOKEN"))
         assert res.get("ok"), res
         return {"banks": len(payload["banks"]), "questions": len(payload["bank_questions"])}
 
@@ -174,7 +183,7 @@ def step_delete() -> dict:
         from app.services.relay.sync import collect_local_sync_payload, push_local_data_to_server
 
         payload = await collect_local_sync_payload()
-        res = await push_local_data_to_server(server_url=server)
+        res = await push_local_data_to_server(server_url=server, server_token=os.environ.get("TREG_TOKEN"))
         assert res.get("ok"), res
         kinds = sorted({t["kind"] for t in payload["tombstones"]})
         return {
@@ -226,7 +235,7 @@ def step_seed_old() -> dict:
                 )
             await db.commit()
         payload = await collect_local_sync_payload()
-        res = await push_local_data_to_server(server_url=server)
+        res = await push_local_data_to_server(server_url=server, server_token=os.environ.get("TREG_TOKEN"))
         assert res.get("ok"), res
         return {"pushed_banks": len(payload["banks"])}
 
@@ -255,7 +264,9 @@ async def _pull_and_assert(factory, server: str) -> dict:
     from app.models import BankQuestion, BankAttempt, Course, Document, QuestionBank, SyncTombstone
     from app.services.relay.sync import pull_cloud_data_to_local
 
-    res = await pull_cloud_data_to_local(server_url=server)
+    res = await pull_cloud_data_to_local(
+        server_url=server, server_token=os.environ.get("TREG_TOKEN")
+    )
     assert res.get("ok"), res
     async with factory() as db:
         banks = (await db.scalars(select(QuestionBank))).all()
@@ -283,11 +294,22 @@ def main_driver() -> None:
     port = _free_port()
     server = f"http://127.0.0.1:{port}"
     os.environ["DATA_DIR"] = str(data_root / "server-data")
-    os.environ["RELAY_AUTH_REQUIRED"] = "false"
 
     import uvicorn
 
+    from server.admin_db import admin_db, generate_api_key, hash_api_key, make_key_prefix
     from server.main import app
+
+    # 新版服务端按用户 API key 鉴权：为回归创建独立测试用户与 key
+    admin_db.init_db_sync()
+    token = "treg-" + generate_api_key()
+    admin_db.create_api_user(
+        name="tombstone-regression",
+        note="",
+        key_hash=hash_api_key(token),
+        key_prefix=make_key_prefix(token),
+    )
+    os.environ["TREG_TOKEN"] = token
 
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     srv = uvicorn.Server(config)
@@ -304,14 +326,14 @@ def main_driver() -> None:
 
     print("== 1. 设备 A seed（课程/文档/题库/题目/作答 → push）==")
     _run_step("seed", str(data_root / "deviceA"), server)
-    pull = _pull(server)
+    pull = _pull(server, token)
     assert len(pull["banks"]) == 1 and len(pull["question_banks"]) == 1, "seed push 未生效"
     assert len(pull["bank_questions"]) == 2 and len(pull["bank_attempts"]) == 2, "seed 数据不全"
     assert len(pull["courses"]) == 1 and len(pull["documents"]) == 1
 
     print("== 2. 设备 A delete（真实 DELETE 端点 → 墓碑 → push）==")
     _run_step("delete", str(data_root / "deviceA"), server)
-    pull = _pull(server)
+    pull = _pull(server, token)
     assert not pull["banks"] and not pull["courses"] and not pull["documents"], "云端未真删（P1-3）"
     assert not pull["bank_questions"], "云端题目未级联删除"
     assert not pull["bank_attempts"], "云端作答未级联删除（P2-8）"
@@ -321,7 +343,7 @@ def main_driver() -> None:
 
     print("== 3. 设备 C 持旧快照 push（无墓碑）——服务端须拒绝复活（P2-3）==")
     _run_step("seed-old", str(data_root / "deviceC"), server)
-    pull = _pull(server)
+    pull = _pull(server, token)
     assert not pull["banks"], "旧快照把已删题库复活了！（P2-3 失守）"
     assert not pull["bank_questions"] and not pull["bank_attempts"], "旧快照复活了题目/作答（P2-3 失守）"
     assert not pull["courses"], "旧快照把已删课程复活了！（P2-3 失守）"
@@ -331,7 +353,7 @@ def main_driver() -> None:
 
     print("== 5. 复活防线终验：C pull 后再 push 全量快照，云端仍无复活 ==")
     _run_step("seed-old", str(data_root / "deviceC"), server)
-    pull = _pull(server)
+    pull = _pull(server, token)
     assert not pull["banks"] and not pull["courses"], "终验：旧快照复活（拉锯未闭环）"
 
     print("\n✅ 墓碑族回归全部通过：P0-1 / P1-3 / P2-2 / P2-3 / P2-8")
