@@ -5,31 +5,20 @@ import renderMathInElement from "katex/contrib/auto-render";
 import { Badge, Button, ErrorText, Spinner } from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
 import EditQuestionModal from "./EditQuestionModal";
+import BankMarkButtons from "./BankMarkButtons";
+import BankQuestionImages from "./BankQuestionImages";
+import { orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
 import { api } from "../../lib/api";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 import type { BankAttemptResult, BankQuestion, BankQuestionUpdateOut } from "../../lib/types";
+
+export { visibleOptions };
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: false });
 const KATEX_DELIMITERS = [
   { left: "$$", right: "$$", display: true },
   { left: "$", right: "$", display: false },
 ];
-
-const LETTERS = "ABCDEFGH".split("");
-const TYPE_LABEL: Record<string, string> = { single: "单选", multi: "多选", judge: "判断" };
-
-/** 可选项列表：判断题固定 A=正确 / B=错误；选择题按列位映射字母并过滤空项。 */
-export function visibleOptions(q: BankQuestion): { letter: string; text: string }[] {
-  if (q.qtype === "judge") {
-    return [
-      { letter: "A", text: "正确" },
-      { letter: "B", text: "错误" },
-    ];
-  }
-  return q.options
-    .map((text, i) => ({ letter: LETTERS[i], text }))
-    .filter((o) => o.text);
-}
 
 export default function BankQuestionCard({
   question,
@@ -40,6 +29,10 @@ export default function BankQuestionCard({
   onQuestionUpdated,
   onAskAssistant,
   onRevoked,
+  bankId = "",
+  shuffle = false,
+  onMarked,
+  onOverlayOpenChange,
 }: {
   question: BankQuestion;
   onAnswered: (result: BankAttemptResult, picked: string[]) => void;
@@ -52,6 +45,13 @@ export default function BankQuestionCard({
   onQuestionUpdated?: (updatedQ: BankQuestion, updatedRes?: BankAttemptResult | null) => void;
   /** v0.5.0：唤起右侧统一 AI 助教（带上当前作答与判题状态，连续追问本题） */
   onAskAssistant?: (userAnswer: string[], judgeStatus: "passed" | "failed" | "pending") => void;
+  /** 选项乱序：需配合 bankId 生成稳定顺序，仅影响展示，提交字母仍对应原题 */
+  bankId?: string;
+  shuffle?: boolean;
+  /** 标记（收藏/重点/已斩）成功后的回调（不含答案字段泄露，父级只同步标记） */
+  onMarked?: (updatedQ: BankQuestion) => void;
+  /** 打开 AI 解析 / 纠错弹窗等浮层时通知父级（速刷倒计时据此暂停自动跳题） */
+  onOverlayOpenChange?: (open: boolean) => void;
 }) {
   const [curQuestion, setCurQuestion] = useState(question);
   useEffect(() => {
@@ -73,7 +73,7 @@ export default function BankQuestionCard({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [editModalOpen, setEditModalOpen] = useState(false);
-  const opts = visibleOptions(curQuestion);
+  const opts = orderedOptions(curQuestion, bankId, shuffle);
   const explainAbortRef = useRef<AbortController | null>(null);
 
   // 切换题目或卸载时中断进行中的 AI 解析流，防止后台空烧 Token
@@ -106,6 +106,16 @@ export default function BankQuestionCard({
   const [aiStreaming, setAiStreaming] = useState(false);
   const [aiText, setAiText] = useState(existingAi);
   const [aiError, setAiError] = useState("");
+
+  // 速刷模式：AI 解析展开或纠错弹窗打开时通知父级暂停自动下一题
+  const overlayOpen = aiOpen || editModalOpen;
+  useEffect(() => {
+    onOverlayOpenChange?.(overlayOpen);
+  }, [overlayOpen, onOverlayOpenChange]);
+  useEffect(() => {
+    return () => onOverlayOpenChange?.(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // AI 纠错建议检测：优先结构化标记 [AI纠错建议: 正确答案应为X]；回退分支收紧匹配距离
   // 与捕获范围（[A-H]），降低「原题答案C正确…D错误」这类跨距离误报
@@ -255,7 +265,7 @@ export default function BankQuestionCard({
 
   return (
     <div ref={cardRef} className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4 transition-all">
-      <div className="flex items-center gap-2 text-xs text-gray-400 dark:text-gray-500">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400 dark:text-gray-500">
         <Badge color={multi ? "amber" : curQuestion.qtype === "judge" ? "blue" : "gray"}>
           {TYPE_LABEL[curQuestion.qtype] ?? curQuestion.qtype}
         </Badge>
@@ -289,11 +299,21 @@ export default function BankQuestionCard({
             <span>问助教</span>
           </button>
         )}
-        <span className="ml-auto">第 {curQuestion.seq} 题</span>
+        <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <BankMarkButtons
+            question={curQuestion}
+            onUpdated={(updated) => {
+              setCurQuestion(updated);
+              onMarked?.(updated);
+            }}
+          />
+          <span>第 {curQuestion.seq} 题</span>
+        </span>
       </div>
       <p className="drill-question-title mt-2 whitespace-pre-wrap font-medium leading-relaxed text-gray-900 dark:text-gray-100">
         {curQuestion.title}
       </p>
+      <BankQuestionImages images={curQuestion.images} />
 
       <div className="mt-3 space-y-1.5">
         {opts.map((opt) => {

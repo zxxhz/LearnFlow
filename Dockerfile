@@ -10,7 +10,7 @@ RUN npm ci
 
 # 拷贝前端源码并执行全量打包，显式输出到 dist 目录供阶段 2 复制
 COPY frontend/ ./
-RUN npm run build -- --outDir dist
+RUN VITE_BASE=/app/ npm run build -- --outDir dist
 
 # ========================================================
 # 阶段 2：服务端运行时 (Python 3.12-slim)

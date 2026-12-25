@@ -14,11 +14,10 @@ services:
     environment:
       # 服务监听端口（改动此处会同时生效于容器内部 Uvicorn 与端口映射）
       - SERVER_PORT=${SERVER_PORT:-8421}
-      # 安全访问密码（建议设置复杂密码；若设为 false 且此处留空才免密开放）
-      - RELAY_SERVER_TOKEN=${RELAY_SERVER_TOKEN:-}
-      # 是否强制启用 Token 鉴权（默认 true 强制开启，保护公网接口安全）
-      - RELAY_AUTH_REQUIRED=${RELAY_AUTH_REQUIRED:-true}
-      - AI_MODE=${AI_MODE:-auto}
+      # 可选：固定首次初始化码；不设置则首次启动自动生成到日志与 data/admin_setup_token.txt
+      - ADMIN_SETUP_TOKEN=${ADMIN_SETUP_TOKEN:-}
+      # 可选：管理员会话有效期（小时）
+      - ADMIN_SESSION_HOURS=${ADMIN_SESSION_HOURS:-12}
       # 安全更新通信：通过隔离内网向独立的 Watchtower 触发热更新（需显式配置 WATCHTOWER_TOKEN）
       - WATCHTOWER_URL=${WATCHTOWER_URL:-http://watchtower:8080/v1/update}
       - WATCHTOWER_TOKEN=${WATCHTOWER_TOKEN:-}

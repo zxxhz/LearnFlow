@@ -226,6 +226,8 @@ export interface Preferences {
   adhd_mode?: AdhdMode;
   course_font_size?: number;
   drill_font_size?: number;
+  /** 题库掌握阈值（1–5）：某题最近连续答对 N 遍（未撤回）自动进入已掌握 */
+  bank_mastery_threshold?: number;
 }
 
 
@@ -344,6 +346,10 @@ export interface WeakPoint {
   title: string;
   document_id: string;
   exercise_fail: number;
+  /** 题库信号：最近一次未撤回作答失败或标存疑的关联题数 */
+  bank_failed?: number;
+  /** 题库信号：有未撤回作答记录的关联题数 */
+  bank_answered?: number;
   mastery: number;
 }
 
@@ -372,6 +378,52 @@ export interface DashboardSummary {
   study_days: StudyDayOut[];
   study_minutes_7d: number;
   llm_usage: LLMUsageSummary | null;
+}
+
+export interface BankHeatmapDay {
+  date: string;
+  total: number;
+  correct: number;
+  wrong: number;
+}
+
+export interface BankTodayWrong {
+  bank_id: string;
+  bank_name: string;
+  count: number;
+}
+
+export interface BankHeatmapOut {
+  days: BankHeatmapDay[];
+  today_wrong_count: number;
+  today_wrong_banks: BankTodayWrong[];
+}
+
+export interface UsageDailyDay {
+  date: string;
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_hit_tokens: number;
+  estimated_cost: number;
+}
+
+export interface UsageByModel {
+  model: string;
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_hit_tokens: number;
+  estimated_cost: number;
+}
+
+export interface UsageDailyOut {
+  days: UsageDailyDay[];
+  by_model: UsageByModel[];
+  cost_estimated: boolean;
+  note: string;
+  cache_hit_tokens: number;
+  cache_hit_rate: number;
 }
 
 export interface SearchHit {
@@ -587,13 +639,30 @@ export interface BankQuestion {
   /** 按列位的选项数组（含空串），字母 = A + 下标；判断题为 [] */
   options: string[];
   difficulty: string;
+  /** v0.6.0 题干配图：data:image/...;base64 data URL 数组（最多 5 张） */
+  images?: string[];
   ai_explanation?: string;
+  /** 题目标记（周目内所有题均带，老数据缺失时按 false 处理） */
+  is_favorite?: boolean;
+  is_key?: boolean;
+  is_slain?: boolean;
+  mastered?: boolean;
+  /** 关联知识点 id（空串或缺失 = 未关联） */
+  knowledge_point_id?: string;
+  /** 仅 mode=recite 的 round 响应会填充；其余模式为空串，绝不提前泄露答案 */
+  answer?: string;
+  answer_raw?: string;
+  explanation?: string;
 }
 
 export interface BankWrongQuestion extends BankQuestion {
   answer: string;
   answer_raw: string;
   explanation: string;
+  is_favorite: boolean;
+  is_key: boolean;
+  is_slain: boolean;
+  mastered: boolean;
 }
 
 export interface BankAttemptResult {
@@ -617,6 +686,10 @@ export interface BankStats {
   accuracy: number;
   wrong_count: number;
   by_type: Record<string, { total: number; wrong: number }>;
+  mastered_count: number;
+  key_count: number;
+  favorite_count: number;
+  slain_count: number;
 }
 
 export interface Bank {
@@ -640,11 +713,110 @@ export interface BankAnalysis {
   samples: BankQuestion[];
 }
 
+export type BankRoundMode =
+  | "new"
+  | "all"
+  | "random"
+  | "wrong"
+  | "today_wrong"
+  | "speed"
+  | "recite"
+  | "exam";
+
 export interface BankRound {
   bank_id: string;
-  mode: "new" | "all" | "random" | "wrong";
+  mode: BankRoundMode;
   questions: BankQuestion[];
   wrong_pool_size: number;
+}
+
+export type BankWrongGroup = "unmastered" | "mastered" | "key" | "favorite" | "slain" | "all";
+
+export interface BankMarkIn {
+  is_favorite?: boolean;
+  is_key?: boolean;
+  is_slain?: boolean;
+}
+
+export interface BankMarkOut {
+  ok: boolean;
+  question: BankWrongQuestion;
+}
+
+export type BankAiFillScope = "missing" | "all";
+export type BankAiFillStyle = "minimal" | "normal";
+
+export interface BankAiFillIn {
+  scope?: BankAiFillScope;
+  style?: BankAiFillStyle;
+  limit?: number;
+}
+
+export interface BankAiFillOut {
+  updated: number;
+  failed: number;
+  remaining: number;
+  errors: string[];
+}
+
+/** 可关联知识点目标（KnowledgePoint → Document → Course 联表） */
+export interface KnowledgePointTarget {
+  id: string;
+  title: string;
+  document_id: string;
+  document_title: string;
+  course_id: string;
+  course_title: string;
+}
+
+export interface BankQuestionKnowledgePointOut {
+  ok: boolean;
+  question: BankWrongQuestion;
+}
+
+export interface BankKnowledgeReportItem {
+  knowledge_point_id: string;
+  title: string;
+  total_questions: number;
+  answered: number;
+  wrong: number;
+  accuracy: number;
+}
+
+export interface BankKnowledgeReportOut {
+  items: BankKnowledgeReportItem[];
+}
+
+export type BankAiLinkScope = "wrong_unlinked" | "unlinked" | "wrong";
+
+export interface BankAiLinkIn {
+  scope?: BankAiLinkScope;
+  limit?: number;
+}
+
+export interface BankAiLinkOut {
+  linked: number;
+  failed: number;
+  remaining: number;
+  errors: string[];
+}
+
+export interface BankExportQuestion {
+  qtype: BankQuestionType;
+  title: string;
+  options: string[];
+  answer: string;
+  answer_raw: string;
+  explanation: string;
+  difficulty: string;
+  images?: string[];
+}
+
+export interface BankExportData {
+  name: string;
+  source_file: string;
+  exported_at: string;
+  questions: BankExportQuestion[];
 }
 
 export interface ParsedTextQuestionItem {
@@ -662,6 +834,7 @@ export interface BankQuestionUpdateIn {
   answer?: string;
   explanation?: string;
   difficulty?: string;
+  images?: string[];
   recalibrate_attempts?: boolean;
 }
 
@@ -961,6 +1134,30 @@ export interface ServerUpdateTriggerResult {
   estimated_seconds: number;
 }
 
+export interface ServerAIUsageBucket {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  tokens: number;
+}
+
+export interface ServerAIUsageDay extends ServerAIUsageBucket {
+  date: string;
+}
+
+export interface ServerAIUsageModel extends ServerAIUsageBucket {
+  model: string;
+}
+
+export interface ServerAIUsageSummary {
+  days: ServerAIUsageDay[];
+  by_model: ServerAIUsageModel[];
+  today: ServerAIUsageBucket;
+  totals: ServerAIUsageBucket;
+  window_days: number;
+  note?: string;
+}
+
 export interface ServerLLMConfig {
   ai_mode: RelayAiMode;
   server_llm_configured: boolean;
@@ -968,6 +1165,7 @@ export interface ServerLLMConfig {
   server_llm_base_url: string;
   server_llm_api_key_masked?: string;
   worker_online?: boolean;
+  ai_usage?: ServerAIUsageSummary | null;
 }
 
 export interface ServerLLMTestResult {

@@ -67,10 +67,16 @@ const queryClient = new QueryClient({
   },
 });
 
+const viteBase =
+  typeof import.meta === "object" && (import.meta as any).env && (import.meta as any).env.BASE_URL
+    ? String((import.meta as any).env.BASE_URL)
+    : "/";
+const routerBasename = viteBase !== "/" ? viteBase.replace(/\/$/, "") : undefined;
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
+      <BrowserRouter basename={routerBasename}>
         <App />
       </BrowserRouter>
     </QueryClientProvider>

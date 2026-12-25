@@ -40,15 +40,28 @@ import type {
   Quiz,
   SearchHit,
   Bank,
+  BankAiFillIn,
+  BankAiFillOut,
+  BankAiLinkIn,
+  BankAiLinkOut,
   BankAnalysis,
   BankAttemptResult,
   BankExplainSSEEvent,
+  BankExportData,
+  BankHeatmapOut,
+  BankKnowledgeReportOut,
+  BankMarkIn,
+  BankMarkOut,
+  BankQuestionKnowledgePointOut,
   BankQuestionUpdateIn,
   BankQuestionUpdateOut,
   BankReplaceAnalyzeOut,
   BankRound,
+  BankRoundMode,
   BankStats,
+  BankWrongGroup,
   BankWrongQuestion,
+  KnowledgePointTarget,
   InAppInstallSSEEvent,
   ParsedTextQuestionItem,
   PasteParseResponse,
@@ -76,6 +89,7 @@ import type {
   ServerUpdateTriggerResult,
   ServerLLMConfig,
   ServerLLMTestResult,
+  UsageDailyOut,
 } from "./types";
 import { streamSSE, subscribeSSE } from "./sse";
 import { showToast } from "./toast";
@@ -228,9 +242,34 @@ export async function downloadFile(path: string): Promise<void> {
   }
   const dispo = res.headers.get("content-disposition") || "";
   const m = dispo.match(/filename\*=UTF-8''([^;]+)/);
-  const name = m ? decodeURIComponent(m[1]) : "export";
+  const plain = dispo.match(/filename="?([^";]+)"?/i);
+  const name = m
+    ? decodeURIComponent(m[1])
+    : plain
+    ? plain[1].trim()
+    : "export";
   const blob = await res.blob();
   await saveBlobAs(blob, name);
+}
+
+/** 以与 request() 相同的令牌鉴权与 401 自救口径获取纯文本响应（如导出 HTML） */
+async function requestText(path: string): Promise<string> {
+  const token = getAccessToken();
+  const headers: Record<string, string> = {};
+  if (token) headers["x-access-token"] = token;
+  const res = await fetch(BASE + path, { headers });
+  if (!res.ok) {
+    if (res.status === 401) notifyAuthExpired();
+    let detail = `请求失败（HTTP ${res.status}）`;
+    try {
+      const j = await res.json();
+      if (j?.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+    } catch {
+      /* 非 JSON 错误体 */
+    }
+    throw new ApiError(detail, res.status);
+  }
+  return res.text();
 }
 
 export class ApiError extends Error {
@@ -703,6 +742,12 @@ export const api = {
         { method: "POST", body: fd },
       );
     },
+    /** 题干配图上传压缩：最多 5 张、单张 ≤ 5MB，返回 1600px 内 JPEG data URL 数组 */
+    compressImages: (files: File[]) => {
+      const fd = new FormData();
+      files.forEach((f) => fd.append("files", f));
+      return request<{ images: string[] }>("/banks/images/compress", { method: "POST", body: fd });
+    },
     replaceAnalyze: (bankId: string, file: File) => {
       const fd = new FormData();
       fd.append("file", file);
@@ -721,7 +766,7 @@ export const api = {
     },
     list: () => request<Bank[]>("/banks"),
     stats: (id: string) => request<BankStats>(`/banks/${id}/stats`),
-    round: (id: string, mode: "new" | "all" | "random" | "wrong", size: number) =>
+    round: (id: string, mode: BankRoundMode, size: number) =>
       request<BankRound>(`/banks/${id}/round`, {
         method: "POST",
         ...jsonBody({ mode, size }),
@@ -735,7 +780,45 @@ export const api = {
       request<{ ok: boolean; question_id: string }>(`/banks/attempts/${attemptId}/revoke`, {
         method: "POST",
       }),
-    wrong: (id: string) => request<BankWrongQuestion[]>(`/banks/${id}/wrong`),
+    wrong: (id: string, group?: BankWrongGroup) =>
+      request<BankWrongQuestion[]>(
+        `/banks/${id}/wrong${group ? `?group=${encodeURIComponent(group)}` : ""}`,
+      ),
+    markQuestion: (questionId: string, body: BankMarkIn) =>
+      request<BankMarkOut>(`/banks/questions/${questionId}/mark`, {
+        method: "PATCH",
+        ...jsonBody(body),
+      }),
+    /** 所有可关联知识点目标（供错题手动关联 / 编辑题目下拉） */
+    knowledgeTargets: () => request<KnowledgePointTarget[]>("/banks/knowledge-point-targets"),
+    /** 关联/解除关联知识点：传空串表示解除关联 */
+    setKnowledgePoint: (questionId: string, knowledgePointId: string) =>
+      request<BankQuestionKnowledgePointOut>(`/banks/questions/${questionId}/knowledge-point`, {
+        method: "PATCH",
+        ...jsonBody({ knowledge_point_id: knowledgePointId }),
+      }),
+    /** 本题库按已关联知识点聚合的薄弱报告 */
+    knowledgeReport: (bankId: string) =>
+      request<BankKnowledgeReportOut>(`/banks/${bankId}/knowledge-report`),
+    /** AI 自动关联知识点（scope 缺省作用于未关联错题） */
+    aiLinkKnowledgePoints: (bankId: string, body: BankAiLinkIn = {}) =>
+      request<BankAiLinkOut>(`/banks/${bankId}/ai-link-knowledge-points`, {
+        method: "POST",
+        ...jsonBody(body),
+      }),
+    aiFill: (id: string, body: BankAiFillIn = {}) =>
+      request<BankAiFillOut>(`/banks/${id}/ai-fill`, {
+        method: "POST",
+        ...jsonBody(body),
+      }),
+    /** 导出 JSON 结构化数据（供打印视图渲染，不触发下载） */
+    getExportData: (id: string) => request<BankExportData>(`/banks/${id}/export?format=json`),
+    /** 下载题库 JSON 文件（Content-Disposition 命名，带令牌鉴权） */
+    exportJson: (id: string) => downloadFile(`/banks/${id}/export?format=json`),
+    /** 下载独立可打印 HTML 文件 */
+    exportHtml: (id: string) => downloadFile(`/banks/${id}/export?format=html`),
+    /** 获取独立可打印 HTML 文本（带令牌鉴权） */
+    fetchExportHtml: (id: string) => requestText(`/banks/${id}/export?format=html`),
     rename: (id: string, name: string) =>
       request<Bank>(`/banks/${id}`, {
         method: "PATCH",
@@ -842,6 +925,10 @@ export const api = {
   },
   dashboard: {
     summary: () => request<DashboardSummary>("/dashboard/summary"),
+    bankHeatmap: (weeks = 32) =>
+      request<BankHeatmapOut>(`/dashboard/bank-heatmap?weeks=${weeks}`),
+    usageDaily: (days = 30) =>
+      request<UsageDailyOut>(`/dashboard/usage-daily?days=${days}`),
   },
   solve: {
     photoSSE: (

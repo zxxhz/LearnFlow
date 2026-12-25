@@ -18,6 +18,7 @@ import type { Bank, BankAnalysis } from "../../lib/types";
 import BankPromptModal from "./BankPromptModal";
 import PasteImportModal from "./PasteImportModal";
 import ReplaceBankModal from "./ReplaceBankModal";
+import { BANK_FILE_ACCEPT, BANK_FILE_SUPPORT_TEXT } from "./bankUtils";
 import { showToast } from "../../lib/toast";
 
 const TYPE_LABEL: Record<string, string> = { single: "单选", multi: "多选", judge: "判断" };
@@ -63,12 +64,12 @@ export default function BankListPage() {
             📋 粘贴文本切题
           </Button>
           <Button onClick={() => setImportOpen(true)} className="text-xs">
-            📥 上传表格导入
+            📥 导入题库文件
           </Button>
         </div>
       </div>
       <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-        支持粘贴任意杂乱试题文本一键智能切题，或导入 .xls / .xlsx 题库表格，随机组轮作答，错题自动入池。
+        支持粘贴任意杂乱试题文本一键智能切题，或导入 {BANK_FILE_SUPPORT_TEXT} 题库文件（表格 / JSON / Markdown / 文本 / PDF 文字层），随机组轮作答，错题自动入池。
       </p>
 
       {isLoading ? (
@@ -81,7 +82,7 @@ export default function BankListPage() {
         <EmptyState
           icon="🗂️"
           title="还没有题库"
-          hint="把题库 Excel 拖进来即可开刷：支持 .xls / .xlsx，第一行为表头。"
+          hint={`把题库文件拖进来或点击导入即可开刷：支持 ${BANK_FILE_SUPPORT_TEXT}（表格第一行为表头；PDF 仅支持文字层）。`}
           action={
             <Button className="mt-3" onClick={() => setImportOpen(true)}>
               📥 导入第一个题库
@@ -268,7 +269,7 @@ function ImportModal({ open, onClose }: { open: boolean; onClose: () => void }) 
       <input
         ref={fileRef}
         type="file"
-        accept=".xls,.xlsx"
+        accept={BANK_FILE_ACCEPT}
         className="hidden"
         onChange={(e) => {
           pick(e.target.files?.[0]);
@@ -283,9 +284,9 @@ function ImportModal({ open, onClose }: { open: boolean; onClose: () => void }) 
           className="flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-gray-300 dark:border-gray-600 py-10 text-gray-500 dark:text-gray-400 hover:border-brand-400 hover:text-brand-600 dark:hover:text-brand-400"
         >
           <span className="text-3xl">📄</span>
-          <span className="text-sm">点击选择 .xls / .xlsx 题库文件</span>
+          <span className="text-sm">点击选择题库文件（{BANK_FILE_SUPPORT_TEXT}）</span>
           <span className="text-xs text-gray-400 dark:text-gray-500">
-            列布局：题型 / 题干 / 选项A-H / 正确答案 / … / 解析 / 难度
+            表格列布局：题型 / 题干 / 选项A-H / 正确答案 / … / 解析 / 难度；也支持 CSV / JSON / Markdown / 文本 / PDF（文字层）
           </span>
         </button>
       ) : analyze.isPending ? (

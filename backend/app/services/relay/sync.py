@@ -36,7 +36,7 @@ from app.models import (
     StudyDay,
     SyncTombstone,
 )
-from app.services.bank import _record_tombstones, bank_lock, judge_answer
+from app.services.bank import _record_tombstones, bank_lock, get_mastery_threshold, judge_answer
 from app.services.mindmap import _mm_lock, normalize_node, sanitize_settings
 from app.models.base import utcnow_iso
 from app.services.relay.config import (
@@ -61,6 +61,20 @@ def _model_to_dict(obj: Any) -> dict[str, Any]:
         val = getattr(obj, col.name)
         res[col.name] = val
     return res
+
+
+def _images_payload_to_json(raw: Any) -> str | None:
+    """云端题目快照的 images 字段 → 本地 TEXT 列 JSON 字符串。
+
+    键缺失 / None 返回 None（调用方据此保留本地已有配图，不被旧快照洗掉）；
+    列表/字典转 JSON，字符串原样（空串归一为 "[]"）。
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (list, dict)):
+        return json.dumps(raw, ensure_ascii=False)
+    s = str(raw).strip()
+    return s or "[]"
 
 
 async def collect_local_sync_payload(since: str | None = None) -> dict[str, Any]:
@@ -89,6 +103,9 @@ async def collect_local_sync_payload(since: str | None = None) -> dict[str, Any]
         # 2. 题库与刷题流水
         banks_res = await db.scalars(select(QuestionBank))
         banks = [_model_to_dict(b) for b in banks_res]
+
+        # 掌握阈值（1–5，默认 2）：随同步下发，云端独立刷题统计按同一阈值计算 mastered_count
+        bank_mastery_threshold = await get_mastery_threshold(db)
 
         bank_questions_res = await db.scalars(select(BankQuestion))
         bank_questions = [_model_to_dict(q) for q in bank_questions_res]
@@ -166,6 +183,7 @@ async def collect_local_sync_payload(since: str | None = None) -> dict[str, Any]
         "courses": courses,
         "documents": documents,
         "banks": banks,
+        "bank_mastery_threshold": int(bank_mastery_threshold),
         "bank_questions": bank_questions,
         "bank_attempts": bank_attempts,
         "tombstones": tombstones,
@@ -741,6 +759,23 @@ async def pull_cloud_data_to_local(
                             existing_q.ai_explanation = (
                                 cloud_ai_exp if cloud_ai_exp is not None else existing_q.ai_explanation
                             )
+                            # v0.6.0 题目标记：云端旧快照缺字段时保留本地标记，避免被洗成 False
+                            if q.get("is_favorite") is not None:
+                                existing_q.is_favorite = bool(q.get("is_favorite"))
+                            if q.get("is_key") is not None:
+                                existing_q.is_key = bool(q.get("is_key"))
+                            if q.get("is_slain") is not None:
+                                existing_q.is_slain = bool(q.get("is_slain"))
+                            # v0.6.0 题干配图：云端旧快照缺 images 键时保留本地配图，不洗掉
+                            if "images" in q:
+                                cloud_images_json = _images_payload_to_json(q.get("images"))
+                                if cloud_images_json is not None:
+                                    existing_q.images = cloud_images_json
+                            # 错题关联知识点：云端旧快照缺键保留本地；显式给出（含空串）才覆盖
+                            if "knowledge_point_id" in q:
+                                existing_q.knowledge_point_id = str(
+                                    q.get("knowledge_point_id") or ""
+                                )
                             existing_q.updated_at = cloud_updated or existing_q.updated_at
                             # 内容变化 → 与 replace/update_question 同口径全量重判该题全部
                             # 作答（v0.5.8 体检 P2）：否则统计正确率与当前答案口径脱钩，
@@ -779,6 +814,11 @@ async def pull_cloud_data_to_local(
                                 difficulty=q.get("difficulty", ""),
                                 explanation=q.get("explanation") or q.get("analysis", ""),
                                 ai_explanation=q.get("ai_explanation", ""),
+                                is_favorite=bool(q.get("is_favorite", False)),
+                                is_key=bool(q.get("is_key", False)),
+                                is_slain=bool(q.get("is_slain", False)),
+                                images=_images_payload_to_json(q.get("images")) or "[]",
+                                knowledge_point_id=str(q.get("knowledge_point_id") or ""),
                                 created_at=q.get("created_at") or utcnow_iso(),
                                 updated_at=str(q.get("updated_at") or "") or utcnow_iso(),
                                 user_id=q.get("user_id", "local"),

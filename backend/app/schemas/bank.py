@@ -4,9 +4,9 @@
 - 作答中（BankQuestionOut）：永不下发答案与解析
 - 错题复习（BankWrongQuestionOut）：含答案原文与解析
 """
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 # 关键文本限长：题面 20k、选项单条 2k
 MAX_TITLE_LENGTH = 20_000
@@ -38,11 +38,24 @@ class BankQuestionOut(BaseModel):
     title: str
     options: list[str]  # 按列位的 8 元素数组（含空串），字母 = 下标；判断题为 []
     difficulty: str
+    # v0.6.0 题干配图：data URL 数组（最多 5 张）
+    images: list[str] = Field(default_factory=list)
     ai_explanation: str = ""
+    # v0.6.0 题目标记与掌握度（周目内所有题都带）
+    is_favorite: bool = False
+    is_key: bool = False
+    is_slain: bool = False
+    mastered: bool = False
+    # 关联知识点 id（空串 = 未关联）
+    knowledge_point_id: str = ""
+    # 仅 mode=recite 的 round 响应允许填充；其余模式保持空串，绝不提前泄露答案
+    answer: str = ""
+    answer_raw: str = ""
+    explanation: str = ""
 
 
 class BankWrongQuestionOut(BankQuestionOut):
-    """错题复习形态：含答案与解析。"""
+    """错题/分组浏览形态：必须填满答案与解析。"""
 
     answer: str
     answer_raw: str
@@ -70,6 +83,11 @@ class BankStatsOut(BaseModel):
     accuracy: float  # 全部未撤回流水的累计正确率（%；已撤回的误触作答不计入）
     wrong_count: int  # 错题池大小
     by_type: dict[str, dict]
+    # v0.6.0 新统计口径
+    mastered_count: int = 0
+    key_count: int = 0
+    favorite_count: int = 0
+    slain_count: int = 0
 
 
 
@@ -109,7 +127,18 @@ class BankQuestionUpdateIn(BaseModel):
     answer: Annotated[str, StringConstraints(max_length=120)] | None = None
     explanation: Annotated[str, StringConstraints(max_length=MAX_TITLE_LENGTH)] | None = None
     difficulty: Annotated[str, StringConstraints(max_length=20)] | None = None
+    # v0.6.0 题干配图：None=不修改；最多 5 张 data:image/(jpeg|png|webp|gif);base64 data URL
+    images: list[str] | None = None
     recalibrate_attempts: bool = True
+
+    @field_validator("images")
+    @classmethod
+    def _validate_images(cls, v):
+        if v is None:
+            return None
+        from app.services.bank import validate_question_images
+
+        return validate_question_images(v)
 
 
 class BankQuestionUpdateOut(BaseModel):
@@ -189,16 +218,104 @@ class BankOut(BaseModel):
     stats: BankStatsOut
 
 
+class BankQuestionMarkIn(BaseModel):
+    """题目标记切换：至少提供一个字段。"""
+
+    is_favorite: bool | None = None
+    is_key: bool | None = None
+    is_slain: bool | None = None
+
+    @model_validator(mode="after")
+    def _at_least_one(self):
+        if self.is_favorite is None and self.is_key is None and self.is_slain is None:
+            raise ValueError("至少需要提供 is_favorite / is_key / is_slain 中的一个字段")
+        return self
+
+
+class BankQuestionMarkOut(BaseModel):
+    ok: bool = True
+    question: BankWrongQuestionOut
+
+
+class BankAiFillIn(BaseModel):
+    scope: Literal["missing", "all"] = "missing"
+    style: Literal["minimal", "normal"] = "normal"
+    limit: int = Field(default=20, ge=1, le=20)
+
+
+class BankAiFillOut(BaseModel):
+    updated: int = 0
+    failed: int = 0
+    remaining: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+class KnowledgePointTargetOut(BaseModel):
+    """可关联知识点目标：联表 KnowledgePoint → Document → Course（跳过孤儿）。"""
+
+    id: str
+    title: str
+    document_id: str
+    document_title: str
+    course_id: str
+    course_title: str
+
+
+class BankQuestionKnowledgePointIn(BaseModel):
+    knowledge_point_id: str = ""  # 空串表示解除关联
+
+
+class BankQuestionKnowledgePointOut(BaseModel):
+    ok: bool = True
+    question: BankWrongQuestionOut
+
+
+class BankKnowledgeReportItem(BaseModel):
+    knowledge_point_id: str
+    title: str
+    total_questions: int
+    answered: int
+    wrong: int
+    accuracy: float
+
+
+class BankKnowledgeReportOut(BaseModel):
+    items: list[BankKnowledgeReportItem]
+
+
+class BankAiLinkKnowledgePointsIn(BaseModel):
+    scope: Literal["wrong_unlinked", "unlinked", "wrong"] = "wrong_unlinked"
+    limit: int = Field(default=20, ge=1, le=20)
+
+
+class BankAiLinkKnowledgePointsOut(BaseModel):
+    linked: int = 0
+    failed: int = 0
+    remaining: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
 class BankRoundRequest(BaseModel):
-    mode: str = Field(default="all", pattern="^(all|random|new|wrong)$")
-    size: int = Field(default=20, ge=1, le=100)
+    mode: str = Field(
+        default="all",
+        pattern="^(all|random|new|wrong|today_wrong|speed|recite|exam)$",
+    )
+    size: int = Field(default=20, ge=1, le=500)
+
+    @model_validator(mode="after")
+    def _check_size_limit(self):
+        limit = 500 if self.mode == "exam" else 100
+        if self.size > limit:
+            raise ValueError(f"size 上限为 {limit}（当前模式：{self.mode}）")
+        return self
 
 
 class BankRoundOut(BaseModel):
     bank_id: str
     mode: str
     questions: list[BankQuestionOut]
-    wrong_pool_size: int  # wrong 模式下 = 错题池总量（供「再来一轮」判断）
+    # wrong / today_wrong 模式下 = 对应候选池总量（供「再来一轮」判断）
+    wrong_pool_size: int
 
 
 class BankAttemptRequest(BaseModel):

@@ -70,6 +70,97 @@ def translate_openai_error(e: Exception) -> Exception:
     return LLMServiceError(f"{type(e).__name__}: {e}")
 
 
+def _to_nonneg_int(value) -> int | None:
+    """宽松转非负整数；None/布尔/非法值返回 None（避免脏 usage 让记账抛错）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        try:
+            return max(0, int(float(value)))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _usage_field(container, key: str):
+    """安全读取 usage 字段：兼容 dict / SDK 对象 / pydantic model_extra，绝不抛错。"""
+    if container is None or isinstance(container, (str, bytes, int, float, bool)):
+        return None
+    if isinstance(container, dict):
+        return container.get(key)
+    try:
+        value = getattr(container, key, None)
+        if value is not None:
+            return value
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        extra = getattr(container, "model_extra", None)
+        if isinstance(extra, dict) and extra.get(key) is not None:
+            return extra.get(key)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _extract_cache_hit_tokens(usage, prompt_tokens: int) -> int:
+    """从多种 SDK/供应商 usage 形态提取缓存命中输入 tokens，clamp 到 [0, prompt_tokens]。
+
+    支持：
+    - OpenAI SDK：usage.prompt_tokens_details.cached_tokens
+    - Anthropic 风格网关：usage.input_tokens_details.cached_tokens
+    - DeepSeek 等扩展字段：usage.prompt_cache_hit_tokens（对象属性 / model_extra / model_dump）
+    - 字典形态：{"prompt_tokens_details": {"cached_tokens": N}} / {"prompt_cache_hit_tokens": N}
+    """
+    containers: list = [usage]
+
+    # 嵌套 details（对象或字典）单独加入扫描
+    for details_key in ("prompt_tokens_details", "input_tokens_details"):
+        details = _usage_field(usage, details_key)
+        if details is not None and details is not usage:
+            containers.append(details)
+
+    # model_extra（OpenAI SDK extra fields）与 model_dump() 兜底
+    try:
+        extra = getattr(usage, "model_extra", None)
+        if isinstance(extra, dict):
+            containers.append(extra)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        dump = getattr(usage, "model_dump", None)
+        if callable(dump):
+            dumped = dump()
+            if isinstance(dumped, dict):
+                containers.append(dumped)
+                for details_key in ("prompt_tokens_details", "input_tokens_details"):
+                    nested = dumped.get(details_key)
+                    if isinstance(nested, dict):
+                        containers.append(nested)
+    except Exception:  # noqa: BLE001
+        pass
+
+    candidates: list[int] = []
+    for container in containers:
+        for key in ("prompt_cache_hit_tokens", "cache_hit_tokens", "cached_tokens"):
+            n = _to_nonneg_int(_usage_field(container, key))
+            if n is not None:
+                candidates.append(n)
+        for details_key in ("prompt_tokens_details", "input_tokens_details"):
+            details = _usage_field(container, details_key)
+            if details is None:
+                continue
+            n = _to_nonneg_int(_usage_field(details, "cached_tokens"))
+            if n is not None:
+                candidates.append(n)
+
+    if not candidates:
+        return 0
+    prompt = max(0, int(prompt_tokens or 0))
+    return max(0, min(max(candidates), prompt))
+
+
 class OpenAICompatAdapter(LLMAdapter):
     def __init__(self, base_url: str, api_key: str, model: str, scene: str = "chat",
                  request_timeout: float | None = None):
@@ -83,12 +174,16 @@ class OpenAICompatAdapter(LLMAdapter):
             return
         from app.services.llm.usage import record_usage
 
+        prompt_tokens = _to_nonneg_int(_usage_field(usage, "prompt_tokens")) or 0
+        completion_tokens = _to_nonneg_int(_usage_field(usage, "completion_tokens")) or 0
+        cache_hit_tokens = _extract_cache_hit_tokens(usage, prompt_tokens)
         record_usage(
             self.scene,
             self.model,
-            int(getattr(usage, "prompt_tokens", 0) or 0),
-            int(getattr(usage, "completion_tokens", 0) or 0),
+            prompt_tokens,
+            completion_tokens,
             duration_ms,
+            cache_hit_tokens=cache_hit_tokens,
         )
 
     @staticmethod

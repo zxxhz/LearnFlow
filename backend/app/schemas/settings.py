@@ -43,6 +43,8 @@ class Preferences(BaseModel):
     course_font_size: int = Field(default=16, ge=12, le=28)
     # 题库刷题页字号（px，默认 15，范围 12-28）
     drill_font_size: int = Field(default=15, ge=12, le=28)
+    # 题库掌握阈值：连续未撤回答对 N 次自动视为已掌握（默认 2，范围 1-5）
+    bank_mastery_threshold: int = Field(default=2, ge=1, le=5)
 
     @field_validator("highlight_colors", mode="before")
     @classmethod
