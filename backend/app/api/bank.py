@@ -1,13 +1,16 @@
-"""题库刷题 API：导入（analyze/confirm）、抽轮作答、错题池、统计、删除。
+"""题库刷题 API：导入（analyze/confirm）、抽轮作答、错题分组、标记、统计、AI 补全、导出、删除。
 
-独立于课程体系；答案只在提交后由后端下发，抽轮列表永不含 answer/explanation；
+独立于课程体系；答案只在提交后由后端下发，抽轮列表非 recite 模式永不含 answer/explanation；
 ai_explanation 仅在该题最近一次作答已通过时随轮下发（未答/答错不预告解析）。
 """
+import asyncio
 import json
 import logging
+import re
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,16 +19,26 @@ from app.core.db import async_session_factory, get_db
 from app.core.sse import SSE_HEADERS
 from app.models.bank import BankAttempt, BankQuestion, QuestionBank
 from app.models.base import utcnow_iso
+from app.models.knowledge_point import KnowledgePoint
 from app.schemas.bank import (
     BankAiExplainIn,
+    BankAiFillIn,
+    BankAiFillOut,
+    BankAiLinkKnowledgePointsIn,
+    BankAiLinkKnowledgePointsOut,
     BankAnalysisOut,
     BankAttemptRequest,
     BankAttemptResult,
     BankAddQuestionsOut,
     BankAddQuestionsRequest,
+    BankKnowledgeReportOut,
     BankOut,
     BankPromptPolishIn,
     BankPromptPolishOut,
+    BankQuestionKnowledgePointIn,
+    BankQuestionKnowledgePointOut,
+    BankQuestionMarkIn,
+    BankQuestionMarkOut,
     BankQuestionOut,
     BankQuestionUpdateIn,
     BankQuestionUpdateOut,
@@ -36,13 +49,18 @@ from app.schemas.bank import (
     BankStatsOut,
     BankUpdateIn,
     BankWrongQuestionOut,
+    KnowledgePointTargetOut,
     ParsedTextQuestionItem,
     PasteImportRequest,
     PasteParseRequest,
     PasteParseResponse,
 )
 from app.services import bank as bank_service
-from app.services.bank import BankParseError
+from app.services import bank_kp as bank_kp_service
+from app.services import exports as exports_service
+from app.services.bank import BankParseError, validate_question_images
+from app.services.bank_vision import parse_bank_with_vision
+from app.services.images import compress_to_data_urls
 from app.services.llm import create_adapter_from_settings
 from app.services.prompt import render_prompt
 from app.services.profile import (
@@ -52,16 +70,23 @@ from app.services.profile import (
     trigger_misconception_auto_resolve,
     trigger_profile_evolution,
 )
-from app.services.llm.errors import LLMError
+from app.services.llm.errors import LLMError, LLMNotConfiguredError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/banks", tags=["bank"])
 
 
-def _question_out(q: BankQuestion, include_explanation: bool = False) -> BankQuestionOut:
-    """题目出参脱敏：ai_explanation 仅在明确允许时下发（抽轮只给已答对的题）。"""
-    import json
+def _question_out(
+    q: BankQuestion,
+    include_explanation: bool = False,
+    include_answer: bool = False,
+    mastered: bool = False,
+) -> BankQuestionOut:
+    """题目出参脱敏：ai_explanation 仅在明确允许时下发（抽轮只给已答对的题）。
 
+    answer/answer_raw/explanation 仅在 include_answer=True（mode=recite）时填充，
+    其余模式一律空串，绝不提前泄露答案。
+    """
     return BankQuestionOut(
         id=q.id,
         seq=q.seq,
@@ -69,8 +94,29 @@ def _question_out(q: BankQuestion, include_explanation: bool = False) -> BankQue
         title=q.title,
         options=json.loads(q.options) if q.options else [],
         difficulty=q.difficulty,
+        images=bank_service.parse_question_images(q.images),
         ai_explanation=(q.ai_explanation or "") if include_explanation else "",
+        is_favorite=bool(q.is_favorite),
+        is_key=bool(q.is_key),
+        is_slain=bool(q.is_slain),
+        mastered=bool(mastered),
+        knowledge_point_id=q.knowledge_point_id or "",
+        answer=(q.answer or "") if include_answer else "",
+        answer_raw=(q.answer_raw or "") if include_answer else "",
+        explanation=(q.explanation or "") if include_answer else "",
     )
+
+
+def _wrong_out(q: BankQuestion, mastered: bool = False) -> BankWrongQuestionOut:
+    """错题/分组/更新响应形态：必须填满答案、解析、标记与掌握度。"""
+    base = _question_out(q, include_explanation=True, mastered=mastered)
+    data = base.model_dump(exclude={"answer", "answer_raw", "explanation"})
+    data.update(
+        answer=q.answer or "",
+        answer_raw=q.answer_raw or "",
+        explanation=q.explanation or "",
+    )
+    return BankWrongQuestionOut(**data)
 
 
 async def _bank_or_404(db: AsyncSession, bank_id: str) -> QuestionBank:
@@ -83,7 +129,13 @@ async def _bank_or_404(db: AsyncSession, bank_id: str) -> QuestionBank:
 async def _read_upload(file: UploadFile) -> tuple[bytes, str]:
     name = file.filename or "bank.xlsx"
     if not name.lower().endswith(bank_service.BANK_EXTENSIONS):
-        raise HTTPException(status_code=400, detail=f"仅支持 .xls / .xlsx 题库文件，收到：{name}")
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "仅支持 .xls / .xlsx / .csv / .json / .md / .markdown / .txt / .pdf "
+                f"题库文件，收到：{name}"
+            ),
+        )
     # C4（v0.5.10 体检）：补 5MB 大小帽（对齐 imports 的 MAX_FILE_BYTES），读前
     # 先查 size 快速拒绝——此前题库上传完全无上限，数 GB 上传会整读入内存 OOM
     if file.size is not None and file.size > 5 * 1024 * 1024:
@@ -97,11 +149,11 @@ async def _read_upload(file: UploadFile) -> tuple[bytes, str]:
 
 
 @router.post("/import/analyze", response_model=BankAnalysisOut)
-async def import_analyze(file: UploadFile = File(...)):
-    """上传题库 → 解析预览（题数/分布/样题），不下发答案。"""
+async def import_analyze(file: UploadFile = File(...), db: AsyncSession = Depends(get_db)):
+    """上传题库 → 解析预览（题数/分布/样题），不下发答案。扫描版 PDF 走视觉转写。"""
     data, name = await _read_upload(file)
     try:
-        questions, report = bank_service.parse_bank(data, name)
+        questions, report = await parse_bank_with_vision(db, data, name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return BankAnalysisOut(
@@ -117,6 +169,7 @@ async def import_analyze(file: UploadFile = File(...)):
 
 
 def _question_out_from_dict(q: dict) -> BankQuestionOut:
+    # 预览样题不下发配图体积（字段保留为空数组）
     return BankQuestionOut(
         id="",
         seq=q["seq"],
@@ -124,7 +177,53 @@ def _question_out_from_dict(q: dict) -> BankQuestionOut:
         title=q["title"],
         options=q["options"],
         difficulty=q["difficulty"],
+        images=[],
     )
+
+
+MAX_BANK_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+@router.post("/images/compress")
+async def compress_bank_images(files: list[UploadFile] = File(...)):
+    """题干配图上传压缩：最多 5 张、单张 ≤ 5MB、仅图片类型 → 1600px 内 JPEG data URL 数组。"""
+    if not files:
+        raise HTTPException(status_code=400, detail="请选择至少一张配图")
+    if len(files) > bank_service.MAX_BANK_IMAGES:
+        raise HTTPException(
+            status_code=400, detail=f"题目配图最多 {bank_service.MAX_BANK_IMAGES} 张"
+        )
+    for i, f in enumerate(files):
+        name = f.filename or f"image_{i + 1}"
+        ctype = (f.content_type or "").lower()
+        if not ctype.startswith("image/") or ctype in (
+            "image/svg+xml",
+            "image/svg",
+            "image/x-ms-bmp",
+        ) or ctype.endswith("/svg"):
+            raise HTTPException(
+                status_code=400, detail=f"第 {i + 1} 个文件不是支持的图片类型（{name}），请上传 JPG/PNG/WebP/GIF"
+            )
+        # 读前先探测真实大小（SpooledTemporaryFile seek 不占内存），上限 5MB
+        f.file.seek(0, 2)
+        size = f.file.tell()
+        f.file.seek(0)
+        if size == 0:
+            raise HTTPException(status_code=400, detail=f"第 {i + 1} 个文件为空（{name}）")
+        if size > MAX_BANK_IMAGE_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=400, detail=f"第 {i + 1} 张图片超过 5MB 上限（{name}），请裁剪或压缩后再上传"
+            )
+    # Pillow 解码/缩放是 CPU 活：放线程池避免冻结事件循环
+    data_urls = await asyncio.to_thread(compress_to_data_urls, files, bank_service.MAX_BANK_IMAGES)
+    return {"images": data_urls}
+
+
+@router.get("/knowledge-point-targets", response_model=list[KnowledgePointTargetOut])
+async def knowledge_point_targets(db: AsyncSession = Depends(get_db)):
+    """所有可关联知识点（KnowledgePoint → Document → Course 联表，跳过孤儿）。"""
+    targets = await bank_kp_service.list_knowledge_point_targets(db)
+    return [KnowledgePointTargetOut(**t) for t in targets]
 
 
 @router.post("/import", response_model=BankOut)
@@ -136,7 +235,7 @@ async def import_confirm(
     """确认导入：重新解析上传文件并落库（analyze/confirm 无状态，文件传两次）。"""
     data, file_name = await _read_upload(file)
     try:
-        questions, report = bank_service.parse_bank(data, file_name)
+        questions, report = await parse_bank_with_vision(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if name.strip():
@@ -217,6 +316,7 @@ def _format_parsed_questions(questions: list[ParsedTextQuestionItem]) -> list[di
             "answer_raw": ans_raw,
             "difficulty": q.difficulty or "普通",
             "explanation": q.explanation or "",
+            "images": [],
         })
     return formatted
 
@@ -272,11 +372,11 @@ async def import_file_to_bank(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
-    """上传 .xls / .xlsx 表格向已有题库追加题目。"""
+    """上传题库文件（表格/CSV/JSON/Markdown/TXT/PDF）向已有题库追加题目。"""
     bank = await _bank_or_404(db, bank_id)
     data, file_name = await _read_upload(file)
     try:
-        questions, report = bank_service.parse_bank(data, file_name)
+        questions, report = await parse_bank_with_vision(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not questions:
@@ -296,11 +396,11 @@ async def replace_bank_analyze(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
-    """上传新表格对比分析：分析保留已答题目、移出题目与答案校准题，纯分析不写库。"""
+    """上传新题库文件对比分析：分析保留已答题目、移出题目与答案校准题，纯分析不写库。"""
     bank = await _bank_or_404(db, bank_id)
     data, file_name = await _read_upload(file)
     try:
-        questions, report = bank_service.parse_bank(data, file_name)
+        questions, report = await parse_bank_with_vision(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not questions:
@@ -318,11 +418,11 @@ async def replace_bank_confirm(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
-    """确认使用新表格全量替换当前题库：继承历史作答记录、重排seq、清理冗余题与作答。"""
+    """确认使用新题库文件全量替换当前题库：继承历史作答记录、重排seq、清理冗余题与作答。"""
     bank = await _bank_or_404(db, bank_id)
     data, file_name = await _read_upload(file)
     try:
-        questions, report = bank_service.parse_bank(data, file_name)
+        questions, report = await parse_bank_with_vision(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not questions:
@@ -381,6 +481,8 @@ async def draw_round(
     if not questions:
         if body.mode == "wrong":
             detail = f"错题池为空（共 {bank.question_count} 题）"
+        elif body.mode == "today_wrong":
+            detail = "今日错题为空，去刷题或重刷历史错题吧"
         elif body.mode == "new":
             detail = f"新题已全部刷完（题库共 {bank.question_count} 题均已作答过，可选择【做题模式】综合复习）"
         else:
@@ -388,8 +490,15 @@ async def draw_round(
         raise HTTPException(status_code=400, detail=detail)
     # 已有 AI 解析仅对"答对过"的题回带（复习时可直接看），未答/答错的不预告
     latest = await bank_service.latest_attempts(db, bank.id)
+    mastered_ids = await bank_service.mastered_question_ids(db, bank.id)
+    is_recite = body.mode == "recite"
     outs = [
-        _question_out(q, include_explanation=bool(latest.get(q.id) and latest[q.id].passed))
+        _question_out(
+            q,
+            include_explanation=bool(latest.get(q.id) and latest[q.id].passed),
+            include_answer=is_recite,
+            mastered=q.id in mastered_ids,
+        )
         for q in questions
     ]
     return BankRoundOut(
@@ -482,15 +591,25 @@ async def revoke_attempt(attempt_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{bank_id}/wrong", response_model=list[BankWrongQuestionOut])
-async def wrong_book(bank_id: str, db: AsyncSession = Depends(get_db)):
-    """错题池浏览（含答案与解析）：最近一次作答未通过或存疑的题，seq 升序。
+async def wrong_book(
+    bank_id: str,
+    group: str = Query("unmastered"),
+    db: AsyncSession = Depends(get_db),
+):
+    """错题/分组浏览（含答案与解析）：默认 unmastered 等价原错题池（向后再兼容）。
 
-    与 draw_round("wrong") 同口径：按内容指纹去重，同一道重复题只出现一次。
+    - unmastered：最近一次作答未通过或存疑（错题池，去重口径不变）
+    - mastered：连续答对达阈值的已掌握题
+    - key / favorite / slain：按人工标记筛选
+    - all：题库全部题目
     """
+    allowed_groups = ("unmastered", "mastered", "key", "favorite", "slain", "all")
+    if group not in allowed_groups:
+        raise HTTPException(
+            status_code=400,
+            detail=f"未知分组：{group}（可选：{' / '.join(allowed_groups)}）",
+        )
     bank = await _bank_or_404(db, bank_id)
-    wrong_ids = await bank_service.wrong_question_ids(db, bank.id)
-    if not wrong_ids:
-        return []
     questions = (
         await db.scalars(
             select(BankQuestion)
@@ -498,24 +617,201 @@ async def wrong_book(bank_id: str, db: AsyncSession = Depends(get_db)):
             .order_by(BankQuestion.seq)
         )
     ).all()
-    wrong_id_set = set(wrong_ids)
-    wrong_questions = [q for q in questions if q.id in wrong_id_set]
-    # 与 services.bank.draw_round("wrong") 同款指纹去重（题库可能含完全相同的重复题）
-    unique_wrong = bank_service._dedup_question_list(wrong_questions)  # noqa: SLF001
-    import json
+    mastered_ids = await bank_service.mastered_question_ids(db, bank.id)
 
-    out = []
-    for q in unique_wrong:
-        base = _question_out(q, include_explanation=True)
-        out.append(
-            BankWrongQuestionOut(
-                **base.model_dump(),
-                answer=q.answer,
-                answer_raw=q.answer_raw,
-                explanation=q.explanation,
-            )
+    if group == "unmastered":
+        wrong_ids = set(await bank_service.wrong_question_ids(db, bank.id))
+        picked = [q for q in questions if q.id in wrong_ids]
+        # 与 services.bank.draw_round("wrong") 同款指纹去重（题库可能含完全相同的重复题）
+        picked = bank_service._dedup_question_list(picked)  # noqa: SLF001
+    elif group == "mastered":
+        picked = [q for q in questions if q.id in mastered_ids]
+        picked = bank_service._dedup_question_list(picked)  # noqa: SLF001
+    elif group == "key":
+        picked = [q for q in questions if q.is_key]
+    elif group == "favorite":
+        picked = [q for q in questions if q.is_favorite]
+    elif group == "slain":
+        picked = [q for q in questions if q.is_slain]
+    else:
+        picked = list(questions)
+
+    return [_wrong_out(q, q.id in mastered_ids) for q in picked]
+
+
+@router.patch("/questions/{question_id}/mark", response_model=BankQuestionMarkOut)
+async def mark_bank_question(
+    question_id: str,
+    body: BankQuestionMarkIn,
+    db: AsyncSession = Depends(get_db),
+):
+    """切换题目标记（收藏 / 重点 / 已斩）：至少提供一项，刷新 updated_at 供同步传播。"""
+    q = await db.get(BankQuestion, question_id)
+    if q is None:
+        raise HTTPException(status_code=404, detail="题目不存在")
+    bank_id = q.bank_id
+    async with bank_service._bank_lock(bank_id):
+        fresh = await db.get(BankQuestion, question_id, populate_existing=True)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="题目不存在或已被移除")
+        if body.is_favorite is not None:
+            fresh.is_favorite = bool(body.is_favorite)
+        if body.is_key is not None:
+            fresh.is_key = bool(body.is_key)
+        if body.is_slain is not None:
+            fresh.is_slain = bool(body.is_slain)
+        fresh.updated_at = utcnow_iso()
+        await db.commit()
+        q = fresh
+    mastered_ids = await bank_service.mastered_question_ids(db, bank_id)
+    return BankQuestionMarkOut(
+        ok=True, question=_wrong_out(q, q.id in mastered_ids)
+    )
+
+
+@router.patch(
+    "/questions/{question_id}/knowledge-point",
+    response_model=BankQuestionKnowledgePointOut,
+)
+async def set_bank_question_knowledge_point(
+    question_id: str,
+    body: BankQuestionKnowledgePointIn,
+    db: AsyncSession = Depends(get_db),
+):
+    """关联/解除关联知识点：空串解除；非空 id 必须已存在；刷新 updated_at 供同步传播。"""
+    q = await db.get(BankQuestion, question_id)
+    if q is None:
+        raise HTTPException(status_code=404, detail="题目不存在")
+    kp_id = (body.knowledge_point_id or "").strip()
+    if kp_id:
+        kp = await db.get(KnowledgePoint, kp_id)
+        if kp is None:
+            raise HTTPException(status_code=400, detail="知识点不存在")
+    bank_id = q.bank_id
+    async with bank_service._bank_lock(bank_id):
+        fresh = await db.get(BankQuestion, question_id, populate_existing=True)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="题目不存在或已被移除")
+        fresh.knowledge_point_id = kp_id
+        fresh.updated_at = utcnow_iso()
+        await db.commit()
+        q = fresh
+    mastered_ids = await bank_service.mastered_question_ids(db, bank_id)
+    return BankQuestionKnowledgePointOut(
+        ok=True, question=_wrong_out(q, q.id in mastered_ids)
+    )
+
+
+@router.get("/{bank_id}/knowledge-report", response_model=BankKnowledgeReportOut)
+async def bank_knowledge_report(bank_id: str, db: AsyncSession = Depends(get_db)):
+    """本题库按已关联知识点聚合的薄弱报告。"""
+    await _bank_or_404(db, bank_id)
+    items = await bank_kp_service.knowledge_report(db, bank_id)
+    return BankKnowledgeReportOut(items=items)
+
+
+@router.post(
+    "/{bank_id}/ai-link-knowledge-points",
+    response_model=BankAiLinkKnowledgePointsOut,
+)
+async def ai_link_knowledge_points(
+    bank_id: str,
+    body: BankAiLinkKnowledgePointsIn,
+    db: AsyncSession = Depends(get_db),
+):
+    """AI 自动关联知识点（逐题串行，单题失败不中断）。"""
+    bank = await _bank_or_404(db, bank_id)
+    try:
+        result = await bank_kp_service.ai_link_knowledge_points(
+            db,
+            bank,
+            scope=body.scope,
+            limit=body.limit,
         )
-    return out
+    except LLMNotConfiguredError as e:
+        raise HTTPException(
+            status_code=400, detail="尚未配置 LLM 服务，无法自动关联知识点"
+        ) from e
+    except LLMError as e:
+        logger.exception("Bank ai-link-knowledge-points failed")
+        raise HTTPException(status_code=500, detail=f"AI 关联知识点失败：{e.message}") from e
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Bank ai-link-knowledge-points failed")
+        raise HTTPException(status_code=500, detail="AI 关联知识点失败，请稍后重试") from e
+    return BankAiLinkKnowledgePointsOut(**result)
+
+
+@router.post("/{bank_id}/ai-fill", response_model=BankAiFillOut)
+async def ai_fill_bank(
+    bank_id: str,
+    body: BankAiFillIn,
+    db: AsyncSession = Depends(get_db),
+):
+    """AI 补答案 / 解析（逐题串行，单题失败不中断）。"""
+    bank = await _bank_or_404(db, bank_id)
+    try:
+        result = await bank_service.ai_fill_bank(
+            db,
+            bank,
+            scope=body.scope,
+            style=body.style,
+            limit=body.limit,
+        )
+    except LLMNotConfiguredError as e:
+        raise HTTPException(status_code=400, detail=e.message) from e
+    except LLMError as e:
+        logger.exception("Bank ai-fill failed")
+        raise HTTPException(status_code=500, detail=f"AI 补全失败：{e.message}") from e
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Bank ai-fill failed")
+        raise HTTPException(status_code=500, detail="AI 补全失败，请稍后重试") from e
+    return BankAiFillOut(**result)
+
+
+@router.get("/{bank_id}/export")
+async def export_bank(
+    bank_id: str,
+    format: str = "json",
+    db: AsyncSession = Depends(get_db),
+):
+    """导出题库：JSON 下载或独立可打印 A4 HTML（含答案与解析）。"""
+    fmt = (format or "json").strip().lower()
+    if fmt not in ("json", "html"):
+        raise HTTPException(status_code=400, detail="仅支持 json 或 html 导出格式")
+    bank = await _bank_or_404(db, bank_id)
+    questions = (
+        await db.scalars(
+            select(BankQuestion)
+            .where(BankQuestion.bank_id == bank.id)
+            .order_by(BankQuestion.seq)
+        )
+    ).all()
+    base_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", bank.name or "bank").strip()[:80] or "bank"
+    quoted = quote(f"{base_name}.{fmt}")
+    if fmt == "json":
+        payload = exports_service.build_bank_export_payload(bank, questions)
+        content = json.dumps(payload, ensure_ascii=False, indent=2)
+        headers = {
+            "Content-Disposition": (
+                f"attachment; filename=\"bank.json\"; filename*=UTF-8''{quoted}"
+            )
+        }
+        return Response(
+            content=content,
+            media_type="application/json; charset=utf-8",
+            headers=headers,
+        )
+    html = exports_service.render_bank_export_html(bank, questions)
+    headers = {
+        "Content-Disposition": (
+            f"inline; filename=\"bank.html\"; filename*=UTF-8''{quoted}"
+        )
+    }
+    return Response(
+        content=html,
+        media_type="text/html; charset=utf-8",
+        headers=headers,
+    )
 
 
 @router.get("/default-prompt")
@@ -639,23 +935,14 @@ async def update_bank_question(
             answer=body.answer,
             explanation=body.explanation,
             difficulty=body.difficulty,
+            images=validate_question_images(body.images) if body.images is not None else None,
             recalibrate_attempts=body.recalibrate_attempts,
         )
     except (ValueError, BankParseError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    question_out = BankWrongQuestionOut(
-        id=updated_q.id,
-        seq=updated_q.seq,
-        qtype=updated_q.qtype,
-        title=updated_q.title,
-        options=json.loads(updated_q.options) if updated_q.options else [],
-        difficulty=updated_q.difficulty,
-        answer=updated_q.answer,
-        answer_raw=updated_q.answer_raw,
-        explanation=updated_q.explanation,
-        ai_explanation=updated_q.ai_explanation or "",
-    )
+    mastered_ids = await bank_service.mastered_question_ids(db, updated_q.bank_id)
+    question_out = _wrong_out(updated_q, updated_q.id in mastered_ids)
 
     recalibrated_result = None
     if recalibrated_att:

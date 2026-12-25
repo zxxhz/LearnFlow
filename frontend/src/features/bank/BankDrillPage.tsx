@@ -1,24 +1,56 @@
 // 题库刷题页：随机练习 / 错题重刷两种模式，一轮抽 N 题，答完出小结；
 // 轮中进度（轮 / 位置 / 作答）即时持久化 localStorage，中途退出可从「继续上次」恢复
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import MarkdownIt from "markdown-it";
 import renderMathInElement from "katex/contrib/auto-render";
 import { api } from "../../lib/api";
-import { Badge, Button, ErrorText, Select, Spinner, Toast } from "../../components/ui";
+import { Badge, Button, ErrorText, Input, Select, Spinner, Toast } from "../../components/ui";
 import { FontSizeControl } from "../../components/FontSizeControl";
 import { useFontSize } from "../../lib/fontSize";
-import BankQuestionCard, { visibleOptions } from "./BankQuestionCard";
+import BankQuestionCard from "./BankQuestionCard";
+import BankMarkButtons from "./BankMarkButtons";
 import BankPromptModal from "./BankPromptModal";
 import AddQuestionModal from "./AddQuestionModal";
 import EditQuestionModal from "./EditQuestionModal";
 import ReplaceBankModal from "./ReplaceBankModal";
+import BankWrongPanel from "./BankWrongPanel";
+import BankReciteView from "./BankReciteView";
+import BankExamView from "./BankExamView";
+import BankAiFillModal from "./BankAiFillModal";
+import BankPrintView from "./BankPrintView";
+import BankQuestionImages from "./BankQuestionImages";
+import {
+  clearExamDraft,
+  loadExamDraft,
+  type ExamDraft,
+} from "./bankExamDraft";
+import {
+  clockText,
+  getExamMinutes,
+  getExamSize,
+  getShuffleEnabled,
+  getSpeedDelay,
+  orderedOptions,
+  setExamMinutes,
+  setExamSize,
+  setShuffleEnabled,
+  setSpeedDelay,
+} from "./bankUtils";
 import MarkdownLite from "../../components/MarkdownLite";
 import AssistantPanel from "../../components/AssistantPanel";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 import { markPageAssistantOpen } from "../../lib/pageAssistant";
-import type { AssistantSceneContext, Bank, BankAttemptResult, BankQuestion, BankRound, BankWrongQuestion } from "../../lib/types";
+import type {
+  AssistantSceneContext,
+  Bank,
+  BankAttemptResult,
+  BankQuestion,
+  BankRound,
+  BankRoundMode,
+  BankWrongQuestion,
+} from "../../lib/types";
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: false });
 const KATEX_DELIMITERS = [
@@ -28,6 +60,41 @@ const KATEX_DELIMITERS = [
 
 const SIZES = [10, 20, 50];
 const TYPE_LABEL: Record<string, string> = { single: "单选", multi: "多选", judge: "判断" };
+
+function roundModeLabel(mode: BankRoundMode): string {
+  if (mode === "wrong") return "📕 错题重刷";
+  if (mode === "today_wrong") return "📅 今日错题";
+  if (mode === "new") return "🆕 做新题";
+  if (mode === "speed") return "⚡ 速刷模式";
+  if (mode === "recite") return "📖 背题模式";
+  if (mode === "exam") return "📝 模考模式";
+  return "🎯 做题模式";
+}
+
+interface ExamConfigState {
+  sizeMode: string;
+  sizeCustom: string;
+  durationMode: string;
+  durationCustom: string;
+}
+
+function initExamConfig(): ExamConfigState {
+  const size = getExamSize();
+  const minutes = getExamMinutes();
+  const sizeMode = ["20", "50", "100"].includes(String(size)) ? String(size) : "custom";
+  const durationMode =
+    minutes === 0
+      ? "auto"
+      : ["30", "60", "90", "120"].includes(String(minutes))
+      ? String(minutes)
+      : "custom";
+  return {
+    sizeMode,
+    sizeCustom: sizeMode === "custom" ? String(size) : "50",
+    durationMode,
+    durationCustom: durationMode === "custom" ? String(minutes) : "60",
+  };
+}
 
 // 未完成轮的存档：按题库分 key，退出刷题后进度保留，重进可继续
 interface DrillDraft {
@@ -64,8 +131,12 @@ function saveDraft(bankId: string, d: DrillDraft | null) {
 export default function BankDrillPage() {
   const { bankId } = useParams();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const { fontSize: drillFontSize, setFontSize: setDrillFontSize } = useFontSize("drill");
+  const wantsTodayWrong = searchParams.get("mode") === "today_wrong";
+  // URL ?mode=today_wrong 直达意图只消费一次：防重复触发 / 返回模式选择后再次触发
+  const todayWrongAutoRef = useRef<string | null>(null);
 
   const { data: banks, isLoading, error: loadError } = useQuery({
     queryKey: ["banks"],
@@ -96,6 +167,47 @@ export default function BankDrillPage() {
   const [promptOpen, setPromptOpen] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
+  // ===== 题库扩展：选项乱序 / 速刷 / 背题 / 模考 / 错题分组 / 导出 =====
+  const [shuffle, setShuffleState] = useState(() => getShuffleEnabled(bankId ?? ""));
+  useEffect(() => {
+    setShuffleState(getShuffleEnabled(bankId ?? ""));
+  }, [bankId]);
+  const toggleShuffle = (enabled: boolean) => {
+    if (!bankId) return;
+    setShuffleState(enabled);
+    setShuffleEnabled(bankId, enabled);
+  };
+  const [speedDelay, setSpeedDelayState] = useState(() => getSpeedDelay());
+  const updateSpeedDelay = (sec: number) => {
+    const clamped = Math.max(1, Math.min(10, sec));
+    setSpeedDelayState(clamped);
+    setSpeedDelay(clamped);
+  };
+  const [reciteRound, setReciteRound] = useState<BankRound | null>(null);
+  // 模考轮次与限时打包为一个状态，避免两次 setState 之间以 duration=0 挂载触发立刻自动交卷
+  // v0.6.0 模考草稿：initialDraft 非空时从存档恢复（含作答/倒计时/shuffle）
+  const [examDraft, setExamDraft] = useState<ExamDraft | null>(() =>
+    bankId ? loadExamDraft(bankId) : null,
+  );
+  useEffect(() => {
+    if (bankId) setExamDraft(loadExamDraft(bankId));
+  }, [bankId]);
+  const [examState, setExamState] = useState<{
+    round: BankRound;
+    durationSec: number;
+    shuffle: boolean;
+    initialDraft: ExamDraft | null;
+  } | null>(null);
+  const [examCfg, setExamCfg] = useState<ExamConfigState>(() => initExamConfig());
+  const [aiFillOpen, setAiFillOpen] = useState(false);
+  const [printOpen, setPrintOpen] = useState(false);
+  const [exportingJson, setExportingJson] = useState(false);
+  const [exportError, setExportError] = useState("");
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [speedRemaining, setSpeedRemaining] = useState<number | null>(null);
+  const [speedCancelled, setSpeedCancelled] = useState(false);
+  const [speedPaused, setSpeedPaused] = useState(false);
+  const handleOverlayChange = useCallback((open: boolean) => setOverlayOpen(open), []);
   // v0.5.0 统一 AI 助教（bank_question 会话：单题连续追问，支持画导图/关联已学课程）
   const [assistant, setAssistant] = useState<{ scene: AssistantSceneContext; label: string } | null>(null);
   const [assistantClosing, setAssistantClosing] = useState(false);
@@ -191,6 +303,29 @@ export default function BankDrillPage() {
 
   const [replaceModalOpen, setReplaceModalOpen] = useState(false);
 
+  // 标记（收藏/重点/已斩）更新：只同步标记字段，避免把 mark 响应里的答案带进普通模式轮次
+  const handleMarked = (qId: string, updatedQ: BankQuestion) => {
+    setRound((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        questions: prev.questions.map((item) =>
+          item.id === qId
+            ? {
+                ...item,
+                is_favorite: updatedQ.is_favorite,
+                is_key: updatedQ.is_key,
+                is_slain: updatedQ.is_slain,
+                mastered: updatedQ.mastered,
+              }
+            : item,
+        ),
+      };
+    });
+    qc.invalidateQueries({ queryKey: ["banks"] });
+    qc.invalidateQueries({ queryKey: ["bank-wrong", bankId] });
+  };
+
   const handleReplaceSuccess = (updatedBank: Bank) => {
     aiExplainsDirtyRef.current = false;
     aiExplainsDebouncedRef.current = {};
@@ -258,22 +393,70 @@ export default function BankDrillPage() {
     setAiExplains({});
   };
 
+  type StartPayload = { mode: BankRoundMode; size?: number; durationSec?: number };
   const start = useMutation({
-    mutationFn: (mode: "new" | "all" | "random" | "wrong") => api.banks.round(bankId!, mode, size),
-    onSuccess: (r) => {
+    mutationFn: (payload: StartPayload) =>
+      api.banks.round(bankId!, payload.mode, payload.size ?? size),
+    onSuccess: (r, payload) => {
+      setStartError("");
+      qc.invalidateQueries({ queryKey: ["banks"] });
+      if (r.mode === "recite") {
+        setReciteRound(r);
+        return;
+      }
+      if (r.mode === "exam") {
+        // 开始新模考覆盖旧草稿
+        if (bankId) clearExamDraft(bankId);
+        setExamDraft(null);
+        setExamState({
+          round: r,
+          durationSec: payload.durationSec ?? Math.max(60, r.questions.length * 60),
+          shuffle,
+          initialDraft: null,
+        });
+        return;
+      }
       setRound(r);
       setIdx(0);
       setResults({});
-      setStartError("");
       const initialAi: Record<string, string> = {};
       for (const q of r.questions) {
         if (q.ai_explanation) initialAi[q.id] = q.ai_explanation;
       }
       setAiExplains(initialAi);
-      qc.invalidateQueries({ queryKey: ["banks"] });
     },
     onError: (e) => setStartError((e as Error).message),
   });
+
+  // 仪表盘「今日错题一键重刷」直达：/bank/:bankId?mode=today_wrong
+  // 题库加载完成且不在作答/小结/背题/模考态时自动发起一次；清理 URL 用 replace 不新增历史。
+  // ref 记录已消费的 bankId：StrictMode 双跑 / 重渲染不重复请求；bankId 变化自然视为新意图。
+  useEffect(() => {
+    if (!wantsTodayWrong) {
+      todayWrongAutoRef.current = null;
+      return;
+    }
+    if (!bankId || !bank || isLoading) return;
+    if (todayWrongAutoRef.current === bankId) return;
+    todayWrongAutoRef.current = bankId;
+    const next = new URLSearchParams(searchParams.toString());
+    next.delete("mode");
+    setSearchParams(next, { replace: true });
+    if (round || reciteRound || examState || start.isPending) return;
+    start.mutate({ mode: "today_wrong" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    wantsTodayWrong,
+    bankId,
+    bank,
+    isLoading,
+    round,
+    reciteRound,
+    examState,
+    start.isPending,
+    searchParams,
+    setSearchParams,
+  ]);
 
   const onAnswered = (qId: string, r: BankAttemptResult) => {
     setResults((prev) => ({ ...prev, [qId]: r }));
@@ -281,6 +464,7 @@ export default function BankDrillPage() {
       setAiExplains((prev) => ({ ...prev, [qId]: prev[qId] || r.ai_explanation! }));
     }
     qc.invalidateQueries({ queryKey: ["banks"] });
+    qc.invalidateQueries({ queryKey: ["bank-wrong", bankId] });
   };
 
   const questions = round?.questions ?? [];
@@ -291,6 +475,76 @@ export default function BankDrillPage() {
     () => questions.filter((q) => results[q.id] && !results[q.id].passed),
     [questions, results],
   );
+
+  // ---------- 速刷模式倒计时（所有 hooks 必须在早退 return 之前） ----------
+  const speedMode = round?.mode === "speed";
+  const currentAnswered = !!current && !!results[current.id];
+  const speedPausedByOverlay = overlayOpen || !!assistant;
+  useEffect(() => {
+    if (speedMode && current && currentAnswered && speedDelay > 0) {
+      setSpeedRemaining(speedDelay);
+      setSpeedCancelled(false);
+      setSpeedPaused(false);
+    } else {
+      setSpeedRemaining(null);
+      setSpeedCancelled(false);
+      setSpeedPaused(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [speedMode, current?.id, currentAnswered, speedDelay]);
+  useEffect(() => {
+    if (!speedMode || !current || !currentAnswered || speedCancelled) return;
+    if (speedRemaining == null) return;
+    // 打开 AI 解析 / 纠错弹窗 / AI 助教，或手动暂停时不自动跳题
+    if (speedPaused || speedPausedByOverlay) return;
+    if (speedRemaining <= 0) {
+      setSpeedRemaining(null);
+      setIdx((i) => i + 1);
+      return;
+    }
+    const t = setTimeout(() => {
+      setSpeedRemaining((r) => (r == null ? null : r - 1));
+    }, 1000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    speedMode,
+    current?.id,
+    currentAnswered,
+    speedCancelled,
+    speedRemaining,
+    speedPaused,
+    speedPausedByOverlay,
+  ]);
+
+  // ---------- 模考配置校验 ----------
+  const examSizeVal =
+    examCfg.sizeMode === "custom" ? parseInt(examCfg.sizeCustom, 10) : Number(examCfg.sizeMode);
+  const examSizeValid = Number.isFinite(examSizeVal) && examSizeVal >= 1 && examSizeVal <= 500;
+  const examMinutesVal =
+    examCfg.durationMode === "auto"
+      ? 0
+      : examCfg.durationMode === "custom"
+      ? parseInt(examCfg.durationCustom, 10)
+      : Number(examCfg.durationMode);
+  const examMinutesValid =
+    examCfg.durationMode === "auto" ||
+    (Number.isFinite(examMinutesVal) && examMinutesVal >= 1 && examMinutesVal <= 600);
+  const examDurationSecComputed =
+    examMinutesVal > 0 ? examMinutesVal * 60 : Math.max(1, examSizeVal || 50) * 60;
+
+  async function handleExportJson() {
+    if (!bank || exportingJson) return;
+    setExportingJson(true);
+    setExportError("");
+    try {
+      await api.banks.exportJson(bank.id);
+    } catch (e) {
+      setExportError((e as Error).message || "导出失败");
+    } finally {
+      setExportingJson(false);
+    }
+  }
 
   if (isLoading) {
     return (
@@ -310,17 +564,51 @@ export default function BankDrillPage() {
     );
   }
 
+  // ---------- 背题模式（直接看答案与解析，不提交作答） ----------
+  if (reciteRound) {
+    return (
+      <BankReciteView
+        bank={bank}
+        round={reciteRound}
+        shuffle={shuffle}
+        fontSize={drillFontSize}
+        onExit={() => {
+          setReciteRound(null);
+          qc.invalidateQueries({ queryKey: ["banks"] });
+          qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+        }}
+      />
+    );
+  }
+
+  // ---------- 模考模式（整卷倒计时 + 交卷后报告 + 草稿持久化） ----------
+  if (examState) {
+    return (
+      <BankExamView
+        key={`${examState.round.bank_id}:${examState.round.questions[0]?.id ?? ""}:${examState.round.questions.length}:${examState.durationSec}:${examState.initialDraft?.savedAt ?? "new"}`}
+        bank={bank}
+        round={examState.round}
+        durationSec={examState.durationSec}
+        shuffle={examState.shuffle}
+        initialDraft={examState.initialDraft}
+        fontSize={drillFontSize}
+        onExit={() => {
+          setExamState(null);
+          setExamDraft(bank.id ? loadExamDraft(bank.id) : null);
+          qc.invalidateQueries({ queryKey: ["banks"] });
+          qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+        }}
+      />
+    );
+  }
+
   // ---------- 轮末小结（答完最后一题后手动进入，避免跳过判分反馈） ----------
   if (round && idx >= questions.length && questions.length > 0) {
     return (
       <div className="mx-auto max-w-5xl p-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">
-            {round.mode === "wrong"
-              ? "📕 错题重刷 · 小结"
-              : round.mode === "new"
-              ? "🆕 做新题 · 小结"
-              : "🎯 做题模式 · 小结"}
+            {roundModeLabel(round.mode)} · 小结
           </h1>
           <FontSizeControl
             value={drillFontSize}
@@ -348,8 +636,11 @@ export default function BankDrillPage() {
                 question={q}
                 result={results[q.id]}
                 initialAiExplain={aiExplains[q.id] || q.ai_explanation}
+                bankId={bank.id}
+                shuffle={shuffle}
                 onAiExplained={(text) => handleAiExplained(q.id, text)}
                 onQuestionUpdated={handleQuestionUpdated}
+                onMarked={handleMarked}
               />
             ))}
           </div>
@@ -360,12 +651,18 @@ export default function BankDrillPage() {
             onClick={() => {
               // 错题池以最新 stats 为准（本轮答对后池可能已清空，抽卷时的 pool_size 是旧值）
               const wrongLeft = bank.stats?.wrong_count ?? round.wrong_pool_size;
-              start.mutate(round.mode === "wrong" && wrongLeft === 0 ? "random" : round.mode);
+              start.mutate({
+                mode: round.mode === "wrong" && wrongLeft === 0 ? "random" : round.mode,
+              });
             }}
             disabled={start.isPending}
           >
             {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null}
-            {round.mode === "wrong" ? "再刷一轮错题" : "再来一轮"}
+            {round.mode === "wrong"
+              ? "再刷一轮错题"
+              : round.mode === "today_wrong"
+              ? "再刷一轮今日错题"
+              : "再来一轮"}
           </Button>
           <Button variant="secondary" onClick={discardRound}>
             返回模式选择
@@ -395,11 +692,7 @@ export default function BankDrillPage() {
             ← 退出本轮
           </Button>
           <h1 className="min-w-0 flex-1 truncate text-base font-bold text-gray-900 dark:text-gray-100">
-            {round.mode === "wrong"
-              ? "📕 错题重刷"
-              : round.mode === "new"
-              ? "🆕 做新题模式"
-              : "🎯 做题模式"} · {bank.name}
+            {roundModeLabel(round.mode)} · {bank.name}
           </h1>
           <FontSizeControl
             value={drillFontSize}
@@ -426,6 +719,10 @@ export default function BankDrillPage() {
             question={current}
             initialAiExplain={aiExplains[current.id] || current.ai_explanation}
             initialResult={results[current.id] ?? null}
+            bankId={bank.id}
+            shuffle={shuffle}
+            onOverlayOpenChange={handleOverlayChange}
+            onMarked={(updated) => handleMarked(current.id, updated)}
             onRevoked={(qId) => {
               // 撤回后清掉本轮结果：下一题重新锁定，草稿随 results 变化自动落盘
               setResults((prev) => {
@@ -434,6 +731,7 @@ export default function BankDrillPage() {
                 return next;
               });
               qc.invalidateQueries({ queryKey: ["banks"] });
+              qc.invalidateQueries({ queryKey: ["bank-wrong", bankId] });
             }}
             onAiExplained={(text) => handleAiExplained(current.id, text)}
             onAnswered={(r) => onAnswered(current.id, r)}
@@ -448,6 +746,49 @@ export default function BankDrillPage() {
             }}
           />
         </div>
+
+        {/* 速刷模式：答完自动切题倒计时（可暂停/取消；打开 AI 解析/编辑/助教时自动暂停） */}
+        {speedMode && currentAnswered && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-brand-200 bg-brand-50/60 px-3 py-2 text-xs text-brand-800 dark:border-brand-800 dark:bg-brand-950/30 dark:text-brand-300">
+            {speedCancelled ? (
+              <span>⏹ 已取消自动下一题，可点击下方按钮手动继续。</span>
+            ) : speedPausedByOverlay ? (
+              <span>
+                ⏸ 已暂停自动跳题（
+                {assistant ? "AI 助教打开中" : overlayOpen ? "AI 解析/编辑中" : "手动暂停"}），结束后继续倒计时。
+              </span>
+            ) : speedPaused ? (
+              <span>⏸ 已手动暂停：剩余 {speedRemaining ?? 0} 秒。</span>
+            ) : (
+              <span>
+                ⚡ <span className="font-bold tabular-nums">{speedRemaining ?? 0}</span> 秒后自动
+                {idx < questions.length - 1 ? "进入下一题" : "查看小结"}…
+              </span>
+            )}
+            {!speedCancelled && !speedPausedByOverlay && (
+              <button
+                type="button"
+                onClick={() => setSpeedPaused((p) => !p)}
+                className="rounded-md border border-brand-300 bg-white px-2 py-0.5 text-[11px] font-medium text-brand-700 hover:bg-brand-50 dark:border-brand-700 dark:bg-gray-900 dark:text-brand-300"
+              >
+                {speedPaused ? "▶ 继续" : "⏸ 暂停"}
+              </button>
+            )}
+            {!speedCancelled && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSpeedCancelled(true);
+                  setSpeedRemaining(null);
+                }}
+                className="rounded-md border border-gray-300 bg-white px-2 py-0.5 text-[11px] font-medium text-gray-600 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-300"
+              >
+                ✕ 取消自动下一题
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="mt-4 flex justify-end">
           {idx < questions.length - 1 ? (
             <Button disabled={!results[current.id]} onClick={() => setIdx(idx + 1)}>
@@ -528,6 +869,39 @@ export default function BankDrillPage() {
       <h1 className="mt-1 text-2xl font-bold text-gray-900 dark:text-gray-100">🎯 {bank.name}</h1>
       <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">来源：{bank.source_file}</p>
 
+      {/* 题库扩展操作：AI 补答案 / 导出 JSON / 打印存 PDF */}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setAiFillOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-purple-200 bg-purple-50/70 px-2.5 py-1 text-xs font-semibold text-purple-700 transition hover:bg-purple-100 dark:border-purple-800 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/50"
+          title="批量 AI 补全答案与解析（仅补缺 / 全部重写，极简 / 常规解析）"
+        >
+          <span>✨</span>
+          <span>AI 补答案</span>
+        </button>
+        <button
+          type="button"
+          disabled={exportingJson}
+          onClick={() => void handleExportJson()}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-semibold text-gray-700 transition hover:border-brand-500 hover:text-brand-600 disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:text-brand-400"
+          title="导出题库 JSON 文件（含题干、选项、答案、解析、难度）"
+        >
+          <span>📤</span>
+          <span>{exportingJson ? "导出中…" : "导出 JSON"}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setPrintOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-semibold text-gray-700 transition hover:border-brand-500 hover:text-brand-600 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:text-brand-400"
+          title="A4 打印视图，可直接打印或另存为 PDF"
+        >
+          <span>🖨</span>
+          <span>打印 / 存为 PDF</span>
+        </button>
+        {exportError && <ErrorText>导出失败：{exportError}</ErrorText>}
+      </div>
+
       {draft && !draftFinished && (
         <div className="mt-4 rounded-xl border border-brand-200 dark:border-brand-800 bg-brand-50/60 dark:bg-brand-900/20 p-4">
           <div className="flex flex-wrap items-center gap-3">
@@ -541,6 +915,46 @@ export default function BankDrillPage() {
               </p>
             </div>
             <Button onClick={resumeDraft}>继续刷题 →</Button>
+          </div>
+        </div>
+      )}
+
+      {examDraft && (
+        <div className="mt-4 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/20 p-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex-1">
+              <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+                📝 继续上次模考
+              </h2>
+              <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                已答{" "}
+                {Object.values(examDraft.answers).filter((a) => a && a.length > 0).length} /{" "}
+                {examDraft.round.questions.length} 题 · 剩余 {clockText(examDraft.remaining)}
+                {examDraft.remaining <= 0 ? "（时间已到，继续后立即自动交卷）" : ""}
+                ；开始新模考会覆盖它。
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                if (bankId) clearExamDraft(bankId);
+                setExamDraft(null);
+              }}
+            >
+              放弃草稿
+            </Button>
+            <Button
+              onClick={() =>
+                setExamState({
+                  round: examDraft.round,
+                  durationSec: examDraft.durationSec,
+                  shuffle: examDraft.shuffle,
+                  initialDraft: examDraft,
+                })
+              }
+            >
+              继续上次模考 →
+            </Button>
           </div>
         </div>
       )}
@@ -565,7 +979,23 @@ export default function BankDrillPage() {
               />
             </div>
 
-            <div className="mt-6 space-y-3">
+            {/* 选项乱序（按题库持久化） */}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900">
+              <label className="inline-flex cursor-pointer select-none items-center gap-2 text-xs font-medium text-gray-700 dark:text-gray-300">
+                <input
+                  type="checkbox"
+                  checked={shuffle}
+                  onChange={(e) => toggleShuffle(e.target.checked)}
+                  className="rounded text-brand-600 focus:ring-brand-500"
+                />
+                <span>🔀 选项乱序（仅单选 / 多选）</span>
+              </label>
+              <span className="text-[11px] text-gray-400 dark:text-gray-500">
+                仅打乱展示顺序，字母与原选项对应关系不变（提交仍按原字母判分）；判断题不乱序，按题库记住设置。
+              </span>
+            </div>
+
+            <div className="mt-3 space-y-3">
               {/* 做新题模式 */}
               <div className="rounded-xl border border-brand-200/80 dark:border-brand-900/60 bg-brand-50/20 dark:bg-brand-950/20 p-4">
                 <div className="flex flex-wrap items-center gap-3">
@@ -597,7 +1027,7 @@ export default function BankDrillPage() {
                   </Select>
                   <Button
                     disabled={start.isPending || newCount === 0}
-                    onClick={() => start.mutate("new")}
+                    onClick={() => start.mutate({ mode: "new" })}
                   >
                     {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始做新题
                   </Button>
@@ -634,7 +1064,7 @@ export default function BankDrillPage() {
                   <Button
                     variant="secondary"
                     disabled={start.isPending || s.question_count === 0}
-                    onClick={() => start.mutate("all")}
+                    onClick={() => start.mutate({ mode: "all" })}
                   >
                     {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始做题
                   </Button>
@@ -660,9 +1090,231 @@ export default function BankDrillPage() {
                   <Button
                     variant="secondary"
                     disabled={start.isPending || s.wrong_count === 0}
-                    onClick={() => start.mutate("wrong")}
+                    onClick={() => start.mutate({ mode: "wrong" })}
                   >
                     开始重刷
+                  </Button>
+                </div>
+              </div>
+
+              {/* 今日错题（只抽今天做错的题） */}
+              <div className="rounded-xl border border-rose-200 bg-rose-50/30 p-4 dark:border-rose-900/60 dark:bg-rose-950/10">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+                        📅 今日错题
+                      </h2>
+                      <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:bg-rose-900/60 dark:text-rose-300">
+                        只抽今天做错的题
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      仅抽今天做错（最近一次未撤回作答失败或存疑）的题，答对即移出活跃错题池；可以和错题重刷一起清零。
+                    </p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    disabled={start.isPending}
+                    onClick={() => start.mutate({ mode: "today_wrong" })}
+                  >
+                    {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始重刷今日错题
+                  </Button>
+                </div>
+              </div>
+
+              {/* 速刷模式 */}
+              <div className="rounded-xl border border-amber-200 bg-amber-50/30 p-4 dark:border-amber-900/60 dark:bg-amber-950/10">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+                        ⚡ 速刷模式
+                      </h2>
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-900/60 dark:text-amber-300">
+                        全库随机 · 自动切题
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      全库随机抽题，答完一题后按设定倒计时自动进入下一题（1–10 秒可调）；可随时暂停/取消，打开 AI 解析、纠错或 AI 助教时自动暂停，不会在阅读解析时跳题。
+                    </p>
+                  </div>
+                  <Select
+                    value={size}
+                    onChange={(e) => setSize(Number(e.target.value))}
+                    className="!w-28"
+                  >
+                    {SIZES.map((n) => (
+                      <option key={n} value={n}>
+                        每轮 {n} 题
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    value={speedDelay}
+                    onChange={(e) => updateSpeedDelay(Number(e.target.value))}
+                    className="!w-40"
+                    title="答完一题后自动进入下一题的倒计时秒数"
+                  >
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                      <option key={n} value={n}>
+                        答完 {n} 秒后自动下一题
+                      </option>
+                    ))}
+                  </Select>
+                  <Button
+                    variant="secondary"
+                    disabled={start.isPending || s.question_count === 0}
+                    onClick={() => start.mutate({ mode: "speed" })}
+                  >
+                    {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始速刷
+                  </Button>
+                </div>
+              </div>
+
+              {/* 背题模式 */}
+              <div className="rounded-xl border border-sky-200 bg-sky-50/30 p-4 dark:border-sky-900/60 dark:bg-sky-950/10">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+                        📖 背题模式
+                      </h2>
+                      <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:bg-sky-900/60 dark:text-sky-300">
+                        直接看答案 · 不记作答
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      全库随机抽题（单次最多 100 题），进入后直接展示题目、选项、正确答案与解析，不提交作答、不影响统计与错题池；支持上一题 / 下一题逐题浏览。
+                    </p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    disabled={start.isPending || s.question_count === 0}
+                    onClick={() =>
+                      start.mutate({
+                        mode: "recite",
+                        size: Math.min(100, Math.max(1, s.question_count)),
+                      })
+                    }
+                  >
+                    {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始背题
+                    {s.question_count > 0 && (
+                      <span className="text-[11px] font-normal opacity-70">
+                        （{Math.min(100, s.question_count)} 题）
+                      </span>
+                    )}
+                  </Button>
+                </div>
+              </div>
+
+              {/* 模考模式 */}
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/10">
+                <div className="flex flex-wrap items-start gap-3">
+                  <div className="min-w-[220px] flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+                        📝 模考模式
+                      </h2>
+                      <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300">
+                        随机整卷 · 限时交卷
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      从全库随机抽取组成整卷（1–500 题），整卷倒计时，答题卡可自由跳题；交卷二次确认后仅顺序提交已作答题目（未答不提交），生成得分 / 正确率 / 用时 / 按题型统计 / 错题清单并查看每题答案解析。交卷前不显示答案、不提交作答。
+                    </p>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                      <span className="text-gray-500 dark:text-gray-400">题量</span>
+                      <Select
+                        value={examCfg.sizeMode}
+                        onChange={(e) =>
+                          setExamCfg((prev) => ({ ...prev, sizeMode: e.target.value }))
+                        }
+                        className="!w-28 !py-1 text-xs"
+                        aria-label="模考题量"
+                      >
+                        <option value="20">20 题</option>
+                        <option value="50">50 题</option>
+                        <option value="100">100 题</option>
+                        <option value="custom">自定义…</option>
+                      </Select>
+                      {examCfg.sizeMode === "custom" && (
+                        <Input
+                          type="number"
+                          min={1}
+                          max={500}
+                          value={examCfg.sizeCustom}
+                          onChange={(e) =>
+                            setExamCfg((prev) => ({ ...prev, sizeCustom: e.target.value }))
+                          }
+                          className="!w-24 !py-1 text-xs"
+                          aria-label="自定义模考题量（1-500）"
+                          placeholder="1-500"
+                        />
+                      )}
+                      <span className="text-gray-500 dark:text-gray-400">时长</span>
+                      <Select
+                        value={examCfg.durationMode}
+                        onChange={(e) =>
+                          setExamCfg((prev) => ({ ...prev, durationMode: e.target.value }))
+                        }
+                        className="!w-auto !py-1 text-xs"
+                        aria-label="模考时长"
+                      >
+                        <option value="auto">按题量估算（每题 1 分钟）</option>
+                        <option value="30">30 分钟</option>
+                        <option value="60">60 分钟</option>
+                        <option value="90">90 分钟</option>
+                        <option value="120">120 分钟</option>
+                        <option value="custom">自定义…</option>
+                      </Select>
+                      {examCfg.durationMode === "custom" && (
+                        <Input
+                          type="number"
+                          min={1}
+                          max={600}
+                          value={examCfg.durationCustom}
+                          onChange={(e) =>
+                            setExamCfg((prev) => ({ ...prev, durationCustom: e.target.value }))
+                          }
+                          className="!w-24 !py-1 text-xs"
+                          aria-label="自定义模考时长（分钟）"
+                          placeholder="分钟"
+                        />
+                      )}
+                    </div>
+                    <div className="mt-1.5 text-[11px] text-gray-500 dark:text-gray-400">
+                      {!examSizeValid ? (
+                        <span className="text-red-600 dark:text-red-400">题量需为 1–500 的整数</span>
+                      ) : !examMinutesValid ? (
+                        <span className="text-red-600 dark:text-red-400">时长需为 1–600 分钟的整数</span>
+                      ) : (
+                        <>
+                          整卷 {examSizeVal} 题 · 限时 {Math.round(examDurationSecComputed / 60)} 分钟
+                          {s.question_count > 0 && examSizeVal > s.question_count && (
+                            <span className="text-amber-600 dark:text-amber-400">
+                              （题库仅 {s.question_count} 题，将按实际题量出卷）
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    disabled={start.isPending || s.question_count === 0 || !examSizeValid || !examMinutesValid}
+                    onClick={() => {
+                      setExamSize(examSizeVal);
+                      setExamMinutes(examMinutesVal);
+                      start.mutate({
+                        mode: "exam",
+                        size: examSizeVal,
+                        durationSec: examDurationSecComputed,
+                      });
+                    }}
+                  >
+                    {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始模考
                   </Button>
                 </div>
               </div>
@@ -671,6 +1323,14 @@ export default function BankDrillPage() {
           </>
         );
       })()}
+
+      <BankWrongPanel
+        bank={bank}
+        shuffle={shuffle}
+        wrongBusy={start.isPending}
+        onStartWrong={() => start.mutate({ mode: "wrong" })}
+        onStartTodayWrong={() => start.mutate({ mode: "today_wrong" })}
+      />
 
       <BankPromptModal
         open={promptOpen}
@@ -692,6 +1352,13 @@ export default function BankDrillPage() {
         onClose={() => setReplaceModalOpen(false)}
         onSuccess={handleReplaceSuccess}
       />
+      <BankAiFillModal
+        open={aiFillOpen}
+        bankId={bank.id}
+        bankName={bank.name}
+        onClose={() => setAiFillOpen(false)}
+      />
+      {printOpen && <BankPrintView bank={bank} onClose={() => setPrintOpen(false)} />}
       <Toast message={toastMsg} onDone={() => setToastMsg("")} />
     </div>
   );
@@ -720,12 +1387,18 @@ function WrongQuestionItem({
   initialAiExplain,
   onAiExplained,
   onQuestionUpdated,
+  bankId,
+  shuffle,
+  onMarked,
 }: {
   question: BankQuestion;
   result?: BankAttemptResult;
   initialAiExplain?: string;
   onAiExplained?: (text: string) => void;
   onQuestionUpdated?: (updatedQ: BankQuestion, updatedRes?: BankAttemptResult | null) => void;
+  bankId: string;
+  shuffle: boolean;
+  onMarked?: (qId: string, updatedQ: BankQuestion) => void;
 }) {
   const [curQuestion, setCurQuestion] = useState(question);
   const [editModalOpen, setEditModalOpen] = useState(false);
@@ -740,7 +1413,7 @@ function WrongQuestionItem({
   const [aiText, setAiText] = useState(existingExplain);
   const [aiError, setAiError] = useState("");
   const explainAbortRef = useRef<AbortController | null>(null);
-  const opts = visibleOptions(curQuestion);
+  const opts = orderedOptions(curQuestion, bankId, shuffle);
 
   const cardRef = useRef<HTMLDivElement>(null);
 
@@ -865,11 +1538,27 @@ function WrongQuestionItem({
           <span>✏️</span>
           <span>纠错</span>
         </button>
-        <span className="ml-auto">第 {curQuestion.seq} 题</span>
+        <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <BankMarkButtons
+            question={curQuestion}
+            onUpdated={(updated) => {
+              setCurQuestion((prev) => ({
+                ...prev,
+                is_favorite: updated.is_favorite,
+                is_key: updated.is_key,
+                is_slain: updated.is_slain,
+                mastered: updated.mastered,
+              }));
+              onMarked?.(curQuestion.id, updated);
+            }}
+          />
+          <span>第 {curQuestion.seq} 题</span>
+        </span>
       </div>
       <p className="drill-question-title mt-2 leading-relaxed text-gray-900 dark:text-gray-100 font-medium">
         {curQuestion.title}
       </p>
+      <BankQuestionImages images={curQuestion.images} />
 
       {/* 选项 */}
       <div className="mt-2.5 space-y-1.5">

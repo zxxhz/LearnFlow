@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { Modal, Button, Spinner, ErrorText, Badge } from "../../components/ui";
 import { api } from "../../lib/api";
 import type { Bank, BankReplaceAnalyzeOut } from "../../lib/types";
+import { BANK_FILE_ACCEPT, BANK_FILE_SUPPORT_TEXT } from "./bankUtils";
 
 interface Props {
   open: boolean;
@@ -96,7 +97,7 @@ export default function ReplaceBankModal({
         <input
           ref={fileRef}
           type="file"
-          accept=".xls,.xlsx"
+          accept={BANK_FILE_ACCEPT}
           className="hidden"
           onChange={(e) => {
             handleFileSelect(e.target.files?.[0]);
@@ -134,7 +135,7 @@ export default function ReplaceBankModal({
             >
               <span className="text-3xl">📄</span>
               <span className="text-sm font-medium">
-                {file ? `已选文件：${file.name}（点击重新选择）` : "点击选择新版 .xls / .xlsx 题库表格文件"}
+                {file ? `已选文件：${file.name}（点击重新选择）` : `点击选择新版题库文件（${BANK_FILE_SUPPORT_TEXT}）`}
               </span>
               <span className="text-xs text-gray-400 dark:text-gray-500">
                 当前题库共有 {currentCount} 道题目；新表格支持单选、多选与判断题

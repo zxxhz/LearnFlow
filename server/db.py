@@ -28,6 +28,49 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _images_to_column(raw: Any) -> str:
+    """题目 images 字段 → SQLite TEXT 列（JSON 数组字符串）。"""
+    if raw is None:
+        return "[]"
+    if isinstance(raw, (list, dict)):
+        return json.dumps(raw, ensure_ascii=False)
+    s = str(raw).strip()
+    return s or "[]"
+
+
+def _images_to_list(raw: Any) -> list:
+    """SQLite images 列/raw_json → 前端响应数组；损坏按空数组。"""
+    if isinstance(raw, list):
+        return raw
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+_BANK_IMAGE_UPDATE_RE = re.compile(
+    r"^data:image/(?:jpeg|png|webp|gif);base64,.+$", re.IGNORECASE | re.DOTALL
+)
+
+
+def _sanitize_images_update(raw: Any) -> list[str]:
+    """云端改题 images 入参轻量清洗：最多 5 张、单张 ≤ 200 万字符、仅图片 data URL。"""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw[:5]:
+        if (
+            isinstance(item, str)
+            and len(item) <= 2_000_000
+            and _BANK_IMAGE_UPDATE_RE.match(item)
+        ):
+            out.append(item)
+    return out
+
+
 class RelayDatabase:
     """云端数据存储引擎。"""
 
@@ -127,6 +170,11 @@ class RelayDatabase:
                 answer TEXT DEFAULT '',
                 analysis TEXT DEFAULT '',
                 difficulty TEXT DEFAULT '',
+                images TEXT DEFAULT '[]',
+                knowledge_point_id TEXT DEFAULT '',
+                is_favorite INTEGER DEFAULT 0,
+                is_key INTEGER DEFAULT 0,
+                is_slain INTEGER DEFAULT 0,
                 created_at TEXT,
                 raw_json TEXT
             );
@@ -190,6 +238,13 @@ class RelayDatabase:
                 updated_at TEXT NOT NULL
             );
 
+            -- 每用户租户库内的服务端元信息（如桌面端同步来的掌握阈值）；随租户库天然隔离
+            CREATE TABLE IF NOT EXISTS server_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT
+            );
+
             CREATE TABLE IF NOT EXISTS sync_tombstones (
                 object_id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -222,6 +277,22 @@ class RelayDatabase:
             cursor.execute("PRAGMA table_info(bank_attempts)")
             if "is_revoked" not in {row[1] for row in cursor.fetchall()}:
                 cursor.execute("ALTER TABLE bank_attempts ADD COLUMN is_revoked INTEGER DEFAULT 0")
+
+            cursor.execute("PRAGMA table_info(bank_questions)")
+            _bq_cols = {row[1] for row in cursor.fetchall()}
+            for _col in ("is_favorite", "is_key", "is_slain"):
+                if _col not in _bq_cols:
+                    cursor.execute(
+                        f"ALTER TABLE bank_questions ADD COLUMN {_col} INTEGER DEFAULT 0"
+                    )
+            if "images" not in _bq_cols:
+                cursor.execute(
+                    "ALTER TABLE bank_questions ADD COLUMN images TEXT DEFAULT '[]'"
+                )
+            if "knowledge_point_id" not in _bq_cols:
+                cursor.execute(
+                    "ALTER TABLE bank_questions ADD COLUMN knowledge_point_id TEXT DEFAULT ''"
+                )
 
             # v0.5.5 一次性数据修复：撤回历史误触重答流水（marker 门控，幂等）
             self._revoke_misclick_double_submissions(cursor)
@@ -292,6 +363,47 @@ class RelayDatabase:
     async def init_db(self):
         """异步初始化数据库。"""
         await asyncio.to_thread(self.init_db_sync)
+
+    _BANK_MASTERY_THRESHOLD_KEY = "bank_mastery_threshold"
+
+    @staticmethod
+    def _coerce_mastery_threshold(raw: Any) -> int:
+        """掌握阈值统一夹取到 1–5；None/非法值回退默认 2。"""
+        if raw is None or isinstance(raw, bool):
+            return 2
+        try:
+            n = int(str(raw).strip()) if isinstance(raw, str) else int(raw)
+        except (TypeError, ValueError):
+            return 2
+        return max(1, min(5, n))
+
+    def get_bank_mastery_threshold_sync(self) -> int:
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT value FROM server_meta WHERE key = ?",
+                    (self._BANK_MASTERY_THRESHOLD_KEY,),
+                ).fetchone()
+            return self._coerce_mastery_threshold(row[0] if row else None)
+        except sqlite3.Error:
+            return 2
+
+    async def get_bank_mastery_threshold(self) -> int:
+        return await asyncio.to_thread(self.get_bank_mastery_threshold_sync)
+
+    def set_bank_mastery_threshold_sync(self, threshold: Any) -> int:
+        value = self._coerce_mastery_threshold(threshold)
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO server_meta (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (self._BANK_MASTERY_THRESHOLD_KEY, str(value), _now_iso()),
+            )
+            conn.commit()
+        return value
+
+    async def set_bank_mastery_threshold(self, threshold: Any) -> int:
+        return await asyncio.to_thread(self.set_bank_mastery_threshold_sync, threshold)
 
     def save_sync_payload_sync(self, payload: dict[str, Any]) -> dict[str, Any]:
         """批量持久化本地同步上来的数据（事务支持）。"""
@@ -517,8 +629,8 @@ class RelayDatabase:
                 opts_str = json.dumps(opts, ensure_ascii=False) if isinstance(opts, (list, dict)) else str(opts)
                 cursor.execute(
                     """
-                    INSERT INTO bank_questions (id, bank_id, seq, qtype, title, options, answer, analysis, difficulty, created_at, raw_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO bank_questions (id, bank_id, seq, qtype, title, options, answer, analysis, difficulty, images, knowledge_point_id, is_favorite, is_key, is_slain, created_at, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         bank_id = excluded.bank_id,
                         seq = excluded.seq,
@@ -528,6 +640,11 @@ class RelayDatabase:
                         answer = excluded.answer,
                         analysis = excluded.analysis,
                         difficulty = excluded.difficulty,
+                        images = excluded.images,
+                        knowledge_point_id = excluded.knowledge_point_id,
+                        is_favorite = excluded.is_favorite,
+                        is_key = excluded.is_key,
+                        is_slain = excluded.is_slain,
                         raw_json = excluded.raw_json
                     """,
                     (
@@ -540,6 +657,11 @@ class RelayDatabase:
                         q.get("answer", ""),
                         q.get("analysis", ""),
                         q.get("difficulty", ""),
+                        _images_to_column(q.get("images")),
+                        str(q.get("knowledge_point_id") or ""),
+                        1 if q.get("is_favorite") else 0,
+                        1 if q.get("is_key") else 0,
+                        1 if q.get("is_slain") else 0,
                         q.get("created_at", now_str),
                         json.dumps(q, ensure_ascii=False),
                     ),
@@ -865,6 +987,20 @@ class RelayDatabase:
                         )
                         counts["learner_profile"] = 1
 
+            # 桌面端掌握阈值（1–5）：缺省/None 不覆盖云端已有值
+            thr_raw = payload.get("bank_mastery_threshold")
+            if thr_raw is not None and not isinstance(thr_raw, bool):
+                try:
+                    thr_val = max(1, min(5, int(thr_raw)))
+                except (TypeError, ValueError):
+                    thr_val = None
+                if thr_val is not None:
+                    cursor.execute(
+                        "INSERT INTO server_meta (key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        (self._BANK_MASTERY_THRESHOLD_KEY, str(thr_val), now_str),
+                    )
+
             # 更新元信息
             cursor.execute(
                 """
@@ -947,6 +1083,13 @@ class RelayDatabase:
             meta_row = cursor.fetchone()
             last_sync = meta_row[0] if meta_row else None
 
+            cursor.execute(
+                "SELECT value FROM server_meta WHERE key = ?",
+                (self._BANK_MASTERY_THRESHOLD_KEY,),
+            )
+            thr_row = cursor.fetchone()
+            bank_mastery_threshold = self._coerce_mastery_threshold(thr_row[0] if thr_row else None)
+
             # 删除墓碑（v0.5.8 体检 P1）：pull 下发给桌面端，抑制 upsert 快照复活已删条目
             cursor.execute("SELECT object_id, kind, deleted_at FROM sync_tombstones")
             tombstones = [
@@ -966,6 +1109,7 @@ class RelayDatabase:
             "mindmaps": mindmaps,
             "annotations": annotations,
             "learner_profile": profile,
+            "bank_mastery_threshold": bank_mastery_threshold,
             "tombstones": tombstones,
         }
 
@@ -1097,6 +1241,10 @@ class RelayDatabase:
                 "accuracy": 0,
                 "wrong_count": 0,
                 "by_type": {},
+                "mastered_count": 0,
+                "key_count": 0,
+                "favorite_count": 0,
+                "slain_count": 0,
             }
             for bid in bank_ids
         }
@@ -1145,15 +1293,36 @@ class RelayDatabase:
             for r in cursor.fetchall():
                 latest.setdefault(r[0], {})[r[1]] = (int(r[2] or 0), int(r[3] or 0))
 
-            # 3) 题目轻量列（统计分布 + 指纹去重，不拉解析长文本）
+            # 3) 题目轻量列（统计分布 + 指纹去重 + 标记计数，不拉解析长文本）
             cursor.execute(
-                f"SELECT bank_id, id, qtype, title, options, answer FROM bank_questions "
-                f"WHERE bank_id IN ({placeholders})",
+                f"SELECT bank_id, id, qtype, title, options, answer, is_favorite, is_key, is_slain "
+                f"FROM bank_questions WHERE bank_id IN ({placeholders})",
                 bank_ids,
             )
             questions: dict[str, list[tuple]] = {}
             for r in cursor.fetchall():
                 questions.setdefault(r[0], []).append(r[1:])
+
+            # 4) 作答列表（倒序）用于计算掌握度：最近连续阈值次未撤回答对且未标存疑
+            cursor.execute(
+                f"SELECT bank_id, question_id, is_correct, is_doubtful FROM bank_attempts "
+                f"WHERE bank_id IN ({placeholders}) AND is_revoked = 0 "
+                f"ORDER BY created_at DESC, id DESC",
+                bank_ids,
+            )
+            attempt_rows_all: dict[str, list[tuple[str, int]]] = {}
+            for r in cursor.fetchall():
+                attempt_rows_all.setdefault(r[0], []).append(
+                    (r[1], 1 if (int(r[2] or 0) and not int(r[3] or 0)) else 0)
+                )
+
+            # 掌握阈值来自桌面端同步（server_meta），缺省 2，范围 1–5
+            cursor.execute(
+                "SELECT value FROM server_meta WHERE key = ?",
+                (self._BANK_MASTERY_THRESHOLD_KEY,),
+            )
+            _thr_row = cursor.fetchone()
+            mastery_threshold = self._coerce_mastery_threshold(_thr_row[0] if _thr_row else None)
 
         for bid in bank_ids:
             qs = questions.get(bid, [])
@@ -1165,13 +1334,33 @@ class RelayDatabase:
 
             by_type: dict[str, dict[str, int]] = {}
             fp_by_id: dict[str, tuple] = {}
-            for qid, qtype, title, options, answer in qs:
+            key_count = favorite_count = slain_count = 0
+            for qid, qtype, title, options, answer, is_fav, is_key, is_slain in qs:
                 entry = by_type.setdefault(qtype, {"total": 0, "wrong": 0})
                 entry["total"] += 1
                 last = lat.get(qid)
                 if last and (last[0] == 0 or last[1] == 1):
                     entry["wrong"] += 1
                 fp_by_id[qid] = _dedup_key(qtype, title, options, answer)
+                favorite_count += 1 if is_fav else 0
+                key_count += 1 if is_key else 0
+                slain_count += 1 if is_slain else 0
+
+            # 掌握度（按用户同步阈值，默认 2）：最近连续未撤回答对且未标存疑
+            mastered_ids: set[str] = set()
+            streak: dict[str, int] = {}
+            broken: set[str] = set()
+            for qid_a, ok_a in attempt_rows_all.get(bid, []):
+                if qid_a in mastered_ids or qid_a in broken:
+                    continue
+                if ok_a:
+                    n = streak.get(qid_a, 0) + 1
+                    streak[qid_a] = n
+                    if n >= mastery_threshold:
+                        mastered_ids.add(qid_a)
+                else:
+                    broken.add(qid_a)
+            mastered_count = sum(1 for q in qs if q[0] in mastered_ids)
 
             # new_count：指纹去重后从未作答的题数（重复题算 1 道，与桌面端口径一致）
             new_count = question_count
@@ -1189,6 +1378,10 @@ class RelayDatabase:
                 "accuracy": round(correct_attempts.get(bid, 0) / ta * 100, 1) if ta else 0,
                 "wrong_count": wrong_count,
                 "by_type": by_type,
+                "mastered_count": mastered_count,
+                "key_count": key_count,
+                "favorite_count": favorite_count,
+                "slain_count": slain_count,
             }
         return out
 
@@ -1211,6 +1404,10 @@ class RelayDatabase:
                 "accuracy": 0,
                 "wrong_count": 0,
                 "by_type": {},
+                "mastered_count": 0,
+                "key_count": 0,
+                "favorite_count": 0,
+                "slain_count": 0,
             }
         return rows
 
@@ -1252,7 +1449,8 @@ class RelayDatabase:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT id, bank_id, seq, qtype, title, options, answer, analysis, difficulty, created_at, raw_json
+                SELECT id, bank_id, seq, qtype, title, options, answer, analysis, difficulty,
+                       images, knowledge_point_id, is_favorite, is_key, is_slain, created_at, raw_json
                 FROM bank_questions WHERE bank_id = ? ORDER BY seq ASC
             """, (bank_id,))
             rows = cursor.fetchall()
@@ -1265,8 +1463,27 @@ class RelayDatabase:
                         for k in ("answer_raw", "explanation", "ai_explanation"):
                             if k in raw_d and not d.get(k):
                                 d[k] = raw_d[k]
+                        # v0.6.0 题目标记与配图：raw_json 为准，列值兜底
+                        for k in ("is_favorite", "is_key", "is_slain"):
+                            if k in raw_d:
+                                d[k] = bool(raw_d[k])
+                            else:
+                                d[k] = bool(d.get(k, False))
+                        if "images" in raw_d:
+                            d["images"] = raw_d["images"]
+                        if "knowledge_point_id" in raw_d:
+                            d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
+                        elif not d.get("knowledge_point_id"):
+                            d["knowledge_point_id"] = ""
                     except Exception:
                         pass
+                else:
+                    for k in ("is_favorite", "is_key", "is_slain"):
+                        d[k] = bool(d.get(k, False))
+                    if not d.get("knowledge_point_id"):
+                        d["knowledge_point_id"] = ""
+                d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
+                d["images"] = _images_to_list(d.get("images"))
                 if not d.get("explanation") and d.get("analysis"):
                     d["explanation"] = d["analysis"]
                 try:
@@ -1293,8 +1510,19 @@ class RelayDatabase:
                     for k in ("answer_raw", "explanation", "ai_explanation"):
                         if k in raw_d and not d.get(k):
                             d[k] = raw_d[k]
+                    for k in ("is_favorite", "is_key", "is_slain"):
+                        if k in raw_d:
+                            d[k] = bool(raw_d[k])
+                        else:
+                            d[k] = bool(d.get(k, False))
+                    if "images" in raw_d:
+                        d["images"] = raw_d["images"]
+                    if "knowledge_point_id" in raw_d:
+                        d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
                 except Exception:
                     pass
+            d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
+            d["images"] = _images_to_list(d.get("images"))
             if not d.get("explanation") and d.get("analysis"):
                 d["explanation"] = d["analysis"]
             try:
@@ -1389,8 +1617,14 @@ class RelayDatabase:
                         for k in ("answer_raw", "explanation", "ai_explanation"):
                             if k in raw_d and not d.get(k):
                                 d[k] = raw_d[k]
+                        if "images" in raw_d:
+                            d["images"] = raw_d["images"]
+                        if "knowledge_point_id" in raw_d:
+                            d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
                     except Exception:
                         pass
+                d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
+                d["images"] = _images_to_list(d.get("images"))
                 if not d.get("explanation") and d.get("analysis"):
                     d["explanation"] = d["analysis"]
                 try:
@@ -1612,7 +1846,7 @@ class RelayDatabase:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                SELECT id, bank_id, seq, qtype, title, options, answer, analysis, difficulty, created_at, raw_json
+                SELECT id, bank_id, seq, qtype, title, options, answer, analysis, difficulty, images, knowledge_point_id, created_at, raw_json
                 FROM bank_questions WHERE bank_id = ? ORDER BY seq ASC
                 """,
                 (bank_id,),
@@ -1627,8 +1861,14 @@ class RelayDatabase:
                         for k in ("answer_raw", "explanation", "ai_explanation"):
                             if k in raw_d and not d.get(k):
                                 d[k] = raw_d[k]
+                        if "images" in raw_d:
+                            d["images"] = raw_d["images"]
+                        if "knowledge_point_id" in raw_d:
+                            d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
                     except Exception:
                         pass
+                d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
+                d["images"] = _images_to_list(d.get("images"))
                 if not d.get("explanation") and d.get("analysis"):
                     d["explanation"] = d["analysis"]
                 try:
@@ -1640,16 +1880,16 @@ class RelayDatabase:
             # 查询每题最近一次作答状态（rn = 1）
             cursor.execute(
                 """
-                SELECT question_id, is_correct, is_doubtful
+                SELECT question_id, is_correct, is_doubtful, created_at
                 FROM (
-                    SELECT question_id, is_correct, is_doubtful,
+                    SELECT question_id, is_correct, is_doubtful, created_at,
                            ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn
                     FROM bank_attempts WHERE bank_id = ? AND is_revoked = 0
                 ) WHERE rn = 1
                 """,
                 (bank_id,),
             )
-            latest = {r[0]: (int(r[1] or 0), int(r[2] or 0)) for r in cursor.fetchall()}
+            latest = {r[0]: (int(r[1] or 0), int(r[2] or 0), r[3]) for r in cursor.fetchall()}
 
         def _dedup_key(q: dict) -> tuple:
             norm_title = " ".join((q.get("title") or "").split())
@@ -1663,6 +1903,23 @@ class RelayDatabase:
                 q for q in all_questions
                 if latest.get(q["id"]) and (latest[q["id"]][0] == 0 or latest[q["id"]][1] == 1)
             ]
+        elif mode == "today_wrong":
+            # 今日错题：最近一次未撤回作答发生在本地今天且失败 / 存疑（与桌面端口径一致）
+            today_local = datetime.now().astimezone().date()
+            candidates = []
+            for q in all_questions:
+                info = latest.get(q["id"])
+                if not info or not (info[0] == 0 or info[1] == 1):
+                    continue
+                try:
+                    ts = str(info[2] or "").replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(ts)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt.astimezone().date() == today_local:
+                        candidates.append(q)
+                except (TypeError, ValueError):
+                    continue
         elif mode == "new":
             attempted_ids = set(latest.keys())
             attempted_keys = {_dedup_key(q) for q in all_questions if q["id"] in attempted_ids}
@@ -1703,6 +1960,8 @@ class RelayDatabase:
                 "title": q.get("title", ""),
                 "options": q.get("options", []),
                 "difficulty": q.get("difficulty", ""),
+                "images": q.get("images", []),
+                "knowledge_point_id": q.get("knowledge_point_id", ""),
                 "ai_explanation": ai_exp,
             })
 
@@ -1877,14 +2136,21 @@ class RelayDatabase:
                 q["difficulty"] = str(difficulty).strip()
                 raw_d["difficulty"] = q["difficulty"]
 
+            if updates.get("images") is not None:
+                images_list = _sanitize_images_update(updates.get("images"))
+                q["images"] = json.dumps(images_list, ensure_ascii=False)
+                raw_d["images"] = images_list
+
             if content_changed:
                 q["ai_explanation"] = ""
                 raw_d["ai_explanation"] = ""
 
+            raw_json_str = json.dumps(raw_d, ensure_ascii=False)
+            q["raw_json"] = raw_json_str
             cursor.execute(
                 """
                 UPDATE bank_questions
-                SET title = ?, options = ?, answer = ?, analysis = ?, difficulty = ?, raw_json = ?
+                SET title = ?, options = ?, answer = ?, analysis = ?, difficulty = ?, images = ?, raw_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -1893,7 +2159,8 @@ class RelayDatabase:
                     q["answer"],
                     q.get("analysis", ""),
                     q.get("difficulty", ""),
-                    json.dumps(raw_d, ensure_ascii=False),
+                    _images_to_column(q.get("images")),
+                    raw_json_str,
                     question_id,
                 ),
             )
@@ -1958,6 +2225,14 @@ class RelayDatabase:
                 q_out["options"] = json.loads(q_out["options"]) if isinstance(q_out["options"], str) else q_out["options"]
             except Exception:
                 pass
+            if q_out.get("raw_json"):
+                try:
+                    raw_o = json.loads(q_out["raw_json"])
+                    if "images" in raw_o:
+                        q_out["images"] = raw_o["images"]
+                except Exception:
+                    pass
+            q_out["images"] = _images_to_list(q_out.get("images"))
             return {
                 "question": q_out,
                 "recalibrated_result": recalibrated_attempt,
@@ -2029,7 +2304,6 @@ class RelayDatabase:
 
     async def record_study_ping(self, seconds: int) -> None:
         await asyncio.to_thread(self.record_study_ping_sync, seconds)
-
 
     # ==========================
     # 每用户私有设置与 AI 用量（位于租户库）

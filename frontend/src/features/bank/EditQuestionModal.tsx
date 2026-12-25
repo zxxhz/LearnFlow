@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { ChangeEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Modal, Button, Textarea, Input, Select, Spinner, ErrorText, Badge, ModalCancelButton } from "../../components/ui";
 import { api } from "../../lib/api";
 import type { BankQuestion, BankQuestionUpdateIn, BankQuestionUpdateOut, BankWrongQuestion } from "../../lib/types";
@@ -19,6 +21,8 @@ const TYPE_NAME: Record<string, string> = {
   judge: "判断题",
 };
 
+const MAX_QUESTION_IMAGES = 5;
+
 export default function EditQuestionModal({
   open,
   question,
@@ -34,9 +38,22 @@ export default function EditQuestionModal({
   const [answer, setAnswer] = useState<string>("A");
   const [explanation, setExplanation] = useState("");
   const [difficulty, setDifficulty] = useState(question.difficulty || "普通");
+  const [images, setImages] = useState<string[]>([]);
+  const [imagesUploading, setImagesUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [recalibrate, setRecalibrate] = useState(true);
   const [answerTouched, setAnswerTouched] = useState(false);
   const [explanationTouched, setExplanationTouched] = useState(false);
+  const [kpId, setKpId] = useState(question.knowledge_point_id ?? "");
+
+  const qc = useQueryClient();
+  const targetsQuery = useQuery({
+    queryKey: ["bank-knowledge-targets"],
+    queryFn: api.banks.knowledgeTargets,
+    staleTime: 60_000,
+    enabled: open,
+  });
+  const knowledgeTargets = targetsQuery.data ?? [];
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -58,6 +75,8 @@ export default function EditQuestionModal({
     if (!open) return;
     setTitle(question.title);
     setDifficulty(question.difficulty || "普通");
+    setImages(Array.isArray(question.images) ? [...question.images] : []);
+    setImagesUploading(false);
 
     // 解析当前选项：选择题直接用原始 8 槽位数组并裁掉尾部空槽——
     // 保留内部空槽的占位，保证字母位置与原题一致（用 visibleOptions 压缩回填会使含空槽题错位）
@@ -72,6 +91,7 @@ export default function EditQuestionModal({
     const curExp = initialExplanation !== undefined ? initialExplanation : (question as BankWrongQuestion).explanation || "";
     setExplanation(curExp);
     setExplanationTouched(false);
+    setKpId(question.knowledge_point_id ?? "");
 
     setErrorMsg("");
   }, [open, question, initialCorrectAnswer, initialExplanation]);
@@ -87,6 +107,51 @@ export default function EditQuestionModal({
   const handleAddOption = () => {
     if (options.length >= 8) return;
     setOptions((prev) => [...prev, ""]);
+  };
+
+  const handlePickImages = () => {
+    if (images.length >= MAX_QUESTION_IMAGES) {
+      setErrorMsg(`题目配图最多 ${MAX_QUESTION_IMAGES} 张`);
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleFilesSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const pickedAll = Array.from(e.target.files ?? []);
+    e.target.value = ""; // 允许重复选择同一文件
+    if (pickedAll.length === 0) return;
+    const remaining = MAX_QUESTION_IMAGES - images.length;
+    if (remaining <= 0) {
+      setErrorMsg(`题目配图最多 ${MAX_QUESTION_IMAGES} 张，请先移除已有配图`);
+      return;
+    }
+    const picked = pickedAll.slice(0, remaining);
+    if (pickedAll.length > remaining) {
+      setErrorMsg(`最多 ${MAX_QUESTION_IMAGES} 张配图，本次仅上传前 ${remaining} 张`);
+    } else {
+      setErrorMsg("");
+    }
+    setImagesUploading(true);
+    try {
+      const res = await api.banks.compressImages(picked);
+      const added = (res.images ?? []).filter(
+        (src) => typeof src === "string" && src.startsWith("data:image/"),
+      );
+      setImages((prev) =>
+        [...prev, ...added]
+          .filter((src) => typeof src === "string" && src.startsWith("data:image/"))
+          .slice(0, MAX_QUESTION_IMAGES),
+      );
+    } catch (err) {
+      setErrorMsg((err as Error).message || "配图上传失败，请重试");
+    } finally {
+      setImagesUploading(false);
+    }
+  };
+
+  const handleRemoveImage = (idx: number) => {
+    setImages((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleRemoveOption = (idx: number) => {
@@ -172,12 +237,28 @@ export default function EditQuestionModal({
       ...(hasInitialAnswer || answerTouched ? { answer } : {}),
       ...(hasInitialExplanation || explanationTouched ? { explanation: explanation.trim() } : {}),
       difficulty,
+      images,
       recalibrate_attempts: recalibrate,
     };
 
     setIsSubmitting(true);
     try {
-      const res = await api.banks.updateQuestion(question.id, body);
+      const initialKpId = question.knowledge_point_id ?? "";
+      let res = await api.banks.updateQuestion(question.id, body);
+      if (kpId !== initialKpId) {
+        try {
+          const kpRes = await api.banks.setKnowledgePoint(question.id, kpId);
+          res = { ...res, question: kpRes.question };
+        } catch (kpErr) {
+          // 题目内容已保存但知识点关联失败：保留弹窗允许重试（避免父级旧对象覆盖）
+          setErrorMsg(`题目内容已保存，但知识点关联失败：${(kpErr as Error).message}`);
+          return;
+        }
+        qc.invalidateQueries({ queryKey: ["bank-wrong"] });
+        qc.invalidateQueries({ queryKey: ["banks"] });
+        qc.invalidateQueries({ queryKey: ["bank-knowledge-report"] });
+        qc.invalidateQueries({ queryKey: ["dashboard"] });
+      }
       onSuccess(res);
       onClose();
     } catch (e) {
@@ -204,7 +285,9 @@ export default function EditQuestionModal({
         return (
           title !== question.title ||
           difficulty !== (question.difficulty || "普通") ||
+          kpId !== (question.knowledge_point_id ?? "") ||
           JSON.stringify(options) !== JSON.stringify(getInitialOptions()) ||
+          JSON.stringify(images) !== JSON.stringify(question.images ?? []) ||
           ((hasInitialExplanation || explanationTouched) && explanation.trim() !== initExp.trim()) ||
           ((hasInitialAnswer || answerTouched) && answer.trim().toUpperCase() !== initAns)
         );
@@ -267,6 +350,68 @@ export default function EditQuestionModal({
             className="text-xs"
             placeholder="题目题干文本…"
           />
+        </div>
+
+        {/* 题干配图管理（v0.6.0） */}
+        <div>
+          <div className="mb-1 flex items-center justify-between">
+            <label className="block font-medium text-gray-700 dark:text-gray-300">
+              题干配图 <span className="font-normal text-gray-400">（选填，最多 {MAX_QUESTION_IMAGES} 张）</span>
+            </label>
+            <span className="text-[11px] text-gray-400 dark:text-gray-500">
+              {images.length} / {MAX_QUESTION_IMAGES}
+            </span>
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => void handleFilesSelected(e)}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            {images.map((src, idx) => (
+              <div key={idx} className="relative">
+                <img
+                  src={src}
+                  alt={`题干配图 ${idx + 1}`}
+                  className="h-24 max-w-[180px] rounded-lg border border-gray-200 bg-white object-contain dark:border-gray-700 dark:bg-gray-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleRemoveImage(idx)}
+                  title="移除配图"
+                  className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-[10px] text-white shadow-sm hover:bg-red-600"
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+            {images.length < MAX_QUESTION_IMAGES && (
+              <button
+                type="button"
+                onClick={handlePickImages}
+                disabled={imagesUploading}
+                className="flex h-24 w-28 flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-gray-300 text-[11px] text-gray-500 transition hover:border-brand-400 hover:text-brand-600 disabled:opacity-50 dark:border-gray-600 dark:text-gray-400 dark:hover:border-brand-400 dark:hover:text-brand-400"
+              >
+                {imagesUploading ? (
+                  <>
+                    <Spinner className="h-4 w-4" />
+                    <span>压缩中…</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-lg leading-none">＋</span>
+                    <span>上传配图</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+          <p className="mt-1 text-[11px] text-gray-400 dark:text-gray-500">
+            支持 JPG / PNG / WebP / GIF，单张不超过 5MB，自动压缩到 1600px 内保存为图片数据。
+          </p>
         </div>
 
         {/* 选项与正确答案设定 */}
@@ -384,6 +529,36 @@ export default function EditQuestionModal({
             placeholder="修改或补充此题的解析说明…"
             className="text-xs"
           />
+        </div>
+
+        {/* 关联知识点（可选，供错题薄弱点报告与仪表盘掌握度回写） */}
+        <div>
+          <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1">
+            关联知识点 <span className="font-normal text-gray-400">（选填，用于错题薄弱点与仪表盘掌握度统计）</span>
+          </label>
+          <Select
+            value={kpId}
+            disabled={targetsQuery.isLoading}
+            onChange={(e) => setKpId(e.target.value)}
+            className="text-xs"
+          >
+            <option value="">未关联</option>
+            {kpId && !knowledgeTargets.some((t) => t.id === kpId) && (
+              <option value={kpId}>
+                {targetsQuery.isLoading ? "加载中…" : "（知识点已删除）"}
+              </option>
+            )}
+            {knowledgeTargets.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.title}（{t.course_title} / {t.document_title}）
+              </option>
+            ))}
+          </Select>
+          {targetsQuery.error && (
+            <p className="mt-1 text-[11px] text-red-500">
+              知识点列表加载失败：{(targetsQuery.error as Error).message}
+            </p>
+          )}
         </div>
 
         {/* 自动重判勾选框 */}

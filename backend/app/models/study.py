@@ -24,6 +24,8 @@ class LLMUsage(UUIDPk, CreatedAt, Base):
     model: Mapped[str] = mapped_column(String(100), default="")
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    # 本次 prompt_tokens 中被供应商命中缓存的 token 数（prompt_tokens 的子集，不是额外 token）
+    cache_hit_tokens: Mapped[int] = mapped_column(Integer, default=0)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
 
 

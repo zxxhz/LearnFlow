@@ -16,6 +16,8 @@ DEFAULT_PREFERENCES = {
     "adhd_mode": "off",
     "course_font_size": 16,
     "drill_font_size": 15,
+    # 题库掌握阈值：连续未撤回答对 N 次自动进入已掌握（1-5）
+    "bank_mastery_threshold": 2,
 }
 
 

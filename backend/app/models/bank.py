@@ -1,7 +1,7 @@
 """题库刷题（独立模块，不进课程体系）：题库 / 题目 / 作答流水。
 
-题目来源为 15 列布局的 .xls/.xlsx（题型/题干/选项A-H/正确答案/…/解析/难度），
-解析见 services/bank.py。错题池不维护状态机：由作答流水的「每题最近一次结果」派生。
+题目来源支持 15 列布局的 .xls/.xlsx 及 .csv/.json/.md/.txt/.pdf（解析见 services/bank.py）。
+错题池不维护状态机：由作答流水的「每题最近一次结果」派生；掌握度由最近连续通过次数派生。
 """
 from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -44,6 +44,14 @@ class BankQuestion(UUIDPk, UserIdMixin, CreatedAt, Base):
     difficulty: Mapped[str] = mapped_column(String(20), default="")
     explanation: Mapped[str] = mapped_column(Text, default="")
     ai_explanation: Mapped[str] = mapped_column(Text, default="")
+    # 题干配图（v0.6.0 题库扩展）：JSON 数组，元素为 data:image/(jpeg|png|webp|gif);base64,... data URL
+    images: Mapped[str] = mapped_column(Text, default="[]")
+    # 错题关联知识点（v0.6.x）：普通字符串列，不加外键（避免课程/文档删除与跨端同步 FK 失败）
+    knowledge_point_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    # 题目标记（v0.6.0 题库扩展）：收藏 / 重点 / 已斩
+    is_favorite: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_key: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_slain: Mapped[bool] = mapped_column(Boolean, default=False)
     # 字段级新者胜时间戳（v0.5.8 体检 P1）："" 视为最旧（历史遗留行）；任何字段
     # 变更路径必须刷新，pull 合并据此决定「云端值」是否覆盖「本地值」
     updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso)

@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { Modal, Button, Textarea, Input, Select, Spinner, ErrorText, Badge, ModalCancelButton } from "../../components/ui";
 import { api } from "../../lib/api";
 import type { BankAnalysis, ParsedTextQuestionItem } from "../../lib/types";
+import { BANK_FILE_ACCEPT, BANK_FILE_SUPPORT_TEXT } from "./bankUtils";
 
 interface Props {
   open: boolean;
@@ -338,7 +339,7 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
             <input
               ref={fileRef}
               type="file"
-              accept=".xls,.xlsx"
+              accept={BANK_FILE_ACCEPT}
               className="hidden"
               onChange={(e) => {
                 handleFileSelect(e.target.files?.[0]);
@@ -353,7 +354,7 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
                 className="flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-gray-300 dark:border-gray-600 py-12 text-gray-500 dark:text-gray-400 hover:border-brand-400 hover:text-brand-600 dark:hover:text-brand-400 transition bg-gray-50/40 dark:bg-gray-800/20"
               >
                 <span className="text-3xl">📄</span>
-                <span className="text-sm font-medium">点击选择 .xls / .xlsx 题库文件追加到当前题库</span>
+                <span className="text-sm font-medium">点击选择题库文件追加到当前题库（{BANK_FILE_SUPPORT_TEXT}）</span>
                 <span className="text-xs text-gray-400 dark:text-gray-500">
                   标准列布局：题型 / 题干 / 选项A-H / 正确答案 / … / 解析 / 难度
                 </span>

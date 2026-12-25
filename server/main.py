@@ -500,6 +500,8 @@ async def draw_bank_round(bank_id: str, body: BankRoundRequest):
     if not questions:
         if body.mode == "wrong":
             detail = f"错题池为空（共 {bank.get('question_count', 0)} 题）"
+        elif body.mode == "today_wrong":
+            detail = "今日错题为空，去刷题或重刷历史错题吧"
         elif body.mode == "new":
             detail = f"新题已全部刷完（题库共 {bank.get('question_count', 0)} 题均已作答过，可选择【做题模式】综合复习）"
         else:

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from server.auth import require_token
 from server.config import settings
@@ -33,6 +33,17 @@ logger = logging.getLogger("server.api_sync")
 router = APIRouter(prefix="/api/relay", tags=["relay"])
 
 
+def _clamp_mastery_threshold(value: Any) -> Optional[int]:
+    """掌握阈值 1–5 夹取；None/非法值返回 None（缺省不覆盖云端已有值）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(1, min(5, n))
+
+
 class SyncPushPayload(BaseModel):
     courses: Optional[list[dict[str, Any]]] = None
     documents: Optional[list[dict[str, Any]]] = None
@@ -47,7 +58,14 @@ class SyncPushPayload(BaseModel):
     mindmaps: Optional[list[dict[str, Any]]] = None
     annotations: Optional[list[dict[str, Any]]] = None
     learner_profile: Optional[dict[str, Any]] = None
+    # 桌面端掌握阈值偏好（1–5）；缺省/非法不覆盖云端值
+    bank_mastery_threshold: Optional[int] = Field(default=None, ge=1, le=5)
     synced_at: Optional[str] = None
+
+    @field_validator("bank_mastery_threshold", mode="before")
+    @classmethod
+    def _clamp_threshold(cls, v):
+        return _clamp_mastery_threshold(v)
 
     class Config:
         extra = "allow"
@@ -98,6 +116,13 @@ async def sync_push(
 ):
     """接收本地客户端上传的结构化数据，批量保存至云端 SQLite。"""
     payload = await _read_sync_body(request)
+    # 新字段只有单标量：在入口处校验/夹取，避免异常值或缺失覆盖云端已有阈值
+    if "bank_mastery_threshold" in payload:
+        clamped = _clamp_mastery_threshold(payload.get("bank_mastery_threshold"))
+        if clamped is None:
+            payload.pop("bank_mastery_threshold", None)
+        else:
+            payload["bank_mastery_threshold"] = clamped
     try:
         result = await relay_db.save_sync_payload(payload)
         return {

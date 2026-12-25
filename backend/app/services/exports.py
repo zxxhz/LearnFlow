@@ -139,3 +139,170 @@ async def course_html(db: AsyncSession, course: Course) -> str:
         lambda m: escaped_title if m.group(1) == "TITLE" else body,
         _HTML_TMPL,
     )
+
+
+# ---------------- 题库导出（v0.6.0：JSON / 独立可打印 HTML） ----------------
+
+_BANK_QTYPE_LABELS = {"single": "单选题", "multi": "多选题", "judge": "判断题"}
+
+
+def _bank_question_option_list(options_json: str) -> list[str]:
+    import json as _json
+
+    try:
+        parsed = _json.loads(options_json) if options_json else []
+    except Exception:  # noqa: BLE001
+        parsed = []
+    if not isinstance(parsed, list):
+        return []
+    return [str(x) for x in parsed]
+
+
+def _bank_question_image_list(images):  # noqa: ANN001
+    """题干配图 data URL 数组；仅接受 data:image/，解析失败按空数组。"""
+    from app.services.bank import parse_question_images
+
+    return [u for u in parse_question_images(images) if u.startswith("data:image/")]
+
+
+def build_bank_export_payload(bank, questions) -> dict:
+    """导出 JSON 结构：{name, source_file, exported_at, questions:[...]}。"""
+    from app.models.base import utcnow_iso
+
+    items = []
+    for q in questions:
+        items.append(
+            {
+                "qtype": q.qtype,
+                "title": q.title,
+                "options": _bank_question_option_list(q.options),
+                "answer": q.answer or "",
+                "answer_raw": q.answer_raw or "",
+                "explanation": q.explanation or "",
+                "difficulty": q.difficulty or "",
+                "images": _bank_question_image_list(getattr(q, "images", "[]")),
+                "knowledge_point_id": getattr(q, "knowledge_point_id", "") or "",
+            }
+        )
+    return {
+        "name": bank.name,
+        "source_file": bank.source_file,
+        "exported_at": utcnow_iso(),
+        "questions": items,
+    }
+
+
+def render_bank_export_html(bank, questions) -> str:
+    """独立可打印 A4 HTML：内联 CSS、无外部 CDN、包含题干/选项/答案/解析。"""
+    esc = html_mod.escape
+    parts: list[str] = []
+    for idx, q in enumerate(questions, 1):
+        type_label = _BANK_QTYPE_LABELS.get(q.qtype, q.qtype)
+        options = _bank_question_option_list(q.options)
+        opts_html = ""
+        if q.qtype != "judge":
+            opt_lines = [
+                f'<div class="opt"><span class="opt-letter">{chr(65 + i)}.</span> {esc(str(opt))}</div>'
+                for i, opt in enumerate(options[:8])
+                if str(opt).strip()
+            ]
+            if opt_lines:
+                opts_html = f'<div class="options">{"".join(opt_lines)}</div>'
+        if q.answer:
+            answer_text = q.answer_raw or (
+                ("正确" if q.answer == "A" else "错误")
+                if q.qtype == "judge"
+                else q.answer.replace(",", "、")
+            )
+        else:
+            answer_text = "（待补全）"
+        explanation_html = (
+            f'<div class="explanation">{esc(q.explanation).replace(chr(10), "<br>")}</div>'
+            if (q.explanation or "").strip()
+            else '<div class="explanation muted">（暂无解析）</div>'
+        )
+        title_html = esc(q.title).replace("\n", "<br>")
+        images_html = ""
+        q_images = _bank_question_image_list(getattr(q, "images", "[]"))
+        if q_images:
+            imgs = "".join(
+                f'<img src="{esc(u)}" alt="题干配图" style="max-width:100%">' for u in q_images
+            )
+            images_html = f'<div class="q-images">{imgs}</div>'
+        diff_html = (
+            f'<span class="tag">难度：{esc(q.difficulty)}</span>' if (q.difficulty or "").strip() else ""
+        )
+        ans_extra = (
+            f'<span class="answer-raw">（字母：{esc(q.answer)}）</span>'
+            if q.qtype == "judge"
+            else ""
+        )
+        parts.append(
+            '<section class="question">'
+            f'<div class="q-head"><span class="q-no">第 {idx} 题</span>'
+            f'<span class="tag">{esc(type_label)}</span>{diff_html}</div>'
+            f'<div class="title">{title_html}</div>'
+            f"{images_html}"
+            f"{opts_html}"
+            f'<div class="answer"><span class="label">答案：</span>{esc(answer_text)}{ans_extra}</div>'
+            f'<div class="exp-label">解析</div>{explanation_html}'
+            "</section>"
+        )
+    body = "\n".join(parts)
+    name = esc(bank.name or "题库")
+    source = esc(bank.source_file or "")
+    from app.models.base import utcnow_iso
+
+    exported_at = esc(utcnow_iso())
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name} - 题库导出</title>
+<style>
+  @page {{ size: A4; margin: 14mm 12mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 24px; background: #f5f6f8; color: #1f2328;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    font-size: 14px; line-height: 1.65; }}
+  .sheet {{ max-width: 820px; margin: 0 auto; background: #fff; padding: 32px 36px;
+    border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }}
+  header {{ border-bottom: 2px solid #d0d7de; padding-bottom: 14px; margin-bottom: 18px; }}
+  h1 {{ margin: 0 0 6px; font-size: 22px; }}
+  .meta {{ color: #656d76; font-size: 12px; }}
+  .question {{ border: 1px solid #d0d7de; border-radius: 6px; padding: 14px 16px;
+    margin: 0 0 14px; page-break-inside: avoid; break-inside: avoid; }}
+  .q-head {{ display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }}
+  .q-no {{ font-weight: 600; }}
+  .tag {{ font-size: 12px; background: #eef2f7; color: #3b4652; border-radius: 4px; padding: 1px 6px; }}
+  .title {{ white-space: normal; word-break: break-word; margin-bottom: 8px; }}
+  .q-images {{ margin: 6px 0 8px; display: flex; flex-direction: column; gap: 6px; }}
+  .q-images img {{ max-width: 100%; height: auto; border-radius: 4px; border: 1px solid #d0d7de; }}
+  .options {{ margin: 4px 0 8px 4px; }}
+  .opt {{ padding: 2px 0; word-break: break-word; }}
+  .opt-letter {{ font-weight: 600; margin-right: 2px; }}
+  .answer {{ margin-top: 6px; padding: 6px 10px; background: #eef7ee; border-radius: 4px; }}
+  .answer .label {{ font-weight: 600; }}
+  .answer-raw {{ color: #656d76; font-size: 12px; margin-left: 4px; }}
+  .exp-label {{ margin-top: 8px; font-weight: 600; font-size: 13px; color: #3b4652; }}
+  .explanation {{ margin-top: 2px; color: #30363d; word-break: break-word; }}
+  .explanation.muted {{ color: #8c959f; }}
+  @media print {{
+    body {{ background: #fff; padding: 0; font-size: 12.5px; }}
+    .sheet {{ max-width: none; margin: 0; padding: 0; box-shadow: none; border-radius: 0; }}
+    .question {{ border-color: #bbb; }}
+  }}
+</style>
+</head>
+<body>
+<div class="sheet">
+<header>
+  <h1>{name}</h1>
+  <div class="meta">来源文件：{source or "（无）"} · 共 {len(questions)} 题 · 导出时间：{exported_at}</div>
+</header>
+{body}
+</div>
+</body>
+</html>
+"""

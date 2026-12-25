@@ -41,6 +41,7 @@ DEFAULT_PREFS = {
     "adhd_mode": "off",
     "course_font_size": 16,
     "drill_font_size": 15,
+    "bank_mastery_threshold": 2,
 }
 
 

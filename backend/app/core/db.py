@@ -256,8 +256,18 @@ async def init_db() -> None:
             # v0.5.8 同步「新者胜」字段级时间戳（"" 视为最旧的历史行）与删除墓碑表（建表由 create_all 承担）
             "ALTER TABLE bank_questions ADD COLUMN updated_at VARCHAR(40) DEFAULT ''",
             "ALTER TABLE bank_attempts ADD COLUMN updated_at VARCHAR(40) DEFAULT ''",
+            # v0.6.0 题目标记：收藏 / 重点 / 已斩（题库扩展）
+            "ALTER TABLE bank_questions ADD COLUMN is_favorite INTEGER DEFAULT 0",
+            "ALTER TABLE bank_questions ADD COLUMN is_key INTEGER DEFAULT 0",
+            "ALTER TABLE bank_questions ADD COLUMN is_slain INTEGER DEFAULT 0",
+            # 题干配图（v0.6.0 题库扩展）：JSON 数组存 data URL
+            "ALTER TABLE bank_questions ADD COLUMN images TEXT DEFAULT '[]'",
+            # 错题关联知识点（普通字符串列，不建外键；空串表示未关联）
+            "ALTER TABLE bank_questions ADD COLUMN knowledge_point_id VARCHAR(32) DEFAULT ''",
             # v0.5.5 一次性数据修复的完成标记（幂等 DDL；修复本体见 _revoke_misclick_double_submissions）
             "CREATE TABLE IF NOT EXISTS data_fixes (key TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
+            # LLM 用量缓存命中 tokens（prompt_tokens 的子集；旧数据按 0 兼容）
+            "ALTER TABLE llm_usages ADD COLUMN cache_hit_tokens INTEGER DEFAULT 0",
         ]
         for ddl in migrations:
             try:

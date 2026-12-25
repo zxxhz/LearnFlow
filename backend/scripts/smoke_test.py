@@ -1384,9 +1384,19 @@ def main() -> None:
         json.dumps(body, ensure_ascii=False)[:200],
     )
     if s == 200:
-        check("analyze 样题不含答案", all("answer" not in q and "explanation" not in q for q in body["samples"]))
+        check(
+            "analyze 样题不泄答案",
+            all(
+                not q.get("answer") and not q.get("answer_raw") and not q.get("explanation")
+                for q in body["samples"]
+            ),
+        )
+        check(
+            "analyze 样题带 images 字段且预览置空",
+            all("images" in q and q.get("images") == [] for q in body["samples"]),
+        )
     s, body = call_multipart(base, "/api/banks/import/analyze", {}, [("file", "notes.md", b"# not a bank")])
-    check("题库 analyze 非 xls/xlsx → 400", s == 400, str(body)[:120])
+    check("题库 analyze 无法解析的 md → 400", s == 400, str(body)[:120])
 
     s, body = call_multipart(base, "/api/banks/import", {}, [("file", "test_bank.xlsx", bank_bytes)])
     check("题库 import 成功", s == 200 and body["question_count"] == 11 and body["stats"]["answered"] == 0 and body["stats"]["new_count"] == 11, json.dumps(body, ensure_ascii=False)[:200])
@@ -1406,7 +1416,9 @@ def main() -> None:
 
         async with _dbf7() as s7:
             rd5 = await execute_tool("draw_bank_round", {"bank_id": bank_id, "mode": "all", "size": 5}, db=s7)
-            qid = (rd5.get("questions") or [{}])[0].get("question_id", "")
+            # 纠错工具会持久化改写解析：避开后续判分/错题断言依赖的 seq 1/6/9 题
+            safe_qs = [q for q in (rd5.get("questions") or []) if q.get("seq") not in (1, 6, 9)]
+            qid = (safe_qs or (rd5.get("questions") or [{}]))[0].get("question_id", "")
             cb = await execute_tool(
                 "correct_bank_question", {"question_id": qid, "explanation": "（冒烟）助教核对后的解析"}, db=s7
             )
@@ -1460,7 +1472,13 @@ def main() -> None:
         q_ids = [q["id"] for q in body["questions"]]
         q_titles = [q["title"] for q in body["questions"]]
         check("做题模式同一套题内无重复题", len(q_ids) == len(set(q_ids)) and len(q_titles) == len(set(q_titles)))
-        check("抽轮题目不泄答案", all("answer" not in q and "explanation" not in q and "answer_raw" not in q for q in body["questions"]))
+        check(
+            "抽轮题目不泄答案",
+            all(
+                not q.get("answer") and not q.get("answer_raw") and not q.get("explanation")
+                for q in body["questions"]
+            ),
+        )
 
     # 2. 抽「做新题模式 / new」10 题，初始状态 11 道均为新题，验证无重复
     s, body = call(base, f"/api/banks/{bank_id}/round", "POST", {"mode": "new", "size": 10})
@@ -1504,6 +1522,95 @@ def main() -> None:
         "统计：answered=3 / new_count=8 / attempts=4 / accuracy=75%",
         s == 200 and body["answered"] == 3 and body.get("new_count") == 8 and body["attempts"] == 4 and body["accuracy"] == 75.0,
         str(body)[:150],
+    )
+
+    # 12.1 题库扩展（v0.6.0）：速刷/背题/模考、标记分组、导出、AI 补答案、看板新接口
+    s, body = call(base, f"/api/banks/{bank_id}/round", "POST", {"mode": "recite", "size": 3})
+    check(
+        "背题模式随题下发答案解析",
+        s == 200 and len(body["questions"]) == 3 and all(q.get("answer") and q.get("answer_raw") for q in body["questions"]),
+        str(body)[:150],
+    )
+    s, body = call(base, f"/api/banks/{bank_id}/round", "POST", {"mode": "exam", "size": 2})
+    check(
+        "模考模式不提前泄答案且带标记字段",
+        s == 200 and len(body["questions"]) == 2
+        and all(not q.get("answer") and not q.get("explanation") and "is_key" in q for q in body["questions"]),
+        str(body)[:150],
+    )
+    s, body = call(base, f"/api/banks/{bank_id}/round", "POST", {"mode": "exam", "size": 501})
+    check("模考 size 上限 400", s in (400, 422), str(s))
+    s, body = call(base, f"/api/banks/{bank_id}/round", "POST", {"mode": "speed", "size": 2})
+    check(
+        "速刷模式不泄答案",
+        s == 200 and len(body["questions"]) == 2 and all(not q.get("answer") for q in body["questions"]),
+        str(body)[:150],
+    )
+    s, body = call(base, f"/api/banks/questions/{single_q['id']}/mark", "PATCH", {"is_favorite": True, "is_key": True})
+    check(
+        "题目标记收藏+重点",
+        s == 200 and body["question"]["is_favorite"] is True and body["question"]["is_key"] is True
+        and body["question"]["is_slain"] is False,
+        str(body)[:150],
+    )
+    s, body = call(base, f"/api/banks/{bank_id}/wrong?group=favorite")
+    check(
+        "错题分组 favorite 返回含答案解析",
+        s == 200 and len(body) == 1 and body[0]["id"] == single_q["id"] and body[0]["answer"] == "B",
+        str(body)[:150],
+    )
+    s, body = call(base, f"/api/banks/{bank_id}/stats")
+    check(
+        "统计新计数：收藏/重点/掌握度字段齐全",
+        s == 200 and body.get("favorite_count") == 1 and body.get("key_count") == 1
+        and "mastered_count" in body and "slain_count" in body,
+        str(body)[:150],
+    )
+    tiny_img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    s, body = call(base, f"/api/banks/questions/{single_q['id']}", "PATCH", {"images": [tiny_img]})
+    check(
+        "题目配图保存并回显",
+        s == 200 and body.get("question", {}).get("images") == [tiny_img],
+        str(body)[:150],
+    )
+    s, body = call(base, f"/api/banks/questions/{single_q['id']}", "PATCH", {"images": ["https://example.com/a.png"]})
+    check("非法题目配图 → 400", s == 400, str(body)[:120])
+    s, body = call(base, f"/api/banks/{bank_id}/ai-fill", "POST", {"scope": "missing", "style": "minimal", "limit": 5})
+    check("AI 补答案未配置 LLM → 400", s == 400, str(body)[:120])
+    s, body = call(base, f"/api/banks/{bank_id}/export?format=json")
+    check(
+        "题库导出 JSON",
+        s == 200 and body.get("name") == "网安题库（改名）" and len(body.get("questions", [])) == 11,
+        str(body)[:120],
+    )
+    exp_single = next((q for q in body.get("questions", []) if q.get("title") == "单选1"), {})
+    check(
+        "题库导出 JSON 含题干配图",
+        exp_single.get("images") == [tiny_img],
+        str(exp_single)[:150],
+    )
+    with urllib.request.urlopen(base + f"/api/banks/{bank_id}/export?format=html") as r:
+        html = r.read().decode("utf-8")
+        check("题库导出独立 HTML", r.status == 200 and "<!DOCTYPE html>" in html and "cdn" not in html.lower(), html[:120])
+        check(
+            "题库导出 HTML 嵌入题干配图",
+            '<img src="data:image/png;base64,' in html and "max-width:100%" in html,
+            html[:150],
+        )
+    s, body = call(base, "/api/dashboard/bank-heatmap?weeks=32")
+    check(
+        "题库作答热力图接口",
+        s == 200 and len(body.get("days", [])) == 224 and sum(d.get("total", 0) for d in body["days"]) >= 4
+        and "today_wrong_count" in body and isinstance(body.get("today_wrong_banks"), list),
+        str(body)[:120],
+    )
+    s, body = call(base, "/api/dashboard/usage-daily?days=30")
+    check(
+        "LLM 用量费用估算接口",
+        s == 200 and len(body.get("days", [])) == 30 and "by_model" in body and body.get("cost_estimated") is True
+        and "cache_hit_tokens" in body and "cache_hit_rate" in body
+        and body.get("cache_hit_rate") == 0.0,
+        str(body)[:120],
     )
 
     s, body = call(base, f"/api/banks/{bank_id}", "DELETE")
@@ -1566,6 +1673,7 @@ def main() -> None:
     print("\n结果:", "全部通过 ✅" if ok else "存在失败 ❌")
     server.should_exit = True
     time.sleep(0.5)
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
