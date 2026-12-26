@@ -563,7 +563,7 @@
       var s = res.settings || {};
       root.innerHTML =
         '<div class="card"><h2 class="card-title">公开首页备案信息</h2>' +
-        '<p class="card-desc">仅显示在对外空白首页（<a href="/" target="_blank" rel="noopener">/</a>）底部；登录后的用户 SPA（/app/）与管理后台不显示。留空备案号则不展示对应条目。</p>' +
+        '<p class="card-desc">仅显示在对外首页（<a href="/" target="_blank" rel="noopener">/</a>）底部；登录后的用户 SPA（/app/）与管理后台不显示。留空备案号则不展示对应条目。</p>' +
         '<div class="form-alert" id="site-alert"></div>' +
         '<form id="site-form">' +
         '<div class="form-grid">' +

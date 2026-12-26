@@ -23,7 +23,7 @@ from server.admin_auth import (
     admin_rate_limiter,
     build_otpauth_uri,
     check_same_origin,
-    clear_setup_token_file,
+    clear_setup_token_cache,
     client_ip_of,
     ensure_setup_token,
     generate_recovery_codes,
@@ -169,7 +169,7 @@ async def admin_setup(req: SetupRequest, request: Request):
         secret=secret,
         ttl_seconds=PENDING_TTL_SECONDS,
     )
-    clear_setup_token_file()
+    clear_setup_token_cache()
     admin_rate_limiter.reset(rl_key)
     _audit(request, "admin.setup.created", target=username, admin_username=username)
     uri = build_otpauth_uri(secret, username)

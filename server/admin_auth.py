@@ -14,7 +14,6 @@ import time
 import urllib.parse
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import HTTPException, Request, status
@@ -197,42 +196,30 @@ def client_ip_of(request: Request) -> str:
 
 
 # ---------------- 首次启动初始化码 ----------------
-def setup_token_path() -> Path:
-    return settings.data_dir / "admin_setup_token.txt"
+# 初始化码仅保存在进程内存中，不写入任何磁盘文件；未设置 ADMIN_SETUP_TOKEN 时
+# 同一进程内多次调用返回同一个 token，重启后重新生成并只在启动日志中输出。
+_setup_token_lock = threading.Lock()
+_setup_token_cache: dict[str, str] = {}
 
 
 def ensure_setup_token() -> str:
+    """返回首次初始化码：优先环境变量，否则按当前 data_dir 生成并缓存在内存中。"""
     env_token = (os.getenv("ADMIN_SETUP_TOKEN") or "").strip()
     if env_token:
         return env_token
-    path = setup_token_path()
-    try:
-        if path.exists():
-            val = path.read_text(encoding="utf-8").strip()
-            if val:
-                return val
-    except Exception:  # noqa: BLE001
-        pass
-    token = secrets.token_urlsafe(18)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(token + "\n", encoding="utf-8")
-        try:
-            os.chmod(path, 0o600)
-        except Exception:  # noqa: BLE001
-            pass
-    except Exception:  # noqa: BLE001
-        pass
-    return token
+    cache_key = str(settings.data_dir)
+    with _setup_token_lock:
+        token = _setup_token_cache.get(cache_key)
+        if not token:
+            token = secrets.token_urlsafe(18)
+            _setup_token_cache[cache_key] = token
+        return token
 
 
-def clear_setup_token_file() -> None:
-    try:
-        path = setup_token_path()
-        if path.exists():
-            path.unlink()
-    except Exception:  # noqa: BLE001
-        pass
+def clear_setup_token_cache() -> None:
+    """清除进程内缓存的初始化码（管理员初始化完成或测试隔离清理时调用）。"""
+    with _setup_token_lock:
+        _setup_token_cache.clear()
 
 
 # ---------------- 登录限速 ----------------

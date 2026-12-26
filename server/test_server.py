@@ -162,7 +162,7 @@ def test_auth_and_api():
     try:
         client = TestClient(app)
 
-        # 公开探针与空白首页
+        # 公开探针与公开首页（白色背景 LearnFlow 悬浮卡片）
         r = client.get("/health")
         assert r.status_code == 200
         assert r.json()["status"] == "ok"
@@ -170,7 +170,12 @@ def test_auth_and_api():
         r_home = client.get("/", headers={"accept": "text/html"})
         assert r_home.status_code == 200
         assert "<script" not in r_home.text.lower()
-        assert "LearnFlow" not in r_home.text
+        assert "LearnFlow" in r_home.text
+        assert "<title>LearnFlow</title>" in r_home.text
+        assert "#15171c" not in r_home.text.lower()
+        assert "color-scheme: light" in r_home.text
+        assert 'class="lf-card"' in r_home.text
+        assert ":hover" in r_home.text and "@keyframes" in r_home.text
 
         # 未携带 key 访问受保护 API -> 401 JSON
         r = client.get("/api/relay/status")

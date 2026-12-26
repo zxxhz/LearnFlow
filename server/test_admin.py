@@ -1,4 +1,4 @@
-"""管理后台、多租户隔离、每用户私有 LLM 配置/AI 用量与公开空白首页回归测试。"""
+"""管理后台、多租户隔离、每用户私有 LLM 配置/AI 用量与公开首页（LearnFlow 悬浮卡片）回归测试。"""
 from __future__ import annotations
 
 import asyncio
@@ -49,117 +49,210 @@ def _bootstrap_admin(client, username="admin", password="AdminPass123!"):
     }
 
 
+def _collect_main_logs():
+    """挂接临时 logging handler，收集 server.main 启动日志（测试结束后需移除）。"""
+    import logging
+
+    class _ListHandler(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.messages = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    logger = logging.getLogger("server.main")
+    handler = _ListHandler()
+    logger.addHandler(handler)
+    return logger, handler
+
+
+def test_setup_token_memory_only_and_isolated():
+    print(">>> 正在测试首次初始化码仅存内存、不落盘、环境变量覆盖与测试间隔离...")
+    import os
+    from server.admin_auth import clear_setup_token_cache, ensure_setup_token
+    from server.config import settings
+    from server._test_support import IsolatedEnv
+
+    old_env_token = os.environ.pop("ADMIN_SETUP_TOKEN", None)
+    try:
+        env1 = IsolatedEnv().start()
+        try:
+            t1 = ensure_setup_token()
+            t2 = ensure_setup_token()
+            assert t1 and t1 == t2
+            assert not (settings.data_dir / "admin_setup_token.txt").exists()
+
+            # 即使目录里残留旧的初始化码文件，也绝不读取
+            stale_file = settings.data_dir / "admin_setup_token.txt"
+            stale_file.write_text("stale-token-from-disk\n", encoding="utf-8")
+            clear_setup_token_cache()
+            t3 = ensure_setup_token()
+            assert t3 != "stale-token-from-disk"
+            assert not (settings.data_dir / "admin_setup_token.txt").exists() or stale_file.read_text(encoding="utf-8") == "stale-token-from-disk\n"
+            t4 = ensure_setup_token()
+            assert t3 and t3 == t4
+            stale_file.unlink()
+        finally:
+            env1.stop()
+        assert not (settings.data_dir / "admin_setup_token.txt").exists()
+
+        # 新隔离环境（新 data_dir）不会串用上一个测试的 token
+        env2 = IsolatedEnv().start()
+        try:
+            t5 = ensure_setup_token()
+            assert t5 and t5 != t3
+            assert not (settings.data_dir / "admin_setup_token.txt").exists()
+
+            # ADMIN_SETUP_TOKEN 环境变量优先
+            os.environ["ADMIN_SETUP_TOKEN"] = " fixed-token-from-env "
+            assert ensure_setup_token() == "fixed-token-from-env"
+            assert not (settings.data_dir / "admin_setup_token.txt").exists()
+        finally:
+            os.environ.pop("ADMIN_SETUP_TOKEN", None)
+            env2.stop()
+    finally:
+        if old_env_token is not None:
+            os.environ["ADMIN_SETUP_TOKEN"] = old_env_token
+        clear_setup_token_cache()
+    print("✅ 首次初始化码仅存内存、不落盘与隔离测试通过！")
+
+
 def test_admin_bootstrap_login_2fa_and_csrf():
-    print(">>> 正在测试管理员初始化、登录、2FA、恢复码与 CSRF...")
-    from server.admin_auth import totp_code
+    print(">>> 正在测试管理员初始化、登录、2FA、恢复码、CSRF 与启动日志初始化码...")
+    from server.admin_auth import ensure_setup_token, totp_code
     from server.admin_db import admin_db
+    from server.config import settings
     from server.main import app
     from server._test_support import IsolatedEnv
 
     env = IsolatedEnv().start()
+    logger, handler = _collect_main_logs()
     try:
-        client = TestClient(app)
+        # 启动前先取一次初始化码：应与 lifespan 启动日志中的初始化码一致
+        pre_token = ensure_setup_token()
+        assert ensure_setup_token() == pre_token
+        assert not (settings.data_dir / "admin_setup_token.txt").exists()
 
-        r = client.get("/api/admin/session")
-        assert r.status_code == 200
-        assert r.json()["needs_setup"] is True
-        assert r.json()["authenticated"] is False
+        with TestClient(app) as client:
+            # lifespan 启动日志包含初始化码，且不再声称写入文件
+            setup_logs = [m for m in handler.messages if "初始化码" in m]
+            assert setup_logs, f"启动日志未输出初始化码: {handler.messages}"
+            assert pre_token in setup_logs[0]
+            assert "保存在" not in setup_logs[0]
+            assert "admin_setup_token.txt" not in setup_logs[0]
+            assert "启动日志" in setup_logs[0]
+            assert not (settings.data_dir / "admin_setup_token.txt").exists()
 
-        # 错误初始化码
-        r_bad = client.post(
-            "/api/admin/setup",
-            json={"setup_token": "wrong-setup-token", "username": "admin", "password": "AdminPass123!"},
-        )
-        assert r_bad.status_code == 400
+            r = client.get("/api/admin/session")
+            assert r.status_code == 200
+            assert r.json()["needs_setup"] is True
+            assert r.json()["authenticated"] is False
 
-        ctx = _bootstrap_admin(client)
-        assert admin_db.has_admin() is True
+            # 错误初始化码
+            r_bad = client.post(
+                "/api/admin/setup",
+                json={"setup_token": "wrong-setup-token", "username": "admin", "password": "AdminPass123!"},
+            )
+            assert r_bad.status_code == 400
 
-        # 已初始化后不可再次 setup
-        r_again = client.post(
-            "/api/admin/setup",
-            json={"setup_token": "anything", "username": "admin2", "password": "AdminPass123!"},
-        )
-        assert r_again.status_code == 409
+            ctx = _bootstrap_admin(client)
+            assert admin_db.has_admin() is True
+            assert not (settings.data_dir / "admin_setup_token.txt").exists()
+            # 初始化完成后内存缓存被清理，admin_setup_token.txt 依旧不存在
+            assert not (settings.data_dir / "admin_setup_token.txt").exists()
 
-        # 会话状态与概览
-        r_sess = client.get("/api/admin/session")
-        assert r_sess.json()["authenticated"] is True
-        assert r_sess.json()["csrf_token"] == ctx["csrf"]
-        r_over = client.get("/api/admin/overview")
-        assert r_over.status_code == 200
-        assert r_over.json()["admin_username"] == "admin"
+            # 已初始化后不可再次 setup
+            r_again = client.post(
+                "/api/admin/setup",
+                json={"setup_token": "anything", "username": "admin2", "password": "AdminPass123!"},
+            )
+            assert r_again.status_code == 409
 
-        # 管理后台静态页与资源
-        r_admin = client.get("/admin")
-        assert r_admin.status_code == 200
-        assert "/admin/assets/app.js" in r_admin.text
-        assert "<script>" not in r_admin.text.lower()
-        assert client.get("/admin/assets/app.js").status_code == 200
-        assert client.get("/admin/assets/style.css").status_code == 200
+            # 会话状态与概览
+            r_sess = client.get("/api/admin/session")
+            assert r_sess.json()["authenticated"] is True
+            assert r_sess.json()["csrf_token"] == ctx["csrf"]
+            r_over = client.get("/api/admin/overview")
+            assert r_over.status_code == 200
+            assert r_over.json()["admin_username"] == "admin"
 
-        # 仅持管理会话不能调用用户 API（必须 API key）
-        assert client.get("/api/relay/status").status_code == 401
+            # 管理后台静态页与资源（浅色主题，无暗色覆盖）
+            r_admin = client.get("/admin")
+            assert r_admin.status_code == 200
+            assert "/admin/assets/app.js" in r_admin.text
+            assert "<script>" not in r_admin.text.lower()
+            assert client.get("/admin/assets/app.js").status_code == 200
+            r_css = client.get("/admin/assets/style.css")
+            assert r_css.status_code == 200
+            assert "color-scheme: light" in r_css.text
+            assert "color-scheme: dark" not in r_css.text
+            assert "prefers-color-scheme" not in r_css.text
 
-        # 新客户端：密码错误 / 正确密码进入 TOTP 步骤
-        client2 = TestClient(app)
-        r_login_bad = client2.post("/api/admin/login", json={"username": "admin", "password": "wrong-password"})
-        assert r_login_bad.status_code == 401
-        r_login = client2.post("/api/admin/login", json={"username": "admin", "password": ctx["password"]})
-        assert r_login.status_code == 200
-        assert r_login.json()["step"] == "totp"
-        pending = r_login.json()["pending_token"]
+            # 仅持管理会话不能调用用户 API（必须 API key）
+            assert client.get("/api/relay/status").status_code == 401
 
-        # 错误验证码
-        r_wrong = client2.post("/api/admin/login/verify", json={"pending_token": pending, "code": "000000"})
-        assert r_wrong.status_code == 401
+            # 新客户端：密码错误 / 正确密码进入 TOTP 步骤
+            client2 = TestClient(app)
+            r_login_bad = client2.post("/api/admin/login", json={"username": "admin", "password": "wrong-password"})
+            assert r_login_bad.status_code == 401
+            r_login = client2.post("/api/admin/login", json={"username": "admin", "password": ctx["password"]})
+            assert r_login.status_code == 200
+            assert r_login.json()["step"] == "totp"
+            pending = r_login.json()["pending_token"]
 
-        # 正确 TOTP
-        r_totp = client2.post(
-            "/api/admin/login/verify",
-            json={"pending_token": pending, "code": totp_code(ctx["secret"])},
-        )
-        assert r_totp.status_code == 200, r_totp.text
-        assert r_totp.json()["authenticated"] is True
-        csrf2 = r_totp.json()["csrf_token"]
-        assert "lf_admin_session" in client2.cookies
+            # 错误验证码
+            r_wrong = client2.post("/api/admin/login/verify", json={"pending_token": pending, "code": "000000"})
+            assert r_wrong.status_code == 401
 
-        # 恢复码登录且只能使用一次
-        recovery = ctx["recovery_codes"][0]
-        client3 = TestClient(app)
-        r_l = client3.post("/api/admin/login", json={"username": "admin", "password": ctx["password"]})
-        p3 = r_l.json()["pending_token"]
-        r_rc = client3.post("/api/admin/login/verify", json={"pending_token": p3, "code": recovery})
-        assert r_rc.status_code == 200, r_rc.text
-        assert r_rc.json()["recovery_codes_remaining"] == 7
-        # 同一恢复码再次登录失败
-        r_l2 = client3.post("/api/admin/login", json={"username": "admin", "password": ctx["password"]})
-        p4 = r_l2.json()["pending_token"]
-        r_reuse = client3.post("/api/admin/login/verify", json={"pending_token": p4, "code": recovery})
-        assert r_reuse.status_code == 401
+            # 正确 TOTP
+            r_totp = client2.post(
+                "/api/admin/login/verify",
+                json={"pending_token": pending, "code": totp_code(ctx["secret"])},
+            )
+            assert r_totp.status_code == 200, r_totp.text
+            assert r_totp.json()["authenticated"] is True
+            csrf2 = r_totp.json()["csrf_token"]
+            assert "lf_admin_session" in client2.cookies
 
-        # CSRF：缺失/错误被拒，正确通过
-        r_no_csrf = client2.post("/api/admin/users", json={"name": "csrf测试"})
-        assert r_no_csrf.status_code == 403
-        r_bad_csrf = client2.post(
-            "/api/admin/users", json={"name": "csrf测试"}, headers={"x-csrf-token": "wrong"}
-        )
-        assert r_bad_csrf.status_code == 403
-        r_ok = client2.post(
-            "/api/admin/users", json={"name": "csrf测试"}, headers={"x-csrf-token": csrf2}
-        )
-        assert r_ok.status_code == 200, r_ok.text
+            # 恢复码登录且只能使用一次
+            recovery = ctx["recovery_codes"][0]
+            client3 = TestClient(app)
+            r_l = client3.post("/api/admin/login", json={"username": "admin", "password": ctx["password"]})
+            p3 = r_l.json()["pending_token"]
+            r_rc = client3.post("/api/admin/login/verify", json={"pending_token": p3, "code": recovery})
+            assert r_rc.status_code == 200, r_rc.text
+            assert r_rc.json()["recovery_codes_remaining"] == 7
+            # 同一恢复码再次登录失败
+            r_l2 = client3.post("/api/admin/login", json={"username": "admin", "password": ctx["password"]})
+            p4 = r_l2.json()["pending_token"]
+            r_reuse = client3.post("/api/admin/login/verify", json={"pending_token": p4, "code": recovery})
+            assert r_reuse.status_code == 401
 
-        # 跨源 Origin 拒绝（写操作）
-        r_origin = client2.post(
-            "/api/admin/users",
-            json={"name": "跨源"},
-            headers={"x-csrf-token": csrf2, "origin": "https://evil.example"},
-        )
-        assert r_origin.status_code == 403
+            # CSRF：缺失/错误被拒，正确通过
+            r_no_csrf = client2.post("/api/admin/users", json={"name": "csrf测试"})
+            assert r_no_csrf.status_code == 403
+            r_bad_csrf = client2.post(
+                "/api/admin/users", json={"name": "csrf测试"}, headers={"x-csrf-token": "wrong"}
+            )
+            assert r_bad_csrf.status_code == 403
+            r_ok = client2.post(
+                "/api/admin/users", json={"name": "csrf测试"}, headers={"x-csrf-token": csrf2}
+            )
+            assert r_ok.status_code == 200, r_ok.text
+
+            # 跨源 Origin 拒绝（写操作）
+            r_origin = client2.post(
+                "/api/admin/users",
+                json={"name": "跨源"},
+                headers={"x-csrf-token": csrf2, "origin": "https://evil.example"},
+            )
+            assert r_origin.status_code == 403
+        assert not (settings.data_dir / "admin_setup_token.txt").exists()
     finally:
+        logger.removeHandler(handler)
         env.stop()
-    print("✅ 管理员初始化/登录/2FA/恢复码/CSRF 测试通过！")
+    print("✅ 管理员初始化/登录/2FA/恢复码/CSRF 与启动日志初始化码测试通过！")
 
 
 def test_admin_users_keys_llm_privacy_usage_and_tenant_isolation():
@@ -340,7 +433,7 @@ def test_admin_users_keys_llm_privacy_usage_and_tenant_isolation():
 
 
 def test_homepage_filing_settings_and_app_routes():
-    print(">>> 正在测试空白首页、备案设置、/app 与 /admin 路由...")
+    print(">>> 正在测试公开首页（LearnFlow 悬浮卡片、白色主题）、备案设置、/app 与 /admin 路由...")
     from server.config import settings
     from server.main import app
     from server._test_support import IsolatedEnv
@@ -360,12 +453,27 @@ def test_homepage_filing_settings_and_app_routes():
         user, key = env.create_user("页面测试用户")
         h = {"x-server-token": key}
 
-        # 未配置备案号时首页为纯空白页（无脚本、无 LearnFlow）
+        # 未配置备案号时首页为白色 LearnFlow 悬浮卡片页：无脚本、无近黑背景、无 footer
         r_home = admin_client.get("/")
         assert r_home.status_code == 200
-        assert "<script" not in r_home.text.lower()
-        assert "LearnFlow" not in r_home.text
-        assert '<footer class="filing">' not in r_home.text  # 未配置备案号时不渲染 footer
+        home = r_home.text
+        assert "<script" not in home.lower()
+        assert "onmouseover" not in home.lower()
+        assert "LearnFlow" in home
+        assert "<title>LearnFlow</title>" in home
+        # 白色主题（不含旧近黑背景）
+        assert "#15171c" not in home.lower()
+        assert "#fff" in home.lower()
+        assert "color-scheme: light" in home
+        # 悬浮卡片 + 待机动画 + hover 反馈
+        assert 'class="lf-card"' in home
+        assert ".lf-float:hover" in home and ".lf-card" in home
+        assert "@keyframes lf-float" in home
+        assert "animation:" in home
+        assert "translateY(" in home and "rotate(" in home and "scale(" in home
+        assert "prefers-reduced-motion" in home
+        assert '<footer class="filing">' not in home  # 未配置备案号时不渲染 footer
+        assert not (settings.data_dir / "admin_setup_token.txt").exists()
 
         # 备案设置非法链接拒绝
         r_bad = admin_client.put(
@@ -395,6 +503,8 @@ def test_homepage_filing_settings_and_app_routes():
         assert r_save.status_code == 200, r_save.text
 
         r_home2 = admin_client.get("/")
+        assert "LearnFlow" in r_home2.text
+        assert '<footer class="filing">' in r_home2.text
         assert "京ICP备12345678号-1" in r_home2.text
         assert "京公网安备11010502000000号" in r_home2.text
         assert 'href="https://beian.miit.gov.cn/"' in r_home2.text
@@ -416,10 +526,14 @@ def test_homepage_filing_settings_and_app_routes():
         assert "<script>alert(1)</script>" not in r_home3.text
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r_home3.text
 
-        # /app 未带 key 401 录入页；带 key 返回 SPA 且不显示备案号
+        # /app 未带 key 401 录入页（浅色主题，暗色模式不覆盖）；带 key 返回 SPA 且不显示备案号
         r_app_unauth = admin_client.get("/app/", headers={"accept": "text/html"})
         assert r_app_unauth.status_code == 401
         assert "token-input" in r_app_unauth.text
+        assert "color-scheme: light" in r_app_unauth.text
+        assert "prefers-color-scheme" not in r_app_unauth.text
+        assert "#0b1120" not in r_app_unauth.text
+        assert "#1e293b" not in r_app_unauth.text
         r_app = admin_client.get(
             "/app/", headers={**h, "accept": "text/html"}
         )
@@ -435,10 +549,24 @@ def test_homepage_filing_settings_and_app_routes():
         assert admin_client.get("/app/assets/app.js").status_code == 200
         assert admin_client.get("/app/assets/missing.js").status_code == 404
 
-        # 管理后台页面同样不显示备案号
+        # 管理后台页面同样不显示备案号，且静态资源为浅色主题
         r_admin = admin_client.get("/admin")
         assert r_admin.status_code == 200
         assert "京ICP备" not in r_admin.text
+        r_admin_css = admin_client.get("/admin/assets/style.css")
+        assert r_admin_css.status_code == 200
+        css = r_admin_css.text
+        assert "color-scheme: light" in css
+        assert "color-scheme: dark" not in css
+        assert "--bg: #ffffff" in css
+        assert "rgba(255, 255, 255, 0.94)" in css  # topbar 半透明浅色背景
+        assert "rgba(14, 17, 22" not in css
+        assert "#0e1116" not in css and "#161b22" not in css
+        r_admin_js = admin_client.get("/admin/assets/app.js")
+        assert r_admin_js.status_code == 200
+        js_text = r_admin_js.text
+        for dark_hex in ("#0e1116", "#161b22", "#15171c", "#0b1120"):
+            assert dark_hex not in js_text.lower()
 
         # SPA 密钥录入接口：错误 key 401，正确 key 下发 Cookie
         c_verify = TestClient(app)
@@ -451,7 +579,7 @@ def test_homepage_filing_settings_and_app_routes():
         assert r_app_cookie.status_code == 200
     finally:
         env.stop()
-    print("✅ 空白首页、备案设置与 /app /admin 路由测试通过！")
+    print("✅ 公开首页（LearnFlow 悬浮卡片、白色主题）、备案设置与 /app /admin 路由测试通过！")
 
 
 def test_tunnel_workers_scoped_per_user():
@@ -562,6 +690,7 @@ def test_admin_password_change():
 
 
 if __name__ == "__main__":
+    test_setup_token_memory_only_and_isolated()
     test_admin_bootstrap_login_2fa_and_csrf()
     test_admin_users_keys_llm_privacy_usage_and_tenant_isolation()
     test_homepage_filing_settings_and_app_routes()

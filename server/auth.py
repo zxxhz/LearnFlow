@@ -1,7 +1,7 @@
 """用户 API key 鉴权中间件与依赖项。
 
 鉴权逻辑：
-1. 公开路径（空白首页 `/`、`/health`、`/admin` 管理后台壳与 `/api/admin/*`、
+1. 公开路径（公开首页 `/`、`/health`、`/admin` 管理后台壳与 `/api/admin/*`、
    `/app` 前端静态资源等）直接放行；管理后台自行校验管理员会话 + 2FA。
 2. 其余 HTTP 请求按优先级从 Header (`x-server-token`/`x-access-token`)、
    Query (`?token=...`)、Cookie (`lf_server_token`/`lf_token`) 提取访问 key。
@@ -27,7 +27,7 @@ from server.admin_db import admin_db
 from server.config import settings
 from server.tenancy import get_current_user_id, reset_current_auth, set_current_auth
 
-# 免除 API key 鉴权的公开路径前缀（首页空白页、管理后台壳/接口自行鉴权、SPA 静态资源）
+# 免除 API key 鉴权的公开路径前缀（公开首页、管理后台壳/接口自行鉴权、SPA 静态资源）
 PUBLIC_EXACT = {
     "/",
     "/health",
@@ -66,7 +66,7 @@ STATIC_EXEMPT_FILES = {
 
 
 def render_token_entry_html(title: str = "访问鉴权 · LearnFlow 云端中转", error_msg: Optional[str] = None) -> str:
-    """渲染美观自适应暗色/亮色的 Token 录入表单页面。"""
+    """渲染浅色 Token 录入表单页面（系统暗色模式下也保持浅色）。"""
     error_html = (
         f'<div class="error-banner">⚠️ {error_msg}</div>'
         if error_msg
@@ -81,7 +81,7 @@ def render_token_entry_html(title: str = "访问鉴权 · LearnFlow 云端中转
     <title>{title}</title>
     <style>
         :root {{
-            color-scheme: light dark;
+            color-scheme: light;
             --bg-color: #f8fafc;
             --card-bg: #ffffff;
             --text-main: #0f172a;
@@ -94,22 +94,6 @@ def render_token_entry_html(title: str = "访问鉴权 · LearnFlow 云端中转
             --error-border: #fecaca;
             --error-text: #dc2626;
             --shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.05), 0 8px 10px -6px rgba(0, 0, 0, 0.01);
-        }}
-        @media (prefers-color-scheme: dark) {{
-            :root {{
-                --bg-color: #0b1120;
-                --card-bg: #1e293b;
-                --text-main: #f8fafc;
-                --text-sub: #94a3b8;
-                --border-color: #334155;
-                --primary: #3b82f6;
-                --primary-hover: #60a5fa;
-                --input-bg: #0f172a;
-                --error-bg: #450a0a;
-                --error-border: #7f1d1d;
-                --error-text: #f87171;
-                --shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.4), 0 8px 10px -6px rgba(0, 0, 0, 0.2);
-            }}
         }}
         * {{ box-sizing: border-box; margin: 0; padding: 0; }}
         body {{
