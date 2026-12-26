@@ -67,7 +67,8 @@ async def create_backup():
     import asyncio
 
     try:
-        # zip + WAL checkpoint 是重阻塞 IO，放线程池避免冻结事件循环（SSE/心跳全部卡住）
+        # zip + WAL checkpoint 是重阻塞 IO，放线程池避免冻结事件循环（SSE/心跳全部卡住）；
+        # 服务层内已串行化并做归档校验后才发布，并发触发不会共用/删除对方的临时快照
         p = await asyncio.to_thread(system_service.create_backup)
     except Exception as e:  # noqa: BLE001
         logger.exception("创建备份失败")

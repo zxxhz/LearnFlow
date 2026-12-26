@@ -396,6 +396,56 @@ class ServerLLMService:
 server_llm_service = ServerLLMService()
 
 
+def resolve_effective_ai_mode(cfg: dict[str, Any], worker_online: Optional[bool] = None) -> dict[str, Any]:
+    """issue 25：状态接口与 dispatch_ai_request 共用的生效模式判定。
+
+    返回 {"effective_ai_mode": "cloud"|"local"|"unavailable",
+          "available": bool, "reason": Optional[str]}。
+
+    - cloud：配置了云端大模型 → cloud，否则 unavailable（未配置云端模型）；
+    - local：节点在线 → local，节点离线 → unavailable（原因：本地节点未连接）；
+    - auto ：节点在线 → local；节点离线且云端已配置 → cloud；否则 unavailable。
+    """
+    mode = (cfg.get("ai_mode") or "auto").lower()
+    configured = bool(cfg.get("configured"))
+    online = tunnel_manager.is_worker_online() if worker_online is None else bool(worker_online)
+
+    if mode == "cloud":
+        if configured:
+            return {
+                "effective_ai_mode": "cloud",
+                "available": True,
+                "reason": None,
+            }
+        return {
+            "effective_ai_mode": "unavailable",
+            "available": False,
+            "reason": "当前设置为「云端 AI 模式」，但当前账号尚未配置云端大模型（请填写 Base URL / API Key / Model）。",
+        }
+    if mode == "local":
+        if online:
+            return {
+                "effective_ai_mode": "local",
+                "available": True,
+                "reason": None,
+            }
+        return {
+            "effective_ai_mode": "unavailable",
+            "available": False,
+            "reason": "本地 AI 节点未连接，当前设置为「强制本地模式 (local)」，请启动本地客户端。",
+        }
+    # auto
+    if online:
+        return {"effective_ai_mode": "local", "available": True, "reason": None}
+    if configured:
+        return {"effective_ai_mode": "cloud", "available": True, "reason": None}
+    return {
+        "effective_ai_mode": "unavailable",
+        "available": False,
+        "reason": "本地 AI 节点未连接，且当前账号未配置云端大模型。请启动本地客户端，或在设置中配置云端大模型 API。",
+    }
+
+
 async def dispatch_ai_request(
     method: str,
     path: str,
@@ -416,11 +466,12 @@ async def dispatch_ai_request(
     cfg = get_current_llm_config()
     mode = (cfg.get("ai_mode") or "auto").lower()
     configured = bool(cfg.get("configured"))
+    decision = resolve_effective_ai_mode(cfg)
 
     # 1. 强制走云端模式
     if mode == "cloud":
         if not configured:
-            err = "当前设置为「云端 AI 模式」，但当前账号尚未配置云端大模型（请在设置中填写自己的 Base URL / API Key / Model）。"
+            err = decision.get("reason") or "当前设置为「云端 AI 模式」，但当前账号尚未配置云端大模型（请在设置中填写自己的 Base URL / API Key / Model）。"
             yield f"data: {json.dumps({'type': 'error', 'detail': err}, ensure_ascii=False)}\n\n".encode("utf-8")
             return
 
@@ -431,8 +482,8 @@ async def dispatch_ai_request(
 
     # 2. 强制走本地模式
     elif mode == "local":
-        if not tunnel_manager.is_worker_online():
-            err = "本地 AI 节点未连接，当前设置为「强制本地模式 (local)」，请启动本地客户端。"
+        if decision["effective_ai_mode"] != "local":
+            err = decision.get("reason") or "本地 AI 节点未连接，当前设置为「强制本地模式 (local)」，请启动本地客户端。"
             yield f"data: {json.dumps({'type': 'error', 'detail': err}, ensure_ascii=False)}\n\n".encode("utf-8")
             return
         logger.info("[AI Dispatch] 强制使用本地 Worker 反向隧道执行: %s", path)

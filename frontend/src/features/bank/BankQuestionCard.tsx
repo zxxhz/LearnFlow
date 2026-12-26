@@ -10,6 +10,7 @@ import BankQuestionImages from "./BankQuestionImages";
 import { orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
 import { api } from "../../lib/api";
 import { createStreamFlusher } from "../../lib/streamFlusher";
+import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
 import type { BankAttemptResult, BankQuestion, BankQuestionUpdateOut } from "../../lib/types";
 
 export { visibleOptions };
@@ -72,12 +73,16 @@ export default function BankQuestionCard({
   const [result, setResult] = useState<BankAttemptResult | null>(initialResult ?? null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  // 本题当前待确认的 attempt_id：网络失败重试复用；切换选项/存疑状态/成功/撤回后清理
+  const attemptIdsRef = useRef<Record<string, string>>({});
+  const attemptKey = curQuestion.id;
   const [editModalOpen, setEditModalOpen] = useState(false);
   const opts = orderedOptions(curQuestion, bankId, shuffle);
   const explainAbortRef = useRef<AbortController | null>(null);
 
   // 切换题目或卸载时中断进行中的 AI 解析流，防止后台空烧 Token
   useEffect(() => {
+    attemptIdsRef.current = {};
     return () => {
       explainAbortRef.current?.abort();
     };
@@ -160,6 +165,8 @@ export default function BankQuestionCard({
 
   function toggle(letter: string) {
     if (result) return;
+    // 用户修改选项：旧 attempt_id 对应的提交不再代表当前答案，重试需生成新 ID
+    clearAttemptId(attemptIdsRef.current, attemptKey);
     setPicked((p) =>
       multi
         ? p.includes(letter)
@@ -172,8 +179,11 @@ export default function BankQuestionCard({
   async function submit() {
     setPending(true);
     setError("");
+    // 同一选项/存疑状态网络失败后重试复用同一 attempt_id（后端幂等返回原结果）
+    const attemptId = getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
     try {
-      const r = await api.banks.attempt(question.id, picked, isDoubtful);
+      const r = await api.banks.attempt(question.id, picked, isDoubtful, attemptId);
+      clearAttemptId(attemptIdsRef.current, attemptKey);
       setResult(r);
       if (r.ai_explanation && !aiText) {
         setAiText(r.ai_explanation);
@@ -195,6 +205,7 @@ export default function BankQuestionCard({
     setError("");
     try {
       await api.banks.revokeAttempt(result.attempt_id);
+      clearAttemptId(attemptIdsRef.current, attemptKey);
       setResult(null);
       setPicked([]);
       setIsDoubtful(false);
@@ -495,7 +506,11 @@ export default function BankQuestionCard({
             <input
               type="checkbox"
               checked={isDoubtful}
-              onChange={(e) => setIsDoubtful(e.target.checked)}
+              onChange={(e) => {
+                // 存疑标记变化同样视为一次新作答意图：不复用旧 attempt_id
+                clearAttemptId(attemptIdsRef.current, attemptKey);
+                setIsDoubtful(e.target.checked);
+              }}
               className="rounded text-brand-600 focus:ring-brand-500"
             />
             <span>🤔 凭运气蒙的 / 不确定</span>

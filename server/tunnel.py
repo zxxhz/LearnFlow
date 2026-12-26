@@ -303,7 +303,14 @@ class TunnelManager:
         # 6. 响应异常
         elif msg_type in ("error", "response_error"):
             detail = msg.get("detail", msg.get("error", "本地处理发生未知异常"))
-            await queue.put(("error", str(detail)))
+            status_code = msg.get("status_code") or 500
+            try:
+                status_code = int(status_code)
+            except (TypeError, ValueError):
+                status_code = 500
+            if not (400 <= status_code < 600):
+                status_code = 500
+            await queue.put(("error", {"detail": str(detail), "status_code": status_code}))
 
     async def _send_cancel(self, worker: "WorkerConnection", request_id: str) -> None:
         """向本地 worker 下发取消帧：下游断连/超时后本地中止生成，不再空烧 token。"""
@@ -403,7 +410,18 @@ class TunnelManager:
                     finished = True
                     break
                 elif event_type == "error":
-                    err_text = f"data: {{\"type\":\"error\",\"detail\":{json.dumps(str(payload))}}}\n\n"
+                    # issue 14：区分流式/普通响应——流式仍下发 SSE error 事件；
+                    # 普通请求（dispatch_full）据 meta_out["error"] 聚合为非 2xx JSON 错误。
+                    if isinstance(payload, dict):
+                        err_detail = str(payload.get("detail") or "本地处理发生未知异常")
+                        err_status = int(payload.get("status_code") or 500)
+                    else:
+                        err_detail = str(payload)
+                        err_status = 500
+                    if meta_out is not None:
+                        meta_out["error"] = err_detail
+                        meta_out["status_code"] = err_status
+                    err_text = f"data: {{\"type\":\"error\",\"detail\":{json.dumps(err_detail)}}}\n\n"
                     yield err_text.encode("utf-8")
                     finished = True
                     break
@@ -453,6 +471,15 @@ class TunnelManager:
             chunks.append(chunk)
 
         full_body = b"".join(chunks)
+        # issue 14：本地错误帧（error frame）不能返回 HTTP 200 + SSE 文本。
+        # 普通 REST 请求聚合时若收到 error 帧，返回明确的非 2xx 状态码与可解析 JSON 错误。
+        if meta.get("error"):
+            err_status = int(meta.get("status_code") or 500)
+            if not (400 <= err_status < 600):
+                err_status = 500
+            detail = str(meta.get("error") or "本地处理发生未知异常")
+            json_body = json.dumps({"detail": detail, "error": detail}, ensure_ascii=False).encode("utf-8")
+            return err_status, {"content-type": "application/json; charset=utf-8"}, json_body
         # 还原本地 Worker 回传的真实状态码与响应头（此前硬编码 200，
         # 导致本地 403/401 等错误体被云端以 200 包裹，前端把错误体当业务数据渲染直接崩溃）
         resp_status = meta.get("status_code", 200)

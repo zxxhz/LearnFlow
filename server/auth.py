@@ -43,6 +43,7 @@ PUBLIC_EXACT = {
 PUBLIC_PREFIXES = (
     "/admin/assets/",
     "/app/assets/",
+    "/app/icons/",
     "/assets/",
     "/icons/",
     "/static/",
@@ -59,6 +60,7 @@ STATIC_EXEMPT_FILES = {
     "/robots.txt",
     "/app/favicon.ico",
     "/app/favicon.svg",
+    "/app/apple-touch-icon.png",
     "/app/manifest.webmanifest",
     "/app/manifest.json",
     "/app/sw.js",

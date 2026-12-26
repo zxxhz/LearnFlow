@@ -5,8 +5,16 @@ import react from "@vitejs/plugin-react";
 // 构建期：产物直接输出到 backend/app/static，由 FastAPI 托管（PRD §7.1）
 // 服务端镜像可通过 VITE_BASE=/app/ 指定子路径部署（公开首页 / 让位给空白备案页）；
 // 桌面端构建保持默认基路径 "/"。
+function normalizeViteBase(raw: string | undefined): string {
+  let base = String(raw || "/").trim();
+  if (!base || base === "." || base === "./") return "/";
+  if (!base.startsWith("/")) base = "/" + base;
+  if (!base.endsWith("/")) base += "/";
+  return base.replace(/\/{2,}/g, "/");
+}
+
 export default defineConfig({
-  base: (globalThis as any).process?.env?.VITE_BASE || "/",
+  base: normalizeViteBase((globalThis as any).process?.env?.VITE_BASE || "/"),
   plugins: [react()],
   server: {
     port: 5173,

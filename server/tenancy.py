@@ -89,10 +89,16 @@ def get_current_db() -> RelayDatabase:
 
 
 def reset_tenant_cache() -> None:
-    """测试辅助：清空实例缓存。"""
+    """清空实例缓存并关闭已缓存的库句柄（issue 24：避免覆盖/替换租户库时旧连接占用文件）。"""
     with _db_lock:
+        dbs = list(_db_cache.values())
         _db_cache.clear()
         _initialized_paths.clear()
+    for db in dbs:
+        try:
+            db.close_sync()
+        except Exception:  # noqa: BLE001
+            logger.debug("关闭租户库句柄失败（忽略）", exc_info=True)
 
 
 def mask_key(key: str) -> str:

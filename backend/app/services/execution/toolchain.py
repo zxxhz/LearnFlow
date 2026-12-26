@@ -412,17 +412,35 @@ def ascii_compiler(compiler: str) -> str:
 
 
 def ascii_workdir(workdir: str) -> str:
-    """工作目录非 ASCII 时改在别名基下新建（含源码、编译产物，调用链全 ASCII）。"""
+    """工作目录非 ASCII 时改在别名基下新建（含源码、编译产物，调用链全 ASCII）。
+
+    兼容旧调用：返回字符串。新调用方应调用 ascii_workdir_info 以区分
+    是否真的新建了独立目录，避免 Windows 8.3 短路径与原目录指向同一实体时误删原目录。
+    """
+    return ascii_workdir_info(workdir)[0]
+
+
+def ascii_workdir_info(workdir: str) -> tuple[str, bool]:
+    """返回 (实际使用的 ASCII 工作目录, 是否需要调用方清理原目录)。
+
+    只有真正新建了独立目录才返回 needs_cleanup=True。8.3 短路径只是同一目录的
+    别名（与原路径指向同一实体），原样返回 needs_cleanup=False，绝不可删除。
+    """
     if _is_ascii(workdir):
-        return workdir
+        return workdir, False
     base = _alias_base()
     if base is not None:
-        return tempfile.mkdtemp(prefix="learnflow-exec-", dir=base)
-    # 别名基不可用（只读沙箱等）：退 8.3 短路径，编译调用链保持全 ASCII
+        return tempfile.mkdtemp(prefix="learnflow-exec-", dir=base), True
+    # 别名基不可用（只读沙箱等）：退 8.3 短路径，编译调用链保持全 ASCII。
+    # 短路径名下就是原目录本身（同一实体），不新建、也不能让调用方清理。
     short = _short_ascii_path(workdir)
     if short:
-        return short
-    return workdir
+        try:
+            if os.path.samefile(short, workdir):
+                return short, False
+        except OSError:
+            return short, False
+    return workdir, False
 
 
 def _probe_version(cmd: list[str], timeout: float = 8.0) -> str:

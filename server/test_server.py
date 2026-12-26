@@ -160,6 +160,11 @@ def test_auth_and_api():
 
     env = IsolatedEnv().start()
     try:
+        # 隔离前端静态目录：默认 backend/app/static 可能是根路径构建（issue 26 下 / 会返回 SPA），
+        # 本测试固定校验 /app 基构建（或未构建）时 / 为空白备案页、/app/ 未鉴权 401。
+        from server.config import settings
+
+        settings.static_dir = env.tmp_dir / "static"
         client = TestClient(app)
 
         # 公开探针与空白首页

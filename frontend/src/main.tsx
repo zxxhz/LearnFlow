@@ -6,6 +6,7 @@ import App from "./App";
 import "katex/dist/katex.min.css";
 import "./styles/index.css";
 import { applyTheme, getTheme } from "./lib/theme";
+import { APP_BASE, appUrl } from "./lib/basePath";
 
 // 主题在首帧前应用，避免闪白/闪黑
 applyTheme(getTheme());
@@ -39,7 +40,7 @@ if (
 ) {
   window.addEventListener("load", () => {
     navigator.serviceWorker
-      .register("/sw.js", { scope: "/" })
+      .register(appUrl("sw.js"), { scope: APP_BASE })
       .then((reg) => {
         reg.onupdatefound = () => {
           const installingWorker = reg.installing;
@@ -67,11 +68,7 @@ const queryClient = new QueryClient({
   },
 });
 
-const viteBase =
-  typeof import.meta === "object" && (import.meta as any).env && (import.meta as any).env.BASE_URL
-    ? String((import.meta as any).env.BASE_URL)
-    : "/";
-const routerBasename = viteBase !== "/" ? viteBase.replace(/\/$/, "") : undefined;
+const routerBasename = APP_BASE !== "/" ? APP_BASE.replace(/\/$/, "") : undefined;
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

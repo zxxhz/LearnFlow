@@ -289,6 +289,8 @@ async def update_profile(body: UpdateProfileIn, db: AsyncSession = Depends(get_d
         profile.background_summary = body.background_summary.strip()
     if body.socratic_mode is not None:
         profile.socratic_mode = body.socratic_mode
+    # 人工编辑递增版本：进行中的后台画像演进任务按旧版本条件写入时将被丢弃
+    profile.revision = int(getattr(profile, "revision", 0) or 0) + 1
     profile.updated_at = utcnow_iso()
     await db.commit()
     await db.refresh(profile)
@@ -313,6 +315,8 @@ async def reset_profile(db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=503, detail=str(e)) from e
     profile.background_summary = ""
     profile.socratic_mode = True
+    # 重置递增版本：重置前启动的后台画像演进任务结果全部丢弃，不得恢复已清空内容
+    profile.revision = int(getattr(profile, "revision", 0) or 0) + 1
     profile.updated_at = utcnow_iso()
 
     # 清空所有认知盲区（C1，v0.5.10 体检）：物理删除记墓碑随 push 传播，否则

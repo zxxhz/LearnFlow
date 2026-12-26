@@ -126,6 +126,89 @@ def cmd_create_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sqlite_snapshot_verified(src_path: Path, dst_tmp: Path) -> None:
+    """issue 24：用 SQLite 在线备份 API 生成一致快照，并校验完整性后才切换。
+
+    - 源库可能处于 WAL 模式且正被写入：sqlite3 backup API 在单个读事务快照内
+      拷贝页（不会像逐文件复制那样主库/WAL/SHM 来自不同时刻）；
+    - 目标先写临时文件，PRAGMA integrity_check 通过后再替换正式文件；
+    - 替换前后统一清理目标残留的 -wal/-shm（旧目标配套文件不能与新主库混用）。
+    """
+    import sqlite3
+
+    src_conn = None
+    dst_conn = None
+    try:
+        # 只读方式打开源库（避免迁移时意外改源库/触发源库 checkpoint 副作用）
+        src_uri = src_path.resolve().as_uri() + "?mode=ro"
+        try:
+            src_conn = sqlite3.connect(src_uri, uri=True)
+        except sqlite3.Error:
+            src_conn = sqlite3.connect(str(src_path))
+        dst_conn = sqlite3.connect(str(dst_tmp))
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+        row = dst_conn.execute("PRAGMA integrity_check").fetchone()
+        check = str(row[0]).lower() if row else ""
+        if check != "ok":
+            raise SystemExit(f"旧版数据库快照完整性校验失败: {check or 'unknown'}")
+    finally:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except Exception:
+                pass
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except Exception:
+                pass
+
+
+def _sidecars(path: Path) -> tuple[Path, Path]:
+    return Path(str(path) + "-wal"), Path(str(path) + "-shm")
+
+
+def _unlink_quiet(paths) -> None:
+    for p in paths:
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _move_with_sidecars(src: Path, dst: Path) -> list[tuple[Path, Path]]:
+    """把 src（及其可能存在的 -wal/-shm）整体移到 dst，返回已移动的 (旧路径, 新路径) 供回滚。"""
+    moved: list[tuple[Path, Path]] = []
+    src_side = _sidecars(src)
+    dst_side = _sidecars(dst)
+    if not src.exists():
+        return moved
+    src.replace(dst)
+    moved.append((src, dst))
+    try:
+        for s, d in zip(src_side, dst_side):
+            if s.exists():
+                s.replace(d)
+                moved.append((s, d))
+    except OSError:
+        # 配套文件移动失败：撤销已移动部分并抛出，由调用方统一还原
+        _restore_moved(moved)
+        raise
+    return moved
+
+
+def _restore_moved(moved: list[tuple[Path, Path]]) -> None:
+    """按逆序把已移动文件还原回原路径（替换失败时恢复原目标）。"""
+    for old_path, new_path in reversed(moved):
+        try:
+            if new_path.exists():
+                new_path.replace(old_path)
+        except OSError:
+            pass
+
+
 def cmd_import_legacy(args: argparse.Namespace) -> int:
     admin_db.init_db_sync()
     if not admin_db.get_api_user_by_id(args.user_id):
@@ -137,13 +220,64 @@ def cmd_import_legacy(args: argparse.Namespace) -> int:
     if target.exists() and not args.force:
         raise SystemExit(f"目标租户库已存在: {target}（如需覆盖请加 --force）")
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(legacy, target)
-    for suffix in ("-wal", "-shm"):
-        sidecar = Path(str(legacy) + suffix)
-        if sidecar.exists():
-            shutil.copy2(sidecar, Path(str(target) + suffix))
+
+    # 目标库写入前先释放租户库缓存与句柄（issue 24：Windows 下旧句柄会阻止替换/删除）
     reset_tenant_cache()
-    print(f"已将旧版数据库复制到用户 {args.user_id} 的租户目录: {target}")
+    tmp_target = target.with_name(target.name + ".import_tmp")
+    backup = target.with_name(target.name + ".import_bak")
+    tmp_all = [tmp_target, *_sidecars(tmp_target)]
+    bak_all = [backup, *_sidecars(backup)]
+    target_all = [target, *_sidecars(target)]
+
+    # 上一次异常中断遗留：若备份在而正式目标缺失，先恢复备份再继续
+    if backup.exists() and not target.exists():
+        try:
+            _move_with_sidecars(backup, target)
+        except OSError:
+            pass
+    # 清理过期临时文件（不动 recovery 后仍存在的备份）
+    _unlink_quiet(tmp_all)
+    if backup.exists() and target.exists():
+        _unlink_quiet(bak_all)
+
+    # 1. 生成一致快照到临时文件并校验完整性（源库不受影响）
+    try:
+        _sqlite_snapshot_verified(legacy, tmp_target)
+    except SystemExit:
+        _unlink_quiet(tmp_all)
+        raise
+    except Exception as exc:
+        _unlink_quiet(tmp_all)
+        raise SystemExit(f"旧版数据库迁移失败（原目标未改动）: {exc}") from exc
+
+    # 2. 覆盖已有目标：先把原目标（含其 -wal/-shm 残留，即使主库缺失）整体移开，
+    #    成功替换后才删除旧份；任一步失败则还原原目标，避免「覆盖前先删旧 WAL/SHM」造成半更新。
+    moved_old: list[tuple[Path, Path]] = []
+    moved_new: list[tuple[Path, Path]] = []
+    try:
+        if target.exists():
+            moved_old = _move_with_sidecars(target, backup)
+        else:
+            # 仅有旧配套文件（主库缺失）：也移开，防止污染新库
+            for s, d in zip(_sidecars(target), _sidecars(backup)):
+                if s.exists():
+                    s.replace(d)
+                    moved_old.append((s, d))
+        moved_new = _move_with_sidecars(tmp_target, target)
+    except Exception as exc:
+        # 回滚：先撤回新文件（如已部分移入），再把旧目标/旧 WAL/SHM 还原
+        if moved_new:
+            _restore_moved(moved_new)
+        if moved_old:
+            _restore_moved(moved_old)
+        _unlink_quiet(tmp_all)
+        raise SystemExit(f"旧版数据库迁移失败（原目标已恢复）: {exc}") from exc
+
+    # 3. 成功切换后删除移开的旧目标与其配套文件、清理临时残留
+    _unlink_quiet(bak_all)
+    _unlink_quiet(tmp_all)
+    reset_tenant_cache()
+    print(f"已将旧版数据库快照迁移到用户 {args.user_id} 的租户目录: {target}")
     print("使用该用户的新访问 key 即可读到旧数据；原 data/relay.db 保持不动。")
     return 0
 

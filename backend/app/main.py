@@ -46,9 +46,14 @@ STATIC_DIR = _static_dir()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    from app.services.system import apply_pending_restore
+    from app.services.system import RestoreIncompleteError, apply_pending_restore
 
-    apply_pending_restore()  # 待恢复备份在连接数据库前生效
+    try:
+        apply_pending_restore()  # 待恢复备份在连接数据库前生效
+    except RestoreIncompleteError as e:
+        # 恢复失败且自动回滚不完整：必须暂停初始化（不建空库、不覆盖抢救现场）
+        logger.error("待恢复备份回滚不完整，暂停启动等待人工处理：%s", e)
+        raise
     await init_db()
 
     from app.sample_course import seed_sample_course

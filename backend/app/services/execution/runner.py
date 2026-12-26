@@ -371,11 +371,15 @@ def run_code_sync(language: str, code: str) -> dict:
                 }
             compiler = toolchain.ascii_compiler(compiler)
             original_workdir = workdir
-            workdir = toolchain.ascii_workdir(workdir)
-            if workdir != original_workdir:
-                # 切到 ASCII 别名目录后，首个含非 ASCII 路径的临时目录立即清理，
-                # 否则 finally 只删新目录，每次 C++ 运行都会泄漏一个旧目录
-                shutil.rmtree(original_workdir, ignore_errors=True)
+            workdir, replaced_workdir = toolchain.ascii_workdir_info(workdir)
+            if replaced_workdir and workdir != original_workdir and os.path.abspath(workdir) != os.path.abspath(original_workdir):
+                # 仅当确实新建了独立 ASCII 别名目录时，才清理原来含非 ASCII 路径的临时目录；
+                # 8.3 短路径只是原目录的别名（同一实体），清理它会把源码目录一起删掉。
+                try:
+                    if not os.path.samefile(workdir, original_workdir):
+                        shutil.rmtree(original_workdir, ignore_errors=True)
+                except OSError:
+                    shutil.rmtree(original_workdir, ignore_errors=True)
             src = _unique_file(workdir, ".cpp")
             exe = _unique_file(workdir, ".exe" if _IS_WINDOWS else "")
             with open(src, "w", encoding="utf-8") as f:

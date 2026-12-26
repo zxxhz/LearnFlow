@@ -222,15 +222,23 @@ async def parse_scanned_pdf_bank(
     return questions, skipped
 
 
-async def parse_bank_with_vision(db, data: bytes, filename: str) -> tuple[list[dict], dict]:
-    """题库解析统一入口：文字层 PDF 零 LLM 直取；扫描版 PDF 走视觉转写；其余格式原样同步解析。"""
+def parse_bank_with_vision(db, data: bytes, filename: str) -> tuple[list[dict], dict]:
+    """同步解析入口（仅非 PDF：xls/xlsx/csv/json/md/txt，供后台线程直接调用）。
+
+    PDF 需要异步文字层提取或视觉 LLM 转写，同步入口无法完成，遇到 PDF 会明确
+    抛出 RuntimeError；异步调用方请统一使用 parse_bank_with_vision_async
+    （内部把非 PDF 的同步解析放到线程池，避免阻塞事件循环）。
+    """
     if len(data) > MAX_BANK_BYTES:
         raise BankParseError("题库文件过大（上限 20MB）")
 
     low_name = (filename or "").lower()
     if not low_name.endswith(".pdf"):
         return parse_bank(data, filename)
+    raise RuntimeError("PDF 题库解析必须使用异步入口 parse_bank_with_vision_async")
 
+
+async def _parse_pdf_bank_with_vision(db, data: bytes, filename: str) -> tuple[list[dict], dict]:
     try:
         text, page_count = await asyncio.to_thread(extract_pdf_text, data)
     except Exception as e:  # noqa: BLE001
@@ -242,7 +250,17 @@ async def parse_bank_with_vision(db, data: bytes, filename: str) -> tuple[list[d
             raise _no_questions_error(skipped)
         return questions, build_bank_report(questions, skipped, filename, None)
 
-    questions, skipped = _parse_text_questions(text)
+    questions, skipped = await asyncio.to_thread(_parse_text_questions, text)
     if not questions:
         raise _no_questions_error(skipped)
     return questions, build_bank_report(questions, skipped, filename, None)
+
+
+async def parse_bank_with_vision_async(db, data: bytes, filename: str) -> tuple[list[dict], dict]:
+    """异步入口：非 PDF 的同步解析（大表格）放到线程池，避免冻结事件循环。"""
+    if len(data) > MAX_BANK_BYTES:
+        raise BankParseError("题库文件过大（上限 20MB）")
+    low_name = (filename or "").lower()
+    if not low_name.endswith(".pdf"):
+        return await asyncio.to_thread(parse_bank, data, filename)
+    return await _parse_pdf_bank_with_vision(db, data, filename)

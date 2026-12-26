@@ -115,6 +115,31 @@ struct BackendProcess {
 
 struct Backend(Mutex<Option<BackendProcess>>);
 
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogDecision {
+    Healthy,
+    Observe,
+    Restart,
+}
+
+/// 后台常驻看护的判定（纯函数便于单测）：
+/// - 健康检查成功：清零失败计数（Healthy）。
+/// - 进程已退出：立即 Restart（不需要等连续失败）。
+/// - 进程仍在运行但健康检查失败：累计到阈值 threshold 才 Restart，否则 Observe。
+fn watchdog_decision(child_exited: bool, healthy: bool, failures: u32, threshold: u32) -> WatchdogDecision {
+    if healthy {
+        return WatchdogDecision::Healthy;
+    }
+    if child_exited {
+        return WatchdogDecision::Restart;
+    }
+    if failures >= threshold.max(1) {
+        WatchdogDecision::Restart
+    } else {
+        WatchdogDecision::Observe
+    }
+}
+
 fn port() -> u16 {
     std::env::var("LEARNFLOW_PORT")
         .ok()
@@ -432,30 +457,62 @@ fn main() {
                         );
                     }
                 }
-                // 运行期 watchdog（无论首次是否由本壳拉起，崩溃/失联均自动回收旧句柄并重拉）
+                // 运行期 watchdog：区分「进程已退出」与「暂时无响应」。
+                // - 进程退出（try_wait 有子进程且已结束）：立即清理并重拉。
+                // - 进程仍在工作但健康检查连续失败达到阈值（默认 3 次；每轮 3s 间隔 +
+                //   最多 2s 探测超时，连续失败约 15s）：
+                //   才判定失联并重启，避免大表格同步解析等短暂阻塞事件循环被单次 2s
+                //   读超时误杀正在工作的后端。
+                const HEALTH_FAIL_THRESHOLD: u32 = 3;
+                let mut consecutive_health_failures: u32 = 0;
                 std::thread::spawn(move || loop {
                     std::thread::sleep(Duration::from_secs(3));
                     if EXITING.load(Ordering::Acquire) {
                         break;
                     }
-                    let child_exited = {
+                    let child_state = {
                         let state = handle.state::<Backend>();
                         let res = match state.0.lock() {
                             Ok(mut guard) => match guard.as_mut() {
-                                Some(pw) => matches!(pw.child.try_wait(), Ok(Some(_))),
-                                None => false,
+                                Some(pw) => match pw.child.try_wait() {
+                                    Ok(Some(_)) => 2u8, // 已退出
+                                    Ok(None) => 0u8,    // 仍在运行
+                                    Err(_) => 1u8,      // 查询异常：按健康检查判断
+                                },
+                                None => 3u8, // 无子进程句柄（如首次就绪由外部启动）
                             },
-                            Err(_) => false,
+                            Err(_) => 3u8,
                         };
                         res
                     };
-                    if !child_exited && backend_ready(port) {
+                    let child_exited = child_state == 2;
+                    let healthy = backend_ready(port);
+                    if healthy {
+                        consecutive_health_failures = 0;
+                        continue;
+                    }
+                    let decision = if child_exited {
+                        WatchdogDecision::Restart
+                    } else {
+                        consecutive_health_failures = consecutive_health_failures.saturating_add(1);
+                        watchdog_decision(false, healthy, consecutive_health_failures, HEALTH_FAIL_THRESHOLD)
+                    };
+                    if decision == WatchdogDecision::Observe {
+                        eprintln!(
+                            "[learnflow] 后端健康检查暂时无响应（{}/{}），继续观察…",
+                            consecutive_health_failures, HEALTH_FAIL_THRESHOLD
+                        );
                         continue;
                     }
                     if EXITING.load(Ordering::Acquire) {
                         break;
                     }
-                    eprintln!("[learnflow] 后端已失联或退出，尝试清理并重新拉起…");
+                    consecutive_health_failures = 0;
+                    if child_exited {
+                        eprintln!("[learnflow] 后端进程已退出，尝试清理并重新拉起…");
+                    } else {
+                        eprintln!("[learnflow] 后端连续健康检查失败，判定失联，尝试清理并重新拉起…");
+                    }
                     let old_proc = handle
                         .state::<Backend>()
                         .0
@@ -517,5 +574,24 @@ fn show_main(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{watchdog_decision, WatchdogDecision};
+
+    #[test]
+    fn single_timeout_does_not_restart_but_process_exit_does() {
+        // 单次健康检查超时（进程仍在运行）：只观察，不重启
+        assert_eq!(watchdog_decision(false, false, 1, 3), WatchdogDecision::Observe);
+        // 连续失败达到阈值：判定失联并重启
+        assert_eq!(watchdog_decision(false, false, 2, 3), WatchdogDecision::Observe);
+        assert_eq!(watchdog_decision(false, false, 3, 3), WatchdogDecision::Restart);
+        // 健康检查恢复成功：重置为 Healthy
+        assert_eq!(watchdog_decision(false, true, 2, 3), WatchdogDecision::Healthy);
+        // 进程真正退出：即使没有连续健康失败也立即重启
+        assert_eq!(watchdog_decision(true, false, 1, 3), WatchdogDecision::Restart);
+        assert_eq!(watchdog_decision(true, true, 0, 3), WatchdogDecision::Healthy);
     }
 }

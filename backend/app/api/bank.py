@@ -59,7 +59,7 @@ from app.services import bank as bank_service
 from app.services import bank_kp as bank_kp_service
 from app.services import exports as exports_service
 from app.services.bank import BankParseError, validate_question_images
-from app.services.bank_vision import parse_bank_with_vision
+from app.services.bank_vision import parse_bank_with_vision_async
 from app.services.images import compress_to_data_urls
 from app.services.llm import create_adapter_from_settings
 from app.services.prompt import render_prompt
@@ -153,7 +153,7 @@ async def import_analyze(file: UploadFile = File(...), db: AsyncSession = Depend
     """上传题库 → 解析预览（题数/分布/样题），不下发答案。扫描版 PDF 走视觉转写。"""
     data, name = await _read_upload(file)
     try:
-        questions, report = await parse_bank_with_vision(db, data, name)
+        questions, report = await parse_bank_with_vision_async(db, data, name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return BankAnalysisOut(
@@ -235,7 +235,7 @@ async def import_confirm(
     """确认导入：重新解析上传文件并落库（analyze/confirm 无状态，文件传两次）。"""
     data, file_name = await _read_upload(file)
     try:
-        questions, report = await parse_bank_with_vision(db, data, file_name)
+        questions, report = await parse_bank_with_vision_async(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if name.strip():
@@ -376,7 +376,7 @@ async def import_file_to_bank(
     bank = await _bank_or_404(db, bank_id)
     data, file_name = await _read_upload(file)
     try:
-        questions, report = await parse_bank_with_vision(db, data, file_name)
+        questions, report = await parse_bank_with_vision_async(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not questions:
@@ -400,7 +400,7 @@ async def replace_bank_analyze(
     bank = await _bank_or_404(db, bank_id)
     data, file_name = await _read_upload(file)
     try:
-        questions, report = await parse_bank_with_vision(db, data, file_name)
+        questions, report = await parse_bank_with_vision_async(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not questions:
@@ -422,7 +422,7 @@ async def replace_bank_confirm(
     bank = await _bank_or_404(db, bank_id)
     data, file_name = await _read_upload(file)
     try:
-        questions, report = await parse_bank_with_vision(db, data, file_name)
+        questions, report = await parse_bank_with_vision_async(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not questions:
@@ -513,6 +513,10 @@ async def draw_round(
 async def submit_attempt(
     body: BankAttemptRequest, db: AsyncSession = Depends(get_db)
 ):
+    # issue 07：请求可携带 attempt_id（网页端/重试/云端备份贯穿同一 ID）；限安全字符集
+    requested_id = (body.attempt_id or "").strip()
+    if requested_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", requested_id):
+        raise HTTPException(status_code=400, detail="attempt_id 格式无效")
     q = await db.get(BankQuestion, body.question_id)
     if q is None:
         raise HTTPException(status_code=404, detail="题目不存在")
@@ -524,9 +528,27 @@ async def submit_attempt(
         if fresh_q is None:
             raise HTTPException(status_code=404, detail="题目不存在或已被移除")
         q = fresh_q
+        # 幂等重试：同一 attempt_id 已存在则直接返回原结果，不重复落库
+        if requested_id:
+            existing_att = await db.get(BankAttempt, requested_id, populate_existing=True)
+            if existing_att is not None:
+                if existing_att.question_id != q.id:
+                    raise HTTPException(status_code=409, detail="attempt_id 已用于其他题目")
+                return BankAttemptResult(
+                    attempt_id=existing_att.id,
+                    passed=bool(existing_att.passed),
+                    is_doubtful=bool(existing_att.is_doubtful),
+                    user_answer=existing_att.content,
+                    answer=q.answer,
+                    correct_answer=bank_service.format_correct_answer(q),
+                    answer_raw=q.answer_raw,
+                    explanation=q.explanation,
+                    ai_explanation=q.ai_explanation or "",
+                )
         passed = bank_service.judge_answer(q.qtype, q.answer, body.content)
         user_ans = ",".join(x.strip().upper() for x in body.content if x and x.strip())
         attempt = BankAttempt(
+            **({"id": requested_id} if requested_id else {}),
             bank_id=q.bank_id,
             question_id=q.id,
             content=user_ans,
@@ -980,6 +1002,9 @@ async def update_bank(
             bank.name = body.name
         if body.ai_prompt is not None:
             bank.ai_prompt = body.ai_prompt
+        if body.name is not None or body.ai_prompt is not None:
+            # issue 20：元数据变更刷新版本号，同步新者胜与云端回传同版本
+            bank.updated_at = utcnow_iso()
         await db.commit()
         await db.refresh(bank)
         stats = await bank_service.bank_stats(db, bank)

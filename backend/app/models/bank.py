@@ -24,6 +24,9 @@ class QuestionBank(UUIDPk, UserIdMixin, CreatedAt, Base):
     source_file: Mapped[str] = mapped_column(String(300), default="")
     question_count: Mapped[int] = mapped_column(Integer, default=0)
     ai_prompt: Mapped[str] = mapped_column(Text, default="")
+    # 题库元数据版本号（issue 20）：名称/题量/提示词变更必须刷新，同步新者胜比较
+    # 与云端回传版本使用；空串视为最旧（存量行由 core/db.py 迁移回填）。
+    updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso)
 
 
 class BankQuestion(UUIDPk, UserIdMixin, CreatedAt, Base):

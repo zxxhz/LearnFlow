@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 from server.auth import require_token
 from server.config import settings
 from server.db import relay_db
-from server.llm import server_llm_service, validate_llm_base_url
+from server.llm import resolve_effective_ai_mode, server_llm_service, validate_llm_base_url
 from server.tenancy import (
     get_current_ai_usage_summary,
     get_current_llm_config,
@@ -130,6 +130,7 @@ async def sync_push(
             "message": "数据同步成功",
             "synced_at": result["synced_at"],
             "counts": result["counts"],
+            "unsupported_sync": result.get("unsupported_sync", []),
         }
     except Exception as e:
         logger.exception("数据落库异常")
@@ -171,9 +172,13 @@ class AiModeTestRequest(BaseModel):
 
 
 def _ai_mode_payload(cfg: dict[str, Any], include_usage: bool = True) -> dict[str, Any]:
+    decision = resolve_effective_ai_mode(cfg)
     payload: dict[str, Any] = {
         "ok": True,
         "ai_mode": cfg["ai_mode"],
+        "effective_ai_mode": decision["effective_ai_mode"],
+        "ai_available": decision["available"],
+        "ai_unavailable_reason": decision["reason"],
         "server_llm_configured": cfg["configured"],
         "server_llm_model": cfg["model"],
         "server_llm_base_url": cfg["base_url"],
@@ -253,12 +258,10 @@ def _config_payload() -> dict[str, Any]:
     tunnel_status = tunnel_manager.get_status()
     worker_online = tunnel_status["online"]
     configured_ai_mode = cfg["ai_mode"]
-    effective_ai_mode = (
-        "local"
-        if (configured_ai_mode == "local" and worker_online)
-        or (configured_ai_mode == "auto" and worker_online)
-        else "cloud"
-    )
+    # issue 25：effective_ai_mode 与调度器 dispatch_ai_request 同一决策逻辑；
+    # local 模式节点离线时返回 unavailable + 原因，不再误显示 cloud。
+    decision = resolve_effective_ai_mode(cfg)
+    effective_ai_mode = decision["effective_ai_mode"]
     return {
         "is_relay_server": True,
         "role": "server",
@@ -269,6 +272,8 @@ def _config_payload() -> dict[str, Any]:
         "token": "",
         "ai_mode": configured_ai_mode,
         "effective_ai_mode": effective_ai_mode,
+        "ai_available": decision["available"],
+        "ai_unavailable_reason": decision["reason"],
         "worker_online": worker_online,
         "server_llm_configured": cfg["configured"],
         "server_llm_model": cfg["model"],
@@ -304,12 +309,8 @@ async def relay_status():
     worker_online = tunnel_status["online"]
     cfg = get_current_llm_config()
     configured_ai_mode = cfg["ai_mode"]
-    effective_ai_mode = (
-        "local"
-        if (configured_ai_mode == "local" and worker_online)
-        or (configured_ai_mode == "auto" and worker_online)
-        else "cloud"
-    )
+    decision = resolve_effective_ai_mode(cfg)
+    effective_ai_mode = decision["effective_ai_mode"]
 
     return {
         "is_relay_server": True,
@@ -325,6 +326,8 @@ async def relay_status():
         "ai": {
             "mode": configured_ai_mode,
             "effective_mode": effective_ai_mode,
+            "available": decision["available"],
+            "unavailable_reason": decision["reason"],
             "server_llm_configured": cfg["configured"],
             "server_llm_model": cfg["model"],
             "server_llm_base_url": cfg["base_url"],
@@ -336,6 +339,8 @@ async def relay_status():
         },
         "worker_online": worker_online,
         "effective_ai_mode": effective_ai_mode,
+        "ai_available": decision["available"],
+        "ai_unavailable_reason": decision["reason"],
         "storage": {
             "db_path": str(relay_db.db_path),
             "stats": db_stats,

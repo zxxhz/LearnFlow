@@ -4,7 +4,8 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import type { MindMapCrossLink, MindMapDetail, MindMapNode } from "../../lib/types";
-import { findNodeInTree } from "../../lib/mindmap";
+import { findNodeInTree, resolveMindmapDetail, rememberMindmapLocalSnapshot, getMindmapLocalSnapshot, markMindmapSnapshotSynced } from "../../lib/mindmap";
+import { MindmapAutosaver, type MindmapSaveStatus } from "../../lib/mindmapSave";
 import { notify } from "../../lib/notify";
 import { Button, Input, Modal, Spinner, Textarea , ConfirmDialog } from "../../components/ui";
 import FontSizeControl from "../../components/FontSizeControl";
@@ -84,13 +85,16 @@ export default function MindMapCanvasPage() {
 
   // 本地树状态缓存，支持秒级即时操作与防抖保存
   const [treeData, setTreeData] = useState<MindMapNode | null>(null);
-  const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "unsaved">("saved");
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 在途保存 Promise：Agent 回包时若有旧树 PUT 还在飞，需要在其完成后补写一次最新树
-  const savePromiseRef = useRef<Promise<void> | null>(null);
-  const saveStatusRef = useRef<"saved" | "saving" | "unsaved">("saved");
+  const [saveStatus, setSaveStatus] = useState<MindmapSaveStatus>("saved");
+  // 串行自动保存器：编辑版本递增、同一时刻只发一个 PUT、只有最新版本成功才清除未保存状态
+  const autosaverRef = useRef<MindmapAutosaver<MindMapNode> | null>(null);
+  const saveStatusRef = useRef<MindmapSaveStatus>("saved");
   // 最新本地树快照：Agent 回包冲刷待存改动时按此落库
   const treeDataRef = useRef<MindMapNode | null>(null);
+  // 当前页最新连线快照供详情 settings 合并回本地缓存
+  const mapDetailRef = useRef<MindMapDetail | null>(null);
+  // 已加载到画布的导图 id：切换导图时无条件接收新树，不沿用上一张导图的编辑态
+  const loadedMapIdRef = useRef<string | null>(null);
 
   // 快捷重命名或新增节点模态框
   const [editingNode, setEditingNode] = useState<{ id: string; title: string } | null>(null);
@@ -99,11 +103,18 @@ export default function MindMapCanvasPage() {
 
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const { data: mapDetail, isLoading, error } = useQuery({
+  const { data: rawMapDetail, isLoading, error } = useQuery({
     queryKey: ["mindmap", mapId],
-    queryFn: () => api.mindmaps.get(mapId!),
+    queryFn: () => api.mindmaps.get(mapId!) as unknown,
     enabled: !!mapId,
   });
+  // 统一详情结构：优先恢复完整树 root 与 settings（含 cross_links），兼容旧 nodes；
+  // 云端命中但缺少可用节点时回退上一次本地已加载/编辑的节点
+  const mapDetail = useMemo<MindMapDetail | null>(
+    () => resolveMindmapDetail(rawMapDetail, mapId ? getMindmapLocalSnapshot(mapId) : null),
+    [rawMapDetail, mapId]
+  );
+  mapDetailRef.current = mapDetail;
 
   const [crossLinks, setCrossLinks] = useState<MindMapCrossLink[]>([]);
   // 最新连线快照（render 期同步）：Agent 回包等异步闭包里做悬空清理时不能读到旧列表
@@ -114,17 +125,26 @@ export default function MindMapCanvasPage() {
   const [linkRelationLabel, setLinkRelationLabel] = useState("底层基于");
 
   useEffect(() => {
-    if (mapDetail?.root) {
-      setTreeData((prev) => {
-        // 本地存在未保存的编辑时不覆盖，防止保存回包/缓存刷新打断正在输入的内容
-        if (prev && saveStatusRef.current !== "saved") return prev;
-        return mapDetail.root;
+    if (!mapDetail || !mapId) return;
+    setTreeData((prev) => {
+      // 切换导图时直接接收新导图的树；同一导图内本地存在未保存编辑时不覆盖，
+      // 防止保存回包/缓存刷新打断正在输入的内容
+      if (prev && loadedMapIdRef.current === mapId && saveStatusRef.current !== "saved") {
+        return prev;
+      }
+      loadedMapIdRef.current = mapId;
+      rememberMindmapLocalSnapshot(mapId, {
+        root: mapDetail.root,
+        settings: mapDetail.settings,
       });
-    }
-    if (mapDetail?.settings?.cross_links) {
+      return mapDetail.root;
+    });
+    if (Array.isArray(mapDetail.settings?.cross_links)) {
       setCrossLinks(mapDetail.settings.cross_links);
+    } else {
+      setCrossLinks([]);
     }
-  }, [mapDetail?.id, mapDetail?.updated_at, mapDetail?.settings?.cross_links]);
+  }, [mapDetail, mapId]);
 
   const saveCrossLinks = async (nextLinks: MindMapCrossLink[]) => {
     const prevLinks = crossLinksRef.current;
@@ -133,6 +153,7 @@ export default function MindMapCanvasPage() {
     const newSettings = { ...(mapDetail?.settings || {}), cross_links: nextLinks };
     try {
       await api.mindmaps.update(mapId, { settings: newSettings });
+      rememberMindmapLocalSnapshot(mapId, { settings: newSettings });
       queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
         old ? { ...old, settings: newSettings } : old
       );
@@ -144,85 +165,88 @@ export default function MindMapCanvasPage() {
     }
   };
 
-  // 实际落库一次树：防抖保存与 Agent 回包前的冲刷共用
-  const putTree = useCallback(
-    (tree: MindMapNode): Promise<void> => {
-      if (!mapId) return Promise.resolve();
-      const put: Promise<void> = api.mindmaps
-        .update(mapId, { root: tree })
-        .then(() => {
-          setSaveStatus("saved");
-          saveStatusRef.current = "saved";
-          queryClient.invalidateQueries({ queryKey: ["mindmaps"] });
-          // 同步详情缓存，防止 15s staleTime 内重进页面读到旧树覆盖刚保存的内容
+  // 最新本地树快照：保留当前树的本地副本，云端命中但缺少树/设置时可回退；
+  // 本地待存快照的 pending 标记在下一次编辑/最新保存成功时更新
+  useEffect(() => {
+    treeDataRef.current = treeData;
+    if (!treeData || !mapId) return;
+    rememberMindmapLocalSnapshot(mapId, {
+      root: treeData,
+      settings: mapDetailRef.current?.settings,
+    });
+  }, [treeData, mapId]);
+
+  // 串行自动保存：编辑版本递增、同一时刻只有一个 PUT 在途、只有最新版本成功才清除未保存状态
+  useEffect(() => {
+    if (!mapId) return;
+    saveStatusRef.current = "saved";
+    setSaveStatus("saved");
+    // 注意：回包判断必须基于本实例自己的版本（切换导图时旧实例仍在途，不能误用新实例版本）
+    let saver: MindmapAutosaver<MindMapNode> | null = null;
+    saver = new MindmapAutosaver<MindMapNode>({
+      debounceMs: 800,
+      persist: async (tree, version) => {
+        await api.mindmaps.update(mapId, { root: tree });
+        // 只有最新版本回包才同步详情缓存；迟到的旧回包不得覆盖后续编辑后的本地树与本地快照
+        if (saver?.isLatestVersion(version)) {
+          markMindmapSnapshotSynced(mapId, tree);
+          // 注意：详情加载 effect 会用归一化后的树再次 remember，这里不携带 pending，
+          // 因此先显式清掉 pending 并保留树，避免待存标记被重新带回来
+          rememberMindmapLocalSnapshot(mapId, {
+            root: tree,
+            settings: mapDetailRef.current?.settings,
+            pending: false,
+          });
           queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
             old ? { ...old, root: tree } : old
           );
-        })
-        .catch(() => {
-          setSaveStatus("unsaved");
-          saveStatusRef.current = "unsaved";
-        })
-        .finally(() => {
-          if (savePromiseRef.current === put) savePromiseRef.current = null;
-        });
-      savePromiseRef.current = put;
-      return put;
-    },
-    [mapId, queryClient]
-  );
+        }
+        queryClient.invalidateQueries({ queryKey: ["mindmaps"] });
+      },
+      onStatus: (status) => {
+        if (autosaverRef.current !== saver) return;
+        saveStatusRef.current = status;
+        setSaveStatus(status);
+      },
+    });
+    autosaverRef.current = saver;
+    // 上次离开时仍有未确认落库的本地编辑（例如关闭页面/网络失败）：重开后自动补发一次
+    const recovered = getMindmapLocalSnapshot(mapId);
+    if (recovered?.pending && recovered.root) {
+      saver.markDirty(recovered.root);
+    }
+    return () => {
+      // 卸载/切换导图：把最新未保存快照排入串行队列后立即落库
+      saver?.dispose();
+      if (autosaverRef.current === saver) autosaverRef.current = null;
+    };
+  }, [mapId, queryClient]);
 
   // 冲刷在途/待存的本地保存：取消未触发的防抖并立即按当前本地树落库，再等在途 PUT 结束。
   // Agent 回包覆盖本地树前必须调用，否则防抖 PUT 可能晚于 Agent 落库把旧树覆盖回去
   const flushPendingSave = useCallback((): Promise<void> => {
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (saveStatusRef.current !== "saved" && treeDataRef.current) {
-      putTree(treeDataRef.current);
-    }
-    return (savePromiseRef.current ?? Promise.resolve()).catch(() => {});
-  }, [putTree]);
+    return autosaverRef.current ? autosaverRef.current.flush() : Promise.resolve();
+  }, []);
 
-  // 防抖异步自动保存树数据
+  // 防抖异步自动保存树数据：每次编辑立即递增版本，并先同步详情缓存/本地快照，
+  // 即使旧保存回包迟到或立即离开再打开，详情页也能读到最新编辑
   const saveTreeDebounced = useCallback(
     (newTree: MindMapNode) => {
-      setSaveStatus("saving");
-      saveStatusRef.current = "saving";
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = setTimeout(() => {
-        putTree(newTree);
-      }, 800);
+      treeDataRef.current = newTree;
+      autosaverRef.current?.markDirty(newTree);
+      if (mapId) {
+        rememberMindmapLocalSnapshot(mapId, {
+          root: newTree,
+          settings: mapDetailRef.current?.settings,
+          pending: true,
+        });
+        queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
+          old ? { ...old, root: newTree } : old
+        );
+      }
     },
-    [putTree]
+    [mapId, queryClient]
   );
-
-  // 卸载时若有待保存的防抖任务立即落库，防止快速返回列表页丢失最后一次编辑
-  useEffect(() => {
-    treeDataRef.current = treeData;
-  }, [treeData]);
-  // 卸载冲刷：防抖未触发（timer 在）或已触发但 PUT 失败（status 停在 unsaved）都
-  // 补发一次保存，防止快速返回列表页丢失最后一次编辑（体检 P2：旧条件只在 timer
-  // 存在时补救，防抖已触发但保存失败的「未保存」态卸载后无人重试）。fire-and-forget
-  // 不 await；无新防抖任务且已有在途 PUT 时不重复写同一棵树
-  useEffect(() => {
-    return () => {
-      const hadPendingTimer = saveTimerRef.current !== null;
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      if (
-        mapId &&
-        treeDataRef.current &&
-        saveStatusRef.current !== "saved" &&
-        (hadPendingTimer || !savePromiseRef.current)
-      ) {
-        api.mindmaps.update(mapId, { root: treeDataRef.current }).catch(() => {});
-      }
-    };
-  }, [mapId]);
 
   // 节点更新调度
   const updateTreeNode = useCallback(

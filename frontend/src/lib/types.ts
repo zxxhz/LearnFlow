@@ -68,6 +68,10 @@ export interface SectionReviseRequest {
   instruction: string;
   apply?: boolean;
   revised_markdown?: string | null;
+  /** 预览阶段返回的文档基准版本；应用时回传用于并发冲突检测 */
+  base_version?: number | null;
+  /** 预览阶段返回的段落内容哈希；应用时回传用于检测段落已被改动 */
+  section_hash?: string | null;
 }
 
 export interface SectionPracticeImpact {
@@ -85,6 +89,9 @@ export interface SectionReviseResponse {
   revised_markdown: string;
   applied: boolean;
   updated_full_markdown?: string | null;
+  /** 预览阶段返回：文档基准版本与段落内容哈希（应用时回传以检测并发修改） */
+  document_version?: number | null;
+  section_hash?: string | null;
   /** apply 成功后返回：该段落挂载的知识点及其练习数量（空 = 无下游练习） */
   affected_practice?: SectionPracticeImpact[];
 }
@@ -975,6 +982,9 @@ export interface MindMapDetail {
   course_id?: string | null;
   created_at: string;
   updated_at: string;
+  /** 云端详情是否含有真实树数据；false 表示 root 为服务端合成的空根 */
+  has_tree?: boolean;
+  node_count?: number;
 }
 
 export interface MindMapCreateInput {
@@ -1037,6 +1047,8 @@ export interface MindMapNodeQASSEEvent {
 export type RelayConnectionState = "connected" | "connecting" | "disconnected" | "error";
 
 export type RelayAiMode = "cloud" | "local" | "auto";
+/** 服务端统一下发的实际生效模式；unavailable 表示当前配置无法提供 AI 服务 */
+export type RelayEffectiveAiMode = "cloud" | "local" | "unavailable";
 
 export interface RelayConfig {
   enabled: boolean;
@@ -1046,7 +1058,9 @@ export interface RelayConfig {
   server_token_masked?: string;
   auto_sync?: boolean;
   ai_mode?: RelayAiMode;
-  effective_ai_mode?: "cloud" | "local";
+  effective_ai_mode?: RelayEffectiveAiMode;
+  ai_available?: boolean;
+  ai_unavailable_reason?: string;
   status?: RelayConnectionState;
   last_sync_at?: string | null;
   last_error?: string | null;
@@ -1066,7 +1080,9 @@ export interface RelayStatus {
   server_url?: string;
   connected?: boolean;
   ai_mode?: RelayAiMode;
-  effective_ai_mode?: "cloud" | "local";
+  effective_ai_mode?: RelayEffectiveAiMode;
+  ai_available?: boolean;
+  ai_unavailable_reason?: string;
   last_sync_at?: string | null;
   last_error?: string | null;
   latency_ms?: number | null;
@@ -1083,7 +1099,9 @@ export interface RelayStatus {
   };
   ai?: {
     mode?: RelayAiMode;
-    effective_mode?: "cloud" | "local";
+    effective_mode?: RelayEffectiveAiMode;
+    ai_available?: boolean;
+    ai_unavailable_reason?: string;
     server_llm_configured?: boolean;
     server_llm_model?: string;
     server_llm_base_url?: string;
@@ -1096,6 +1114,21 @@ export interface RelayTestResult {
   latency_ms?: number;
 }
 
+export interface RelaySyncUnsupportedItem {
+  entity: string;
+  count?: number;
+  reason?: string;
+}
+
+export interface RelaySyncConflictItem {
+  kind?: string;
+  id?: string;
+  resolution?: string;
+  local_updated_at?: string;
+  cloud_updated_at?: string;
+  [key: string]: unknown;
+}
+
 export interface RelaySyncResult {
   ok: boolean;
   message: string;
@@ -1104,12 +1137,20 @@ export interface RelaySyncResult {
   pushed_count?: number;
   details?: Record<string, any>;
   action?: "pull" | "push" | "both";
+  /** push/both 响应：云端暂不支持/未同步的实体列表 */
+  unsupported_sync?: RelaySyncUnsupportedItem[];
+  /** pull/both 响应：未同步实体列表（exercises / exercise_attempts 等） */
+  unsupported?: RelaySyncUnsupportedItem[];
+  /** pull/both 响应：同步冲突记录（保留本地较新版本待推送） */
+  conflicts?: RelaySyncConflictItem[];
 }
 
 export interface RelayAiModeResult {
   ok: boolean;
   ai_mode: RelayAiMode;
-  effective_ai_mode?: "cloud" | "local";
+  effective_ai_mode?: RelayEffectiveAiMode;
+  ai_available?: boolean;
+  ai_unavailable_reason?: string;
   message?: string;
 }
 
@@ -1160,6 +1201,9 @@ export interface ServerAIUsageSummary {
 
 export interface ServerLLMConfig {
   ai_mode: RelayAiMode;
+  effective_ai_mode?: RelayEffectiveAiMode;
+  ai_available?: boolean;
+  ai_unavailable_reason?: string;
   server_llm_configured: boolean;
   server_llm_model: string;
   server_llm_base_url: string;

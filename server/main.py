@@ -40,9 +40,9 @@ from server.auth import (
     render_token_entry_html,
 )
 from server.config import settings
-from server.db import relay_db
+from server.db import question_content_digest, relay_db
 from server.llm import dispatch_ai_request, server_llm_service
-from server.prompt import DEFAULT_BANK_AI_PROMPT, build_server_explain_messages
+from server.prompt import DEFAULT_BANK_AI_PROMPT, build_server_explain_messages, judge_answer
 from server.tenancy import (
     get_current_ai_usage_summary,
     get_current_llm_config,
@@ -74,6 +74,8 @@ class BankAttemptRequest(BaseModel):
     question_id: str
     content: list[str] = Field(default_factory=list)
     is_doubtful: bool = False
+    # issue 07：请求/备份/重试贯穿同一作答 ID（可选；缺省由服务端生成）
+    attempt_id: str | None = Field(default=None, max_length=64)
 
 
 class BankExplainRequest(BaseModel):
@@ -412,6 +414,16 @@ async def polish_bank_prompt(request: Request):
 @app.post("/api/banks/attempts")
 async def submit_bank_attempt(body: BankAttemptRequest):
     """提交作答并即时判分（服务端独立运行直接判题落库，离线与多端同步全闭环）。"""
+    # 云端原生（本地节点离线）：按同一 attempt_id 幂等落库；判分以云端结果为准
+    def _submit_cloud() -> dict[str, Any]:
+        return relay_db.submit_bank_attempt(
+            body.question_id,
+            body.content,
+            body.is_doubtful,
+            attempt_id=body.attempt_id,
+            created_at=None,
+        )
+
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
@@ -420,7 +432,8 @@ async def submit_bank_attempt(body: BankAttemptRequest):
             # 仅本地成功时云端备份落库（保证离线与双向同步数据一致）
             if 200 <= status_code < 300:
                 try:
-                    await relay_db.submit_bank_attempt(body.question_id, body.content, body.is_doubtful)
+                    # issue 07：贯穿同一作答 ID，并保存本地权威判分结果（不重新判分）
+                    await _backup_attempt_to_cloud(body, resp_body, status_code)
                 except Exception as e:
                     logger.warning("作答云端备份落库失败（不影响本地结果）: %s", e)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
@@ -428,10 +441,68 @@ async def submit_bank_attempt(body: BankAttemptRequest):
             logger.warning("作答隧道转发本地失败，回退云端判分: %s", e)
 
     try:
-        result = await relay_db.submit_bank_attempt(body.question_id, body.content, body.is_doubtful)
+        result = await _submit_cloud()
         return result
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+async def _backup_attempt_to_cloud(body: BankAttemptRequest, resp_body: bytes, status_code: int) -> None:
+    """issue 07：把本地权威作答结果按同一 ID 备份到云端（不重新判分）。"""
+    if not (200 <= status_code < 300):
+        return
+    try:
+        local_res = json.loads(resp_body.decode("utf-8") or "{}")
+    except Exception:
+        local_res = {}
+    if not isinstance(local_res, dict):
+        local_res = {}
+    attempt_id = str(local_res.get("attempt_id") or body.attempt_id or "").strip() or None
+    passed = local_res.get("passed")
+    if passed is None:
+        # 本地结果缺判分时再按当前题目判一次，仍保证同一 ID 与撤回口径
+        q = await relay_db.get_question_by_id(body.question_id)
+        passed = judge_answer(
+            str((q or {}).get("qtype") or "single"),
+            str((q or {}).get("answer") or ""),
+            body.content,
+        )
+    created_at = local_res.get("created_at") or local_res.get("answered_at") or None
+    await relay_db.submit_bank_attempt(
+        body.question_id,
+        body.content,
+        body.is_doubtful,
+        attempt_id=attempt_id,
+        passed=bool(passed),
+        created_at=created_at if isinstance(created_at, str) and created_at else None,
+        force_local_result=True,
+    )
+
+
+@app.post("/api/banks/attempts/{attempt_id}/revoke")
+async def revoke_bank_attempt(attempt_id: str):
+    """issue 07：撤回答作（贯穿同一 attempt_id；本地在线优先本地执行再备份云端）。"""
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "POST", f"/api/banks/attempts/{attempt_id}/revoke"
+            )
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.revoke_bank_attempt(attempt_id)
+                except LookupError:
+                    pass  # 本地已撤回/云端无此记录，保持与本地一致的响应
+                except Exception as e:
+                    logger.warning("撤回云端备份失败（不影响本地结果）: %s", e)
+            return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("撤回隧道转发本地失败，回退云端撤回: %s", e)
+    try:
+        return await relay_db.revoke_bank_attempt(attempt_id)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.get("/api/banks/{bank_id}")
@@ -551,6 +622,8 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
             if not q_fb:
                 yield f"data: {json.dumps({'type': 'error', 'detail': '题目不存在'}, ensure_ascii=False)}\n\n".encode("utf-8")
                 return
+            # issue 23：生成前记录题目内容摘要，回写前比对，变化则丢弃旧结果
+            q_digest_fb = question_content_digest(q_fb)
             bank_fb = await relay_db.get_bank(q_fb["bank_id"]) or {}
             sys_p, msgs = build_server_explain_messages(bank_fb, q_fb, body.picked)
             acc: list[str] = []
@@ -567,7 +640,7 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
             full = "".join(acc).strip()
             if full:
                 try:
-                    await relay_db.save_question_ai_explanation(question_id, full)
+                    await relay_db.save_question_ai_explanation(question_id, full, expected_digest=q_digest_fb)
                 except Exception as save_err:
                     logger.warning("缓存云端 AI 解析失败: %s", save_err)
             yield b'data: {"type": "done"}\n\n'
@@ -584,6 +657,8 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
     q = await relay_db.get_question_by_id(question_id)
     if not q:
         raise HTTPException(status_code=404, detail="题目不存在")
+    # issue 23：生成前保存题目内容版本摘要，回写前比对（变化则丢弃旧解析）
+    q_digest = question_content_digest(q)
     bank = await relay_db.get_bank(q["bank_id"]) or {}
 
     sys_prompt, messages = build_server_explain_messages(bank, q, body.picked)
@@ -604,7 +679,9 @@ async def ai_explain_bank_question(question_id: str, body: BankExplainRequest, r
         full_text = "".join(accumulated).strip()
         if full_text:
             try:
-                await relay_db.save_question_ai_explanation(question_id, full_text)
+                await relay_db.save_question_ai_explanation(
+                    question_id, full_text, expected_digest=q_digest
+                )
             except Exception as e:
                 logger.warning("缓存云端 AI 解析失败: %s", e)
 
@@ -643,24 +720,32 @@ async def update_bank_question(question_id: str, request: Request):
 
 @app.patch("/api/banks/{bank_id}")
 async def update_bank(bank_id: str, request: Request):
-    """更新题库名称或自定义 AI 提示词。"""
+    """更新题库名称或自定义 AI 提示词（issue 20：元数据变更刷新云端版本号）。"""
     body = await _read_json_dict(request)
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "PATCH", f"/api/banks/{bank_id}", body=json.dumps(body).encode("utf-8")
             )
-            if 200 <= status_code < 300 and "ai_prompt" in body:
+            if 200 <= status_code < 300 and any(k in body for k in ("ai_prompt", "name")):
                 try:
-                    await relay_db.update_bank_prompt(bank_id, str(body["ai_prompt"]))
+                    await relay_db.update_bank_metadata(
+                        bank_id,
+                        name=body.get("name") if "name" in body else None,
+                        ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
+                    )
                 except Exception as e:
-                    logger.warning("题库提示词云端备份失败（不影响本地结果）: %s", e)
+                    logger.warning("题库元数据云端备份失败（不影响本地结果）: %s", e)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
         except Exception as e:
             logger.warning("题库更新隧道转发本地失败，回退云端: %s", e)
 
-    if "ai_prompt" in body:
-        ok = await relay_db.update_bank_prompt(bank_id, str(body["ai_prompt"]))
+    if "ai_prompt" in body or "name" in body:
+        ok = await relay_db.update_bank_metadata(
+            bank_id,
+            name=body.get("name") if "name" in body else None,
+            ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
+        )
         if not ok:
             raise HTTPException(status_code=404, detail="题库不存在")
     bank = await relay_db.get_bank(bank_id)
@@ -704,16 +789,39 @@ async def get_mindmaps_list():
 
 @app.get("/api/mindmaps/{mindmap_id}")
 async def get_mindmap_detail(mindmap_id: str):
-    """获取思维导图详情。"""
+    """获取思维导图详情（issue 08：统一 MindMapDetail 结构）。
+
+    - 云端命中且能恢复出完整树（raw_json.root 优先，兼容旧 nodes）→ 直接返回云端统一结构；
+    - 云端命中但该旧记录没有任何树数据（has_tree=False），或云端未命中 → 本地 Worker 在线时
+      回退代理本地（本地未找到/出错再回落云端结果，最后 404）。
+    """
     mm = await relay_db.get_mindmap(mindmap_id)
-    if mm:
+    cloud_has_tree = bool(mm and mm.get("has_tree"))
+    if mm and cloud_has_tree:
         return mm
+
     if tunnel_manager.is_worker_online():
         try:
-            status_code, _, body = await tunnel_manager.dispatch_full("GET", f"/api/mindmaps/{mindmap_id}")
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/mindmaps/{mindmap_id}"
+            )
+            if 200 <= status_code < 300:
+                try:
+                    local_mm = json.loads(body.decode("utf-8"))
+                except Exception:
+                    local_mm = None
+                # 本地详情与云端统一结构对齐：补 settings 默认 dict 等
+                if isinstance(local_mm, dict):
+                    return local_mm
+                return Response(content=body, status_code=status_code, media_type="application/json")
+            if mm:
+                return mm
             return Response(content=body, status_code=status_code, media_type="application/json")
         except Exception:
             pass
+
+    if mm:
+        return mm
     raise HTTPException(status_code=404, detail="思维导图不存在")
 
 
@@ -1116,9 +1224,71 @@ def _render_app_unavailable_page() -> str:
 <body style="font-family: sans-serif; padding: 32px;">前端页面尚未构建，请重新构建服务端镜像后访问 /app/。</body></html>"""
 
 
+# issue 26：从构建产物 index.html 推断 Vite base（"/app/" 或 "/"），
+# 兼容根路径部署与 /app/ 子路径部署（Docker 以 VITE_BASE=/app/ 构建）。
+_SPA_BASE_RE = re.compile(
+    r"""(?:src|href)\s*=\s*["']([^"']*?)(?:assets/|manifest\.webmanifest|favicon\.ico|favicon\.svg|icons/)""",
+    re.IGNORECASE,
+)
+
+
+def _detect_spa_base(static_root: Path) -> Optional[str]:
+    """从构建产物 index.html 推断 Vite 基路径："/"、"/app/" 等；无法判断返回 None。"""
+    index_html = static_root / "index.html"
+    try:
+        head = index_html.read_text(encoding="utf-8", errors="ignore")[:20000]
+    except Exception:
+        return None
+    m = _SPA_BASE_RE.search(head)
+    if m:
+        prefix = m.group(1) or "/"
+        if not prefix.startswith("/"):
+            prefix = "/" + prefix
+        base = "/" + prefix.strip("/")
+        return base if base == "/" else base + "/"
+    return None
+
+
+def _spa_file_response(target: Path, static_root: Path, url_path: str) -> Optional[FileResponse]:
+    """在 static_root 内安全定位静态文件并返回响应（越界 403，缺失 None）。"""
+    try:
+        resolved = target.resolve()
+        resolved.relative_to(static_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if not resolved.is_file():
+        return None
+    media_type, _ = mimetypes.guess_type(str(resolved))
+    name = resolved.name.lower()
+    headers: dict[str, str] = {}
+    if name == "sw.js":
+        media_type = "application/javascript"
+        headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        headers["Service-Worker-Allowed"] = url_path.rsplit("/", 1)[0] + "/"
+    elif name == "manifest.webmanifest":
+        media_type = "application/manifest+json"
+        headers["Cache-Control"] = "no-cache"
+    return FileResponse(resolved, media_type=media_type, headers=headers)
+
+
 @app.get("/", include_in_schema=False)
 async def serve_public_homepage():
-    """公开首页：空白页面 + 底部备案号（登录后的 /app 与管理后台不显示备案信息）。"""
+    """公开首页：空白页面 + 底部备案号（登录后的 /app 与管理后台不显示备案信息）。
+
+    issue 26：若前端构建基路径为 "/"（根路径部署），根路径直接返回 SPA index；
+    只有 /app/ 基路径构建（默认 Docker 部署）时 "/" 才是公开空白备案页。
+    """
+    try:
+        static_root = settings.static_dir.resolve()
+        index_html = static_root / "index.html"
+        if _detect_spa_base(static_root) == "/" and index_html.is_file():
+            return FileResponse(
+                index_html, media_type="text/html", headers={"Cache-Control": "no-cache"}
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
     return HTMLResponse(
         content=_render_blank_homepage(),
         headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
@@ -1127,6 +1297,18 @@ async def serve_public_homepage():
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon_empty():
+    """issue 26：根路径构建时优先返回静态目录的 favicon.ico，缺失再 204。"""
+    try:
+        static_root = settings.static_dir.resolve()
+        icon = static_root / "favicon.ico"
+        if (
+            _detect_spa_base(static_root) == "/"
+            and icon.is_file()
+            and icon.resolve().is_relative_to(static_root)
+        ):
+            return FileResponse(icon, media_type="image/x-icon")
+    except Exception:
+        pass
     return Response(status_code=204)
 
 
@@ -1165,7 +1347,11 @@ async def serve_admin_ui(rest: str = ""):
 @app.get("/app/", include_in_schema=False)
 @app.get("/app/{static_file:path}", include_in_schema=False)
 async def serve_app_spa(static_file: str = ""):
-    """LearnFlow 网页 SPA（挂载在 /app/，由 API key 鉴权进入）。"""
+    """LearnFlow 网页 SPA（挂载在 /app/，由 API key 鉴权进入）。
+
+    issue 26：无论构建基路径是 / 还是 /app/，都以静态目录中 index.html 引用的
+    基路径为准；/app/* 始终可访问静态资源与 SPA 回退（/app/ 子路径部署）。
+    """
     static_root = settings.static_dir.resolve()
     if static_file:
         target_path = (static_root / static_file).resolve()
@@ -1174,9 +1360,10 @@ async def serve_app_spa(static_file: str = ""):
         except ValueError:
             raise HTTPException(status_code=403, detail="Forbidden")
         if target_path.is_file():
-            media_type, _ = mimetypes.guess_type(str(target_path))
-            return FileResponse(target_path, media_type=media_type)
-        if static_file.startswith("assets/"):
+            resp = _spa_file_response(target_path, static_root, "/app/" + static_file)
+            if resp is not None:
+                return resp
+        if static_file.startswith(("assets/", "icons/")):
             raise HTTPException(status_code=404, detail="Not Found")
 
     index_html = static_root / "index.html"
@@ -1185,6 +1372,43 @@ async def serve_app_spa(static_file: str = ""):
             index_html, media_type="text/html", headers={"Cache-Control": "no-cache"}
         )
     return HTMLResponse(content=_render_app_unavailable_page(), status_code=503)
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_root_spa_fallback(full_path: str = ""):
+    """根路径构建（VITE_BASE=/）时的静态资源与 SPA 兜底（issue 26）。
+
+    - 构建基路径为 /app/ 时：根路径不提供 SPA，未匹配路由 404（/ 仍是公开空白首页）；
+    - 构建基路径为 / 时：静态资源按静态目录返回（越界 403、assets 缺失 404），
+      其余前端路由回退 index.html。API 与管理后台路径不走此兜底。
+    """
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    if full_path == "admin" or full_path.startswith("admin/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    if full_path.startswith("ws/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    static_root = settings.static_dir.resolve()
+    if _detect_spa_base(static_root) != "/":
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if full_path:
+        candidate = static_root / full_path
+        try:
+            resp = _spa_file_response(candidate, static_root, "/" + full_path)
+        except HTTPException:
+            raise
+        if resp is not None:
+            return resp
+        if full_path.startswith(("assets/", "icons/")):
+            raise HTTPException(status_code=404, detail="Not Found")
+    index_html = static_root / "index.html"
+    if index_html.is_file():
+        return FileResponse(
+            index_html, media_type="text/html", headers={"Cache-Control": "no-cache"}
+        )
+    raise HTTPException(status_code=404, detail="Not Found")
 
 
 def run():

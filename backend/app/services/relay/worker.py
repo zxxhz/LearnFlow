@@ -275,6 +275,7 @@ async def handle_relay_request(
             "type": "error",
             "request_id": request_id,
             "detail": "本地任务已被取消",
+            "status_code": 499,
         })
         raise
     except Exception as exc:
@@ -283,4 +284,5 @@ async def handle_relay_request(
             "type": "error",
             "request_id": request_id,
             "detail": f"本地执行异常: {exc}",
+            "status_code": 500,
         })

@@ -5,6 +5,8 @@ import os
 import secrets
 import shutil
 import socket
+import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -13,6 +15,10 @@ from app.core.config import APP_VERSION, settings
 logger = logging.getLogger(__name__)
 
 RESTORE_FLAG = ".restore-pending"
+
+
+class RestoreIncompleteError(RuntimeError):
+    """恢复失败且自动回滚不完整：调用方必须暂停初始化（避免用空库覆盖现场）。"""
 
 
 # ---------- 访问令牌 ----------
@@ -150,6 +156,7 @@ def lan_urls() -> list[str]:
 # ---------- 备份 / 恢复 ----------
 
 BACKUP_KEEP = 10  # 备份保留份数，超出自动淘汰最旧
+_BACKUP_LOCK = threading.Lock()  # 串行化备份：避免并发任务互相淘汰/覆盖压缩包与轮转竞争
 
 
 def backups_dir() -> Path:
@@ -197,8 +204,13 @@ def create_backup() -> Path:
     """打包数据目录核心资产（app.db + courses/ + banks/ + 镜像配置）到 backups/。返回 zip 路径。"""
     import time
 
-    from app.core.db import engine
+    # 并发保护：同一进程两个备份任务串行执行，避免共用的临时快照被对方删除/占用
+    # 以及轮转在写入期间淘汰文件。每个任务仍使用独立的临时目录，双重隔离。
+    with _BACKUP_LOCK:
+        return _create_backup_locked(time)
 
+
+def _create_backup_locked(time) -> Path:
     # 后台仍在生成章节时提示（不阻断）：DB 与 courses/ 文件可能逻辑不一致
     try:
         from app.services.generation import pipeline as _pipeline
@@ -208,12 +220,21 @@ def create_backup() -> Path:
     except Exception:  # noqa: BLE001
         pass
 
-    dest = backups_dir() / f"backup-{utcnow_compact()}.zip"
-    # VACUUM INTO 要求目标文件不存在，先清残留（上次崩溃可能留下）
-    snapshot = settings.data_dir / f".backup-snapshot-{os.getpid()}.db"
-    snapshot.unlink(missing_ok=True)
+    backup_dir = backups_dir()
+    ts = utcnow_compact()
+    dest = backup_dir / f"backup-{ts}.zip"
+    # 同毫秒兜底：用 '_' 后缀（字典序晚于 '.'，基础名保持最早）并按序号零填充，
+    # 文件名冲突时绝不覆盖已有归档，轮转/列表仍按时间序排列。
+    seq = 1
+    while dest.exists():
+        dest = backup_dir / f"backup-{ts}_{seq:03d}.zip"
+        seq += 1
+    # 每次备份独立临时目录（不再只按 PID 命名）：即使未来去掉锁也不会互相删除/占用快照
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".backup-work-", dir=settings.data_dir))
+    snapshot = tmp_dir / "snapshot.db"
+    partial = tmp_dir / f"{dest.name}.partial"
     try:
-        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+        with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as z:
             # 不 dispose 共享连接池（v0.5.2 体检 P3）：VACUUM INTO 用独立连接即可拿到
             # 一致快照；dispose 清掉空闲连接会让备份瞬间的并发请求全部重建连接抖动
             import sqlite3
@@ -270,8 +291,22 @@ def create_backup() -> Path:
                     indent=2,
                 ),
             )
+        # 发布前校验完整性：损坏/截断的半成品绝不进入 backups/ 被用户当成有效备份
+        with zipfile.ZipFile(partial) as zc:
+            bad = zc.testzip()
+            if bad is not None:
+                raise RuntimeError(f"备份归档 CRC 校验失败：{bad}")
+            if "app.db" not in zc.namelist():
+                raise RuntimeError("备份归档缺少 app.db")
+        os.replace(partial, dest)
+    except Exception:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
-        snapshot.unlink(missing_ok=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     _rotate_backups()
     return dest
 
@@ -329,8 +364,11 @@ def _validate_backup_zip(zpath: Path) -> zipfile.ZipFile:
 def apply_pending_restore() -> None:
     """启动早于 init_db 调用：把标记的备份覆盖回数据目录。
 
-    安全顺序：完整校验（CRC + app.db + 路径穿越）→ 解压到暂存目录 → 删旧数据 → 原子搬入。
-    校验或解压失败时旧数据原封不动；任何失败都不留 .restore-pending，避免后端每次启动崩溃死循环。
+    安全顺序：完整校验（CRC + app.db + 路径穿越）→ 每次恢复独立暂存目录解压 →
+    旧数据移入独立抢救区 → 搬入新数据 → 成功后清理旧数据。
+    搬入途中失败时自动把已移出的旧数据搬回原位；任何回滚失败都会抛出
+    RestoreIncompleteError 让启动暂停，绝不让 init_db 在残缺目录上建空库，
+    也绝不再用同一个暂存目录覆盖上一次的抢救数据。
     """
     flag = settings.data_dir / RESTORE_FLAG
     if not flag.exists():
@@ -352,18 +390,28 @@ def apply_pending_restore() -> None:
         _abort(str(e))
         return
 
-    staging = settings.data_dir / ".restore-staging"
+    # 每次恢复使用独立暂存目录（时间戳+随机后缀）：即使上次恢复失败留下了
+    # 抢救现场，本次也不会清理/覆盖它，旧副本在用户确认成功前始终保留。
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    staging = settings.data_dir / f".restore-staging-{stamp}-{secrets.token_hex(4)}"
+    # 旧数据单独放进另一个独立抢救目录：搬入新数据时无需从 staging 里排除它，
+    # 也不会被后续任何一次恢复的 staging 清理波及。
+    rescued = settings.data_dir / f".restore-rescued-{stamp}-{secrets.token_hex(4)}"
+    moved_out: list[tuple[Path, Path]] = []  # (原位置, 暂存位置)
+    moved_in: list[tuple[Path, Path]] = []  # (staging 内源, 数据目录目标)
+    committed = False
     try:
-        # 先完整解压到暂存目录——磁盘满/中途失败时旧数据仍完好。
+        # 先完整解压到独立暂存目录——磁盘满/中途失败时旧数据仍完好。
         # v0.5.8 体检 P2：解压总量上限 2GB——zip-slip 已有防护，但高压缩比
         # 异常备份可在启动时写满磁盘（本地信任边界内，属纵深防御）
         _RESTORE_MAX_UNCOMPRESSED = 2 * 1024**3
         total_unc = sum(m.file_size for m in z.infolist())
         if total_unc > _RESTORE_MAX_UNCOMPRESSED:
+            z.close()
             _abort(f"备份解压体积超上限（{total_unc // (1024**2)}MB > 2048MB），疑似异常备份，已中止")
             return
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
         z.extractall(staging)
         z.close()
@@ -385,12 +433,11 @@ def apply_pending_restore() -> None:
             except Exception as e:  # noqa: BLE001
                 logger.warning("读取备份 meta.json 失败（忽略）：%s", e)
 
-        # 旧库先挪进暂存目录而不是直接删：move 阶段中途失败时，
-        # 旧数据 + 完整备份都还在，可手工恢复（而不是两头全丢）。
+        # 旧库先挪进独立抢救目录而不是直接删：move 阶段中途失败时可自动回滚，
+        # 不能回滚时旧数据 + 完整备份都还在（而不是两头全丢）。
         # 镜像配置一并入列：备份里没有时按"恢复到备份时点"语义清掉，
         # 有时随后由解压产物覆盖
-        rescued = staging / "_rescued_old"
-        rescued.mkdir(exist_ok=True)
+        rescued.mkdir(parents=True)
         for victim in (
             settings.db_path,
             Path(str(settings.db_path) + "-wal"),
@@ -401,24 +448,70 @@ def apply_pending_restore() -> None:
             settings.data_dir / "mirror_selection.json",
         ):
             if victim.exists():
-                shutil.move(str(victim), str(rescued / victim.name))
+                saved_to = rescued / victim.name
+                shutil.move(str(victim), str(saved_to))
+                moved_out.append((victim, saved_to))
 
         for entry in list(staging.iterdir()):
-            if entry.name == "_rescued_old":
-                continue
             target = settings.data_dir / entry.name
+            if target.exists():
+                # 备份里出现未列入受害清单的同名条目（如用户额外目录）：
+                # 同样先挪进抢救区再搬入，保证可回滚
+                backup_old = rescued / f"extra-{entry.name}"
+                if target.is_dir():
+                    shutil.move(str(target), str(backup_old))
+                else:
+                    shutil.move(str(target), str(backup_old))
+                moved_out.append((target, backup_old))
             shutil.move(str(entry), str(target))
+            moved_in.append((entry, target))
+
+        committed = True
+        flag.unlink(missing_ok=True)
+        # 确认恢复成功后只清理本次的暂存空壳与旧数据抢救目录；
+        # 历史上其它恢复留下的任何 .restore-* 现场一律不动。
         shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(rescued, ignore_errors=True)
+        logger.info("备份恢复完成")
     except Exception as e:  # noqa: BLE001
-        # 关键：失败时保留暂存目录（内含完整备份 + 被救回的旧数据），绝不删除
-        logger.exception(
-            "备份恢复失败。旧数据与备份已保留在 %s（内含 _rescued_old/），可手工恢复",
-            staging,
-        )
-        _abort(f"恢复执行失败：{e}；数据已保留在 {staging}")
-        return
-    flag.unlink(missing_ok=True)
-    logger.info("备份恢复完成")
+        rollback_errors: list[str] = []
+        # 1. 把已搬入的新数据退回暂存目录（staging 此时仍存在，或被部分搬空）
+        for src, target in reversed(moved_in):
+            try:
+                if target.exists():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(target), str(src))
+            except Exception as re:  # noqa: BLE001
+                rollback_errors.append(f"退回新数据 {target}: {re}")
+        # 2. 把旧数据从抢救目录搬回原位（此时原位应已空出）
+        for original, saved_to in reversed(moved_out):
+            try:
+                if saved_to.exists():
+                    if original.exists():
+                        # 原位有无法识别的冲突残留：保留抢救副本，不覆盖
+                        rollback_errors.append(f"原位仍有内容，旧副本保留在 {saved_to}")
+                        continue
+                    original.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(saved_to), str(original))
+            except Exception as re:  # noqa: BLE001
+                rollback_errors.append(f"回滚旧数据 {original}: {re}")
+        if rollback_errors:
+            # 自动回滚不完整：保留 flag 并抛出，让 lifespan 暂停初始化。
+            # 旧数据在 rescued/（或原位已恢复），绝不让 init_db 建空库覆盖现场。
+            logger.exception(
+                "备份恢复失败且自动回滚不完整：%s；旧数据保留在 %s，新备份数据保留在 %s",
+                "；".join(rollback_errors), rescued, staging,
+            )
+            raise RestoreIncompleteError(
+                f"恢复失败且自动回滚不完整：{e}；旧数据保留在 {rescued}，"
+                f"已解压备份保留在 {staging}，请手工核对后重试"
+            ) from e
+        # 自动回滚成功：旧数据已恢复原位，清理本次临时目录并清掉待恢复标记
+        # （避免下次启动反复失败）；历史恢复的抢救目录仍原样保留。
+        logger.exception("备份恢复失败，已自动回滚到原数据：%s", e)
+        flag.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(rescued, ignore_errors=True)
 
 
 def utcnow_compact() -> str:

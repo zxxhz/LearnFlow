@@ -25,6 +25,7 @@ from app.models.base import utcnow_iso
 from app.services.generation.indexing import rebuild_sections
 from app.services.generation.knowledge import parse_chapter_output
 from app.services.generation.highlight import create_auto_highlights
+from app.services.document_guard import ImportedDocumentError, ensure_document_mutable
 from app.services.exercise import delete_kp_exercises, purge_document_exercises
 from app.services.llm import create_adapter_from_settings
 from app.services.llm.errors import LLMError
@@ -85,6 +86,7 @@ async def run_chapter(
     auto_highlight: bool | None = None,
 ) -> None:
     """生成单章：LLM → 落盘 → 重建索引 → 知识点/出卡 → 状态推进。异常向上抛。"""
+    ensure_document_mutable(doc, action="regenerate")
     doc.status = "generating"
     doc.error = None
     doc.updated_at = utcnow_iso()
@@ -156,8 +158,10 @@ async def run_chapter(
     ).all()
     old_kp_ids = [k.id for k in old_kps]
     if old_kp_ids:
-        # 练习挂在知识点上，随知识点重建一并重置
-        affected_quiz_ids = await delete_kp_exercises(db, old_kp_ids)
+        # 练习挂在知识点上，随知识点重建一并全量重置（含小测题，属明确重建整个知识点）
+        affected_quiz_ids = await delete_kp_exercises(
+            db, old_kp_ids, include_quizzes=True
+        )
         await db.execute(delete(KnowledgePoint).where(KnowledgePoint.document_id == doc.id))
         # 被连带删空的小测壳行一并清理，避免章节重建后留下无题空壳
         from app.services.quiz import cleanup_empty_quizzes
@@ -254,23 +258,29 @@ async def run_chapter(
     )
 
 
-async def _mark_failed(db: AsyncSession, doc: Document, exc: Exception) -> None:
-    # 先回滚半套的索引/KP/高亮写入：直接在脏会话上标 failed 会把
-    # 半构建的 sections 与旧正文一起提交，锚点全部失配
+async def _mark_failed(db: AsyncSession, document_id: str, exc: Exception) -> str:
+    """回滚主会话半套写入，用独立短会话按 ID 记录章节失败，返回原始错误信息。
+
+    回滚后主会话中的 ORM 对象全部过期，访问 doc.id / doc.chapter_index 可能触发
+    隐式异步查询而抛 MissingGreenlet；因此调用方须在回滚前保存标量 ID 并传入。
+    """
     try:
         await db.rollback()
     except Exception:  # noqa: BLE001
-        pass
-    # 回滚后 doc 可能脱离会话，重新取一次再标记
-    fresh = await db.get(Document, doc.id)
-    if fresh is None:
-        return
-    fresh.status = "failed"
-    fresh.error = getattr(exc, "message", None) or str(exc)
-    fresh.updated_at = utcnow_iso()
-    await db.commit()
-    doc.status = fresh.status
-    doc.error = fresh.error
+        logger.exception("chapter %s: 回滚失败会话异常", document_id)
+    error = getattr(exc, "message", None) or str(exc)
+    try:
+        async with async_session_factory() as failed_db:
+            fresh = await failed_db.get(Document, document_id)
+            if fresh is None:
+                return error
+            fresh.status = "failed"
+            fresh.error = error
+            fresh.updated_at = utcnow_iso()
+            await failed_db.commit()
+    except Exception:  # noqa: BLE001
+        logger.exception("chapter %s: 标记失败状态失败", document_id)
+    return error
 
 
 async def run_course(course_id: str) -> None:
@@ -289,24 +299,33 @@ async def run_course(course_id: str) -> None:
                     .order_by(Document.chapter_index)
                 )
             ).all()
-            for doc in docs:
+            doc_ids = [d.id for d in docs]
+            for doc_id in doc_ids:
+                # 上一章失败会回滚并过期会话对象，下章严格按 ID 重新加载
+                doc = await db.get(Document, doc_id, populate_existing=True)
+                course = await db.get(Course, course_id, populate_existing=True)
+                if doc is None or course is None:
+                    continue
                 if doc.status == "done":
                     continue
+                chapter_index = doc.chapter_index
                 try:
                     await run_chapter(db, course, doc, auto_highlight=auto_highlight)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    logger.exception("chapter %s failed", doc.id)
-                    await _mark_failed(db, doc, e)
+                    logger.exception("chapter %s failed", doc_id)
+                    error = await _mark_failed(db, doc_id, e)
                     publish(
                         course_id,
-                        {"type": "chapter_failed", "index": doc.chapter_index, "error": doc.error},
+                        {"type": "chapter_failed", "index": chapter_index, "error": error},
                     )
-            course.status = "ready"
-            course.updated_at = utcnow_iso()
-            await db.commit()
-            publish(course_id, {"type": "course_done", "status": course.status})
+            course = await db.get(Course, course_id, populate_existing=True)
+            if course is not None:
+                course.status = "ready"
+                course.updated_at = utcnow_iso()
+                await db.commit()
+                publish(course_id, {"type": "course_done", "status": course.status})
     except asyncio.CancelledError:
         logger.info("course generation cancelled: %s", course_id)
     except Exception:
@@ -348,6 +367,7 @@ async def queue_single_document(
         doc = await db.get(Document, document_id)
         if doc is None:
             raise LookupError("文档不存在")
+        ensure_document_mutable(doc, action="regenerate")
         course_id = doc.course_id
         if is_running(course_id):
             raise RuntimeError("该课程的生成任务正在进行中，请稍后再试")
@@ -370,6 +390,7 @@ async def queue_single_document(
                     doc = await db.get(Document, document_id)
                     if course is None or doc is None:
                         return
+                    chapter_index = doc.chapter_index
                     try:
                         await run_chapter(
                             db, course, doc, instruction, auto_highlight=auto_highlight
@@ -378,9 +399,16 @@ async def queue_single_document(
                         raise
                     except Exception as e:
                         logger.exception("regenerate chapter %s failed", document_id)
-                        await _mark_failed(db, doc, e)
-                        publish(course_id, {"type": "chapter_failed", "index": doc.chapter_index, "error": doc.error})
-                    publish(course_id, {"type": "course_done", "status": course.status})
+                        error = await _mark_failed(db, document_id, e)
+                        publish(
+                            course_id,
+                            {"type": "chapter_failed", "index": chapter_index, "error": error},
+                        )
+                    fresh_course = await db.get(Course, course_id, populate_existing=True)
+                    publish(
+                        course_id,
+                        {"type": "course_done", "status": fresh_course.status if fresh_course else "ready"},
+                    )
             finally:
                 if _tasks.get(course_id) is task:
                     _tasks.pop(course_id, None)

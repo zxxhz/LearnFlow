@@ -1,6 +1,7 @@
 // 全局错误边界：捕获渲染期异常，避免整个应用白屏（PRD 工程规范）
 // compact 模式：块级使用（如阅读页单段落），异常只降级当前块，不拖垮整页
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { APP_BASE } from "../lib/basePath";
 
 interface Props {
   children: ReactNode;
@@ -60,7 +61,7 @@ export default class ErrorBoundary extends Component<Props, State> {
             </button>
             <button
               type="button"
-              onClick={() => (window.location.href = "/")}
+              onClick={() => (window.location.href = APP_BASE)}
               className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm text-white hover:bg-brand-700"
             >
               返回首页

@@ -6,7 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
 from app.models import Annotation, Document, Section
-from app.models.base import utcnow_iso
 from app.schemas.course import RegenerateRequest
 from app.schemas.document import (
     CompareHighlightItem,
@@ -17,10 +16,15 @@ from app.schemas.document import (
     SectionReviseRequest,
     SectionReviseResponse,
 )
+from app.services.document_guard import ensure_document_mutable
 from app.services.generation import pipeline
 from app.services.generation.highlight import find_candidate_anchors
 from app.services.exercise import summarize_section_practice_impact
-from app.services.revision import apply_section_revision, review_section_revision
+from app.services.revision import (
+    apply_section_revision,
+    review_section_revision,
+    section_content_hash,
+)
 from app.services.sections_text import load_document_markdown
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -144,12 +148,10 @@ async def revise_section(
 ):
     """单段落手术式重写与核验（决策4）：支持核查质疑并局部替换，无需整章推倒重来。"""
     doc = await _get_doc(db, document_id)
-    if doc.source == "imported":
-        # 与 regenerate 同一不变量：导入的文档保留原文（apply 阶段会真实改写 current.md）
-        raise HTTPException(
-            status_code=400,
-            detail="导入的文档保留原文，不支持 AI 修订重写。",
-        )
+    try:
+        ensure_document_mutable(doc, action="revise")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     sec = (
         await db.scalars(
             select(Section).where(
@@ -161,7 +163,9 @@ async def revise_section(
         raise HTTPException(status_code=404, detail="指定的段落不存在")
 
     if not body.apply:
-        # 审校与方案生成阶段
+        # 审校与方案生成阶段：在进入 LLM 前记录基准版本与段落哈希（TOCTOU 不跨 LLM 窗口）
+        preview_version = doc.version
+        preview_hash = section_content_hash(load_document_markdown(doc), sec.order_index)
         if not body.instruction.strip():
             raise HTTPException(status_code=400, detail="质疑或调整要求不能为空")
         orig_raw, result = await review_section_revision(
@@ -174,23 +178,32 @@ async def revise_section(
             explanation=result.explanation,
             revised_markdown=result.revised_markdown,
             applied=False,
+            document_version=preview_version,
+            section_hash=preview_hash,
         )
     else:
         # 应用修订替换阶段
         revised_text = body.revised_markdown
         if not revised_text or not revised_text.strip():
             raise HTTPException(status_code=400, detail="修订后的正文不能为空")
-        # 内容变更刷新新者胜时间戳（v0.5.8 全量体检 P1-5）：修订应用前刷新，
-        # 使其随 apply_section_revision 的事务一并落库，pull 合并护栏才能感知本地较新
-        doc.updated_at = utcnow_iso()
+        # 内容变更刷新新者胜时间戳（v0.5.8 全量体检 P1-5）：由 apply_section_revision
+        # 在版本条件写入的同一事务内刷新 updated_at，冲突回滚时不落库
         try:
             new_full_md = await apply_section_revision(
-                db, doc, sec, revised_text.strip()
+                db,
+                doc,
+                sec,
+                revised_text.strip(),
+                base_version=body.base_version,
+                section_hash=body.section_hash,
             )
         except ValueError as e:
             msg = str(e)
-            status = 409 if "变更" in msg or "范围" in msg else 400
+            status = 409 if ("变更" in msg or "冲突" in msg) else 400
             raise HTTPException(status_code=status, detail=msg) from e
+        except Exception:
+            await db.rollback()
+            raise
         # 下游一致性：汇总挂在该段上的练习，供前端提示"是否重新生成本节练习"
         affected_practice = await summarize_section_practice_impact(db, document_id, section_id)
         return SectionReviseResponse(
@@ -208,17 +221,18 @@ async def revise_section(
 @router.post("/{document_id}/regenerate")
 async def regenerate(document_id: str, body: RegenerateRequest, db: AsyncSession = Depends(get_db)):
     doc = await _get_doc(db, document_id)
-    if doc.source == "imported":
-        raise HTTPException(
-            status_code=400,
-            detail="导入的文档保留原文，不支持重新生成；如需 AI 重写，请新建课程后学习。",
-        )
+    try:
+        ensure_document_mutable(doc, action="regenerate")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     try:
         await pipeline.queue_single_document(
             document_id, body.instruction, auto_highlight=body.auto_highlight
         )
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except pipeline.ImportedDocumentError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"ok": True}

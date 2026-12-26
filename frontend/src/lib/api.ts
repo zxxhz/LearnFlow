@@ -416,7 +416,9 @@ export async function getRelayAiMode(): Promise<RelayAiModeResult> {
       return {
         ok: true,
         ai_mode: cfg.ai_mode ?? "auto",
-        effective_ai_mode: cfg.effective_ai_mode ?? "cloud",
+        effective_ai_mode: cfg.effective_ai_mode,
+        ai_available: cfg.ai_available,
+        ai_unavailable_reason: cfg.ai_unavailable_reason,
       };
     }
     throw err;
@@ -442,6 +444,8 @@ export async function setRelayAiMode(mode: RelayAiMode): Promise<RelayAiModeResu
         ok: true,
         ai_mode: updated.ai_mode ?? mode,
         effective_ai_mode: updated.effective_ai_mode,
+        ai_available: updated.ai_available,
+        ai_unavailable_reason: updated.ai_unavailable_reason,
       };
     }
     throw err;
@@ -771,10 +775,15 @@ export const api = {
         method: "POST",
         ...jsonBody({ mode, size }),
       }),
-    attempt: (questionId: string, content: string[], is_doubtful?: boolean) =>
+    attempt: (questionId: string, content: string[], is_doubtful?: boolean, attemptId?: string) =>
       request<BankAttemptResult>("/banks/attempts", {
         method: "POST",
-        ...jsonBody({ question_id: questionId, content, is_doubtful: is_doubtful ?? false }),
+        ...jsonBody({
+          question_id: questionId,
+          content,
+          is_doubtful: is_doubtful ?? false,
+          ...(attemptId ? { attempt_id: attemptId } : {}),
+        }),
       }),
     revokeAttempt: (attemptId: string) =>
       request<{ ok: boolean; question_id: string }>(`/banks/attempts/${attemptId}/revoke`, {

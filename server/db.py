@@ -7,6 +7,7 @@
 """
 import asyncio
 from contextlib import contextmanager
+import hashlib
 import threading
 import json
 import logging
@@ -71,6 +72,248 @@ def _sanitize_images_update(raw: Any) -> list[str]:
     return out
 
 
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _legacy_nodes_to_root(nodes: Any, title: str = "新建思维导图") -> dict[str, Any]:
+    """旧版云端只存 nodes 列表时的兼容转换：nodes 作为根节点的子分支。"""
+    if isinstance(nodes, dict):
+        return nodes
+    if not isinstance(nodes, list):
+        nodes = []
+
+    def _conv(item: Any) -> Optional[dict[str, Any]]:
+        if not isinstance(item, dict):
+            return None
+        children = item.get("children")
+        conv_children = []
+        if isinstance(children, list):
+            for c in children:
+                cc = _conv(c)
+                if cc is not None:
+                    conv_children.append(cc)
+        raw_title = item.get("title") or item.get("text") or ""
+        return {
+            "id": str(item.get("id") or uuid.uuid4().hex[:12]),
+            "title": str(raw_title).strip() or "未命名概念",
+            "summary": str(item.get("summary") or ""),
+            "detail": str(item.get("detail") or ""),
+            "children": conv_children,
+            "collapsed": bool(item.get("collapsed", False)),
+        }
+
+    children = [c for c in (_conv(n) for n in nodes) if c is not None]
+    return {
+        "id": "root",
+        "title": str(title or "").strip() or "新建思维导图",
+        "summary": "",
+        "detail": "",
+        "children": children,
+        "collapsed": False,
+    }
+
+
+def _count_mindmap_nodes(node: Any) -> int:
+    if not isinstance(node, dict) or not node:
+        return 0
+    n = 1
+    children = node.get("children")
+    if isinstance(children, list):
+        for c in children:
+            n += _count_mindmap_nodes(c)
+    return n
+
+
+def _normalize_mindmap_detail(row: dict[str, Any]) -> dict[str, Any]:
+    """把云端 minds 行（新旧快照）统一为 MindMapDetail 结构。
+
+    优先从 raw_json 恢复桌面端上传的完整 root / settings（横向连线存于
+    settings.cross_links）；旧版只有 nodes 列的行转换为 root 子分支。
+    """
+    raw = _parse_json_obj(row.get("raw_json"))
+    title = str(row.get("title") or raw.get("title") or "新建思维导图")
+
+    raw_root = raw.get("root")
+    if not isinstance(raw_root, dict) or not raw_root:
+        raw_nodes = raw.get("nodes")
+        if isinstance(raw_nodes, dict) and raw_nodes:
+            raw_root = raw_nodes
+        elif isinstance(raw_nodes, list) and raw_nodes:
+            raw_root = _legacy_nodes_to_root(raw_nodes, title)
+
+    col_nodes: Any = row.get("nodes")
+    if isinstance(col_nodes, str):
+        try:
+            col_nodes = json.loads(col_nodes)
+        except Exception:
+            col_nodes = []
+    if not isinstance(col_nodes, (list, dict)):
+        col_nodes = []
+
+    if not isinstance(raw_root, dict) or not raw_root:
+        if isinstance(col_nodes, list) and col_nodes:
+            raw_root = _legacy_nodes_to_root(col_nodes, title)
+        elif isinstance(col_nodes, dict) and col_nodes:
+            raw_root = col_nodes
+        else:
+            raw_root = {
+                "id": "root",
+                "title": title,
+                "summary": "",
+                "detail": "",
+                "children": [],
+                "collapsed": False,
+            }
+
+    raw_settings = raw.get("settings")
+    if isinstance(raw_settings, dict):
+        settings = dict(raw_settings)
+    elif isinstance(row.get("settings"), dict):
+        settings = dict(row["settings"])
+    else:
+        settings = {}
+
+    # nodes 保留旧字段兼容：旧行给旧列表，新行若没有 nodes 列则给 root 子分支
+    if isinstance(col_nodes, list) and col_nodes:
+        legacy_nodes = col_nodes
+    elif isinstance(col_nodes, dict) and col_nodes:
+        legacy_nodes = [col_nodes]
+    else:
+        ch = raw_root.get("children")
+        legacy_nodes = ch if isinstance(ch, list) else []
+
+    has_tree = bool(
+        (isinstance(raw.get("root"), dict) and raw.get("root"))
+        or (isinstance(raw.get("nodes"), (list, dict)) and raw.get("nodes"))
+        or (isinstance(col_nodes, (list, dict)) and col_nodes)
+    )
+
+    return {
+        "id": str(row.get("id") or ""),
+        "title": title,
+        "topic": str(row.get("topic") or raw.get("topic") or ""),
+        "root": raw_root,
+        "settings": settings,
+        "source": str(raw.get("source") or "manual"),
+        "course_id": raw.get("course_id") if raw.get("course_id") is not None else None,
+        "node_count": _count_mindmap_nodes(raw_root),
+        "nodes": legacy_nodes,
+        "has_tree": has_tree,
+        "created_at": row.get("created_at") or raw.get("created_at") or "",
+        "updated_at": row.get("updated_at") or raw.get("updated_at") or "",
+    }
+
+
+def _normalize_options(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed]
+        return [raw]
+    return []
+
+
+def question_content_digest(question: dict[str, Any]) -> str:
+    """题目内容摘要（AI 解析回写前比对用）：不含 ai_explanation 与时间戳。"""
+    content = {
+        "qtype": str(question.get("qtype") or ""),
+        "title": str(question.get("title") or ""),
+        "options": _normalize_options(question.get("options")),
+        "answer": str(question.get("answer") or ""),
+        "analysis": str(question.get("analysis") or ""),
+        "explanation": str(question.get("explanation") or ""),
+        "difficulty": str(question.get("difficulty") or ""),
+        "images": _images_to_list(question.get("images")),
+    }
+    blob = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+_UNSUPPORTED_SYNC_ENTITIES: dict[str, str] = {
+    "exercises": "课程练习（exercises）仅本地保存，云端暂不存储/不参与双向同步",
+    "exercise_attempts": "课程练习作答（exercise_attempts）仅本地保存，云端暂不存储/不参与双向同步",
+    "learner_misconceptions": "认知盲区已随 learner_profile.misconceptions 同步，独立数组不再单独存储",
+}
+
+
+def _unsupported_sync_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """找出上传包里云端不支持/未同步的实体（issue 13 明确提示）。"""
+    out: list[dict[str, Any]] = []
+    for key, reason in _UNSUPPORTED_SYNC_ENTITIES.items():
+        if key == "learner_misconceptions" and payload.get("learner_profile"):
+            # 盲区已合并进画像同步，不算未同步
+            continue
+        val = payload.get(key)
+        if val:
+            count = len(val) if isinstance(val, (list, dict)) else 1
+            out.append({"entity": key, "count": count, "reason": reason})
+    return out
+
+
+def _question_row_to_dict(row: Any) -> dict[str, Any]:
+    """bank_questions 行（含 raw_json）→ 统一题目字典（前端/摘要口径一致）。"""
+    d = dict(row)
+    raw_d = _parse_json_obj(d.get("raw_json"))
+    for k in ("answer_raw", "explanation", "ai_explanation"):
+        if k in raw_d and not d.get(k):
+            d[k] = raw_d[k]
+    for k in ("is_favorite", "is_key", "is_slain"):
+        if k in raw_d:
+            d[k] = bool(raw_d[k])
+        else:
+            d[k] = bool(d.get(k, False))
+    if "images" in raw_d:
+        d["images"] = raw_d["images"]
+    if "knowledge_point_id" in raw_d:
+        d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
+    d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
+    d["images"] = _images_to_list(d.get("images"))
+    if not d.get("explanation") and d.get("analysis"):
+        d["explanation"] = d["analysis"]
+    d["options"] = _normalize_options(d.get("options"))
+    return d
+
+
+def _mistake_source(m: dict[str, Any]) -> str:
+    src = str(m.get("source") or "").strip().lower()
+    if src in ("bank", "exercise"):
+        return src
+    if m.get("exercise_id") and not m.get("bank_id"):
+        return "exercise"
+    return "bank"
+
+
+def _norm_mistake_id(m: dict[str, Any]) -> str:
+    """错题主键按来源区分（issue 27）：
+    - bank：沿用历史 `{bank_id}_{question_id}`（无显式 id 时）以兼容旧数据；
+    - exercise：`exercise:{exercise_id}`（按练习题聚合，避免 None_None 互相覆盖）。
+    """
+    explicit = str(m.get("id") or "").strip()
+    if explicit:
+        return explicit
+    if _mistake_source(m) == "exercise":
+        eid = str(m.get("exercise_id") or "").strip()
+        if eid:
+            return f"exercise:{eid}"
+        att_id = str(m.get("attempt_id") or "").strip()
+        return f"exercise_attempt:{att_id}" if att_id else ""
+    return f"{m.get('bank_id')}_{m.get('question_id')}"
+
+
 class RelayDatabase:
     """云端数据存储引擎。"""
 
@@ -112,6 +355,22 @@ class RelayDatabase:
             raise
         finally:
             conn.close()
+
+    def close_sync(self) -> None:
+        """issue 24：释放库句柄并尽量把 WAL 合并回主库（便于 Windows 下替换/删除文件）。"""
+        if str(self.db_path) == ":memory:" or not self.db_path.exists():
+            return
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self.close_sync)
 
     def init_db_sync(self):
         """同步初始化表结构。"""
@@ -225,6 +484,13 @@ class RelayDatabase:
                 raw_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_annotations_doc ON annotations(document_id);
+
+            -- 每日学习时长（issue 13）：按本地日期聚合的累计秒数，两端往返合并
+            CREATE TABLE IF NOT EXISTS study_days (
+                day TEXT PRIMARY KEY,
+                seconds INTEGER DEFAULT 0,
+                updated_at TEXT
+            );
 
             CREATE TABLE IF NOT EXISTS learner_profile (
                 id TEXT PRIMARY KEY,
@@ -416,6 +682,7 @@ class RelayDatabase:
             "mistakes": 0,
             "mindmaps": 0,
             "annotations": 0,
+            "study_days": 0,
         }
         now_str = _now_iso()
 
@@ -568,7 +835,7 @@ class RelayDatabase:
             banks = payload.get("banks") or payload.get("question_banks") or []
             # 墓碑先行过滤（v0.5.8 体检 P1；P2-3 起全集前置见函数开头）
             banks = [b for b in banks if str(b.get("id") or "") not in _tomb_ids]
-            _existing_bank_ts = _fetch_existing_ts(
+            _existing_bank_raw = _fetch_existing_raw(
                 "question_banks", [str(b["id"]) for b in banks if b.get("id")]
             )
             for b in banks:
@@ -576,8 +843,15 @@ class RelayDatabase:
                 if not bid:
                     continue
                 incoming_b_ts = str(b.get("updated_at") or "")
-                if _is_stale_incoming(_existing_bank_ts.get(str(bid), ""), incoming_b_ts):
+                existing_b_ts = _existing_bank_raw.get(str(bid), ("", 0))[0]
+                # 新者胜（issue 20/21 统一版本规则）：空时间戳视为最旧，仅当云端已有
+                # 版本且 incoming 更旧（或缺失）时跳过；等版本幂等重放可覆盖。
+                if existing_b_ts and (not incoming_b_ts or incoming_b_ts < existing_b_ts):
+                    counts["banks_skipped_stale"] = counts.get("banks_skipped_stale", 0) + 1
                     continue
+                effective_b_ts = incoming_b_ts or now_str
+                raw_b = dict(b)
+                raw_b["updated_at"] = effective_b_ts
                 cursor.execute(
                     """
                     INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, created_at, updated_at, raw_json)
@@ -597,8 +871,8 @@ class RelayDatabase:
                         b.get("question_count", 0),
                         b.get("ai_prompt", ""),
                         b.get("created_at", now_str),
-                        b.get("updated_at", now_str),
-                        json.dumps(b, ensure_ascii=False),
+                        effective_b_ts,
+                        json.dumps(raw_b, ensure_ascii=False),
                     ),
                 )
                 counts["banks"] += 1
@@ -670,7 +944,15 @@ class RelayDatabase:
 
             # 5. Mistakes / Wrong Questions
             mistakes = payload.get("mistakes") or payload.get("wrong_questions") or []
-            mistakes = [m for m in mistakes if str(m.get("question_id") or "") not in _tomb_ids]
+            # issue 27：练习错题没有 question_id（exercise_id/attempt_id），不能按 question_id 墓碑过滤
+            mistakes = [
+                m
+                for m in mistakes
+                if not (
+                    _mistake_source(m) == "bank"
+                    and str(m.get("question_id") or "") in _tomb_ids
+                )
+            ]
             # 真删除 + 持久化墓碑（v0.5.8 体检 P1）：云端此前 upsert-only——桌面端
             # replace 修剪的题/整库删除的题库在云端永存并被 pull 复活、再经 push 送回，
             # 自我强化且 question_count 与实际行数永久分裂
@@ -756,7 +1038,8 @@ class RelayDatabase:
             if _all_tombs:
                 counts["tombstones_applied"] = len(_all_tombs)
             for m in mistakes:
-                mid = m.get("id") or f"{m.get('bank_id')}_{m.get('question_id')}"
+                # issue 27：主键按来源区分；练习错题不应共享 None_None
+                mid = _norm_mistake_id(m)
                 if not mid:
                     continue
                 cursor.execute(
@@ -770,25 +1053,40 @@ class RelayDatabase:
                     """,
                     (
                         mid,
-                        m.get("bank_id", ""),
-                        m.get("question_id", ""),
+                        str(m.get("bank_id") or ""),
+                        str(m.get("question_id") or ""),
                         m.get("wrong_count", 1),
-                        m.get("last_attempt_at", now_str),
-                        json.dumps(m, ensure_ascii=False),
+                        m.get("last_attempt_at") or m.get("created_at") or now_str,
+                        json.dumps({**m, "id": mid, "source": _mistake_source(m)}, ensure_ascii=False),
                     ),
                 )
                 counts["mistakes"] += 1
 
             # 同根因「只增不减」修正（v0.5.8 体检 P1）：本地 mistakes 清单是按当前
             # 作答状态全量重算的权威快照——按 bank 分组做「本包权威替换」，删掉该库内
-            # 不在本包中的历史行，云端 web 错题视图不再永久虚高
+            # 不在本包中的历史行，云端 web 错题视图不再永久虚高。
+            # issue 27：按来源分桶（bank_id 或 exercise 来源），练习错题不参与题库替换。
             _mistake_keep: dict[str, set[str]] = {}
             for m in mistakes:
-                mid_m = str(m.get("id") or f"{m.get('bank_id')}_{m.get('question_id')}")
-                if mid_m and m.get("bank_id"):
-                    _mistake_keep.setdefault(str(m["bank_id"]), set()).add(mid_m)
-            for mbank_id, keep_ids in _mistake_keep.items():
-                cursor.execute("SELECT id FROM mistakes WHERE bank_id = ?", (mbank_id,))
+                mid_m = _norm_mistake_id(m)
+                if not mid_m:
+                    continue
+                src_m = _mistake_source(m)
+                if src_m == "bank" and m.get("bank_id"):
+                    group_key = f"bank:{m['bank_id']}"
+                elif src_m == "exercise":
+                    group_key = "__exercise__"
+                else:
+                    continue
+                _mistake_keep.setdefault(group_key, set()).add(mid_m)
+            for group_key, keep_ids in _mistake_keep.items():
+                if group_key.startswith("bank:"):
+                    mbank_id = group_key[len("bank:"):]
+                    cursor.execute("SELECT id FROM mistakes WHERE bank_id = ?", (mbank_id,))
+                else:
+                    cursor.execute(
+                        "SELECT id FROM mistakes WHERE bank_id = '' OR bank_id IS NULL"
+                    )
                 stale = [r[0] for r in cursor.fetchall() if r[0] not in keep_ids]
                 for i in range(0, len(stale), 500):
                     chunk = stale[i : i + 500]
@@ -947,7 +1245,42 @@ class RelayDatabase:
                 )
                 counts["annotations"] += 1
 
-            # 8. Learner Profile
+            # 8. Daily study time（issue 13 补齐往返）
+            study_days = payload.get("study_days") or []
+            for sd in study_days:
+                if not isinstance(sd, dict):
+                    continue
+                day = str(sd.get("day") or "").strip()
+                if not day:
+                    continue
+                try:
+                    sec = max(0, int(sd.get("seconds") or 0))
+                except (TypeError, ValueError):
+                    continue
+                incoming_sd_ts = str(sd.get("updated_at") or "")
+                cursor.execute(
+                    "SELECT seconds, updated_at FROM study_days WHERE day = ?", (day,)
+                )
+                srow = cursor.fetchone()
+                if srow is not None:
+                    existing_sd_ts = str(srow[1] or "")
+                    if existing_sd_ts and (not incoming_sd_ts or incoming_sd_ts < existing_sd_ts):
+                        counts["study_days_skipped_stale"] = (
+                            counts.get("study_days_skipped_stale", 0) + 1
+                        )
+                        continue
+                cursor.execute(
+                    """
+                    INSERT INTO study_days (day, seconds, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(day) DO UPDATE SET
+                        seconds = excluded.seconds,
+                        updated_at = excluded.updated_at
+                    """,
+                    (day, sec, incoming_sd_ts or now_str),
+                )
+                counts["study_days"] += 1
+
+            # 8b. Learner Profile
             profile = payload.get("learner_profile")
             if profile and isinstance(profile, dict):
                 # 附带将 learner_misconceptions 一并存入 profile，保障纯 Web 端离线直读完整数据
@@ -1018,6 +1351,7 @@ class RelayDatabase:
             "ok": True,
             "synced_at": now_str,
             "counts": counts,
+            "unsupported_sync": _unsupported_sync_items(payload),
         }
 
     async def save_sync_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1050,29 +1384,105 @@ class RelayDatabase:
                 d_dict["course_id"] = r["course_id"]
                 documents.append(d_dict)
 
-            # banks
-            cursor.execute("SELECT raw_json FROM question_banks ORDER BY created_at DESC")
-            banks = [json.loads(row[0]) for row in cursor.fetchall() if row[0]]
+            # banks（issue 20：回传云端版本号；raw_json 可能缺少 updated_at 列值）
+            cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
+            banks = []
+            for r in cursor.fetchall():
+                if not r["raw_json"]:
+                    continue
+                b_dict = json.loads(r["raw_json"])
+                if not b_dict.get("updated_at") and r["updated_at"]:
+                    b_dict["updated_at"] = r["updated_at"]
+                banks.append(b_dict)
 
             # bank_questions
-            cursor.execute("SELECT raw_json FROM bank_questions ORDER BY seq ASC")
-            bank_questions = [json.loads(row[0]) for row in cursor.fetchall() if row[0]]
+            cursor.execute("SELECT id, bank_id, seq, qtype, title, options, answer, analysis, difficulty, images, knowledge_point_id, is_favorite, is_key, is_slain, created_at, raw_json FROM bank_questions ORDER BY seq ASC")
+            bank_questions = []
+            for r in cursor.fetchall():
+                if r["raw_json"]:
+                    q_dict = json.loads(r["raw_json"])
+                else:
+                    q_dict = _question_row_to_dict(r)
+                bank_questions.append(q_dict)
 
-            # bank_attempts
-            cursor.execute("SELECT raw_json FROM bank_attempts ORDER BY created_at ASC")
-            bank_attempts = [json.loads(row[0]) for row in cursor.fetchall() if row[0]]
+            # bank_attempts（issue 7：回传附加 is_doubtful/updated_at 列值缺失时补全）
+            cursor.execute("SELECT id, bank_id, question_id, user_answer, is_correct, is_doubtful, is_revoked, created_at, raw_json FROM bank_attempts ORDER BY created_at ASC")
+            bank_attempts = []
+            for r in cursor.fetchall():
+                if r["raw_json"]:
+                    a_dict = json.loads(r["raw_json"])
+                else:
+                    a_dict = {
+                        "id": r["id"],
+                        "bank_id": r["bank_id"],
+                        "question_id": r["question_id"],
+                        "content": r["user_answer"] or "",
+                        "passed": bool(r["is_correct"]),
+                        "is_doubtful": bool(r["is_doubtful"]),
+                        "is_revoked": bool(r["is_revoked"]),
+                        "created_at": r["created_at"] or "",
+                    }
+                if "is_revoked" not in a_dict:
+                    a_dict["is_revoked"] = bool(r["is_revoked"])
+                if a_dict.get("is_revoked") != bool(r["is_revoked"]):
+                    a_dict["is_revoked"] = bool(r["is_revoked"])
+                bank_attempts.append(a_dict)
 
             # mistakes
-            cursor.execute("SELECT raw_json FROM mistakes ORDER BY last_attempt_at DESC")
-            mistakes = [json.loads(row[0]) for row in cursor.fetchall() if row[0]]
+            cursor.execute("SELECT id, bank_id, question_id, wrong_count, last_attempt_at, raw_json FROM mistakes ORDER BY last_attempt_at DESC")
+            mistakes = []
+            for r in cursor.fetchall():
+                if r["raw_json"]:
+                    m_dict = json.loads(r["raw_json"])
+                else:
+                    m_dict = {
+                        "id": r["id"],
+                        "bank_id": r["bank_id"] or "",
+                        "question_id": r["question_id"] or "",
+                        "wrong_count": r["wrong_count"],
+                        "last_attempt_at": r["last_attempt_at"] or "",
+                    }
+                if not m_dict.get("id"):
+                    m_dict["id"] = r["id"]
+                mistakes.append(m_dict)
 
             # mindmaps
-            cursor.execute("SELECT raw_json FROM mindmaps ORDER BY created_at DESC")
-            mindmaps = [json.loads(row[0]) for row in cursor.fetchall() if row[0]]
+            cursor.execute("SELECT id, title, topic, nodes, created_at, updated_at, raw_json FROM mindmaps ORDER BY created_at DESC")
+            mindmaps = [_normalize_mindmap_detail(dict(r)) for r in cursor.fetchall()]
 
-            # annotations
-            cursor.execute("SELECT raw_json FROM annotations ORDER BY created_at ASC")
-            annotations = [json.loads(row[0]) for row in cursor.fetchall() if row[0]]
+            # annotations（issue 12：回传桌面端完整批注字段；旧行 raw_json 缺失时按列补全）
+            cursor.execute("SELECT id, document_id, color, note, anchor, status, created_at, updated_at, raw_json FROM annotations ORDER BY created_at ASC")
+            annotations = []
+            for r in cursor.fetchall():
+                if r["raw_json"]:
+                    ann_dict = json.loads(r["raw_json"])
+                else:
+                    anchor_obj = _parse_json_obj(r["anchor"])
+                    ann_dict = {
+                        "id": r["id"],
+                        "document_id": r["document_id"],
+                        "section_id": str(anchor_obj.get("section_id") or ""),
+                        "exact": str(anchor_obj.get("exact") or ""),
+                        "prefix": str(anchor_obj.get("prefix") or ""),
+                        "suffix": str(anchor_obj.get("suffix") or ""),
+                        "start_offset": int(anchor_obj.get("start_offset") or 0),
+                        "end_offset": int(anchor_obj.get("end_offset") or 0),
+                        "color": r["color"] or "yellow",
+                        "note": r["note"] if r["note"] is not None else None,
+                        "status": r["status"] or "active",
+                        "created_at": r["created_at"] or "",
+                        "updated_at": r["updated_at"] or "",
+                    }
+                if not ann_dict.get("updated_at"):
+                    ann_dict["updated_at"] = r["updated_at"] or ""
+                annotations.append(ann_dict)
+
+            # study_days（issue 13）
+            cursor.execute("SELECT day, seconds, updated_at FROM study_days ORDER BY day ASC")
+            study_days = [
+                {"day": r["day"], "seconds": int(r["seconds"] or 0), "updated_at": r["updated_at"] or ""}
+                for r in cursor.fetchall()
+            ]
 
             # learner_profile
             cursor.execute("SELECT data FROM learner_profile WHERE id = 'local'")
@@ -1108,6 +1518,7 @@ class RelayDatabase:
             "mistakes": mistakes,
             "mindmaps": mindmaps,
             "annotations": annotations,
+            "study_days": study_days,
             "learner_profile": profile,
             "bank_mastery_threshold": bank_mastery_threshold,
             "tombstones": tombstones,
@@ -1503,39 +1914,17 @@ class RelayDatabase:
             row = cursor.fetchone()
             if not row:
                 return None
-            d = dict(row)
-            if d.get("raw_json"):
-                try:
-                    raw_d = json.loads(d["raw_json"])
-                    for k in ("answer_raw", "explanation", "ai_explanation"):
-                        if k in raw_d and not d.get(k):
-                            d[k] = raw_d[k]
-                    for k in ("is_favorite", "is_key", "is_slain"):
-                        if k in raw_d:
-                            d[k] = bool(raw_d[k])
-                        else:
-                            d[k] = bool(d.get(k, False))
-                    if "images" in raw_d:
-                        d["images"] = raw_d["images"]
-                    if "knowledge_point_id" in raw_d:
-                        d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
-                except Exception:
-                    pass
-            d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
-            d["images"] = _images_to_list(d.get("images"))
-            if not d.get("explanation") and d.get("analysis"):
-                d["explanation"] = d["analysis"]
-            try:
-                d["options"] = json.loads(d["options"]) if isinstance(d["options"], str) else d["options"]
-            except Exception:
-                d["options"] = []
-            return d
+            return _question_row_to_dict(row)
 
     async def get_question_by_id(self, question_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self.get_question_by_id_sync, question_id)
 
     def count_bank_wrong_questions_sync(self) -> int:
-        """全部题库错题总数：与错题池同口径（每题最近一次作答未过或存疑）。"""
+        """全部题库错题总数：与错题池同口径（每题最近一次作答未过或存疑）。
+
+        issue 22：只有「该题库确实没有任何未作废作答流水」时才兼容旧 mistakes 表；
+        最新作答已答对（错题清零）后仍以 bank_attempts 为准，绝不回退历史 mistakes。
+        """
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -1552,11 +1941,21 @@ class RelayDatabase:
             )
             row = cursor.fetchone()
             count = int(row[0]) if row else 0
-            if count == 0:
-                cursor.execute("SELECT COUNT(*) FROM mistakes")
-                mrow = cursor.fetchone()
-                if mrow and mrow[0]:
-                    count = int(mrow[0])
+            # 仅统计「完全没有作答流水（含已撤回）」的题库的旧 mistakes 行（题库有流水则不用旧表）
+            cursor.execute(
+                """
+                SELECT COUNT(*) FROM mistakes m
+                JOIN bank_questions q ON q.id = m.question_id
+                WHERE m.question_id != ''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM bank_attempts a
+                      WHERE a.bank_id = q.bank_id
+                  )
+                """
+            )
+            legacy_row = cursor.fetchone()
+            if legacy_row and legacy_row[0]:
+                count += int(legacy_row[0])
             return count
 
     async def count_bank_wrong_questions(self) -> int:
@@ -1596,17 +1995,25 @@ class RelayDatabase:
             )
             rows = cursor.fetchall()
             if not rows:
+                # issue 22 兼容回退：仅当该题库在 bank_attempts 中没有任何行（含已撤回）
+                # 时才读旧表；有流水但全被撤回时按 bank_attempts 口径结果（空/清零）。
                 cursor.execute(
-                    """
-                    SELECT q.*, m.wrong_count, m.last_attempt_at
-                    FROM mistakes m
-                    JOIN bank_questions q ON m.question_id = q.id
-                    WHERE m.bank_id = ?
-                    ORDER BY m.last_attempt_at DESC
-                    """,
+                    "SELECT 1 FROM bank_attempts WHERE bank_id = ? LIMIT 1",
                     (bank_id,),
                 )
-                rows = cursor.fetchall()
+                has_attempts = cursor.fetchone() is not None
+                if not has_attempts:
+                    cursor.execute(
+                        """
+                        SELECT q.*, m.wrong_count, m.last_attempt_at
+                        FROM mistakes m
+                        JOIN bank_questions q ON m.question_id = q.id
+                        WHERE m.bank_id = ?
+                        ORDER BY m.last_attempt_at DESC
+                        """,
+                        (bank_id,),
+                    )
+                    rows = cursor.fetchall()
 
             res = []
             for r in rows:
@@ -1640,8 +2047,22 @@ class RelayDatabase:
     def list_mindmaps_sync(self) -> list[dict[str, Any]]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, title, topic, created_at, updated_at FROM mindmaps ORDER BY created_at DESC")
-            return [dict(r) for r in cursor.fetchall()]
+            cursor.execute("SELECT id, title, topic, nodes, created_at, updated_at, raw_json FROM mindmaps ORDER BY created_at DESC")
+            out = []
+            for r in cursor.fetchall():
+                row = dict(r)
+                detail = _normalize_mindmap_detail(row)
+                out.append({
+                    "id": detail["id"],
+                    "title": detail["title"],
+                    "topic": detail["topic"],
+                    "node_count": detail["node_count"],
+                    "source": detail["source"],
+                    "course_id": detail["course_id"],
+                    "created_at": detail["created_at"],
+                    "updated_at": detail["updated_at"],
+                })
+            return out
 
     async def list_mindmaps(self) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.list_mindmaps_sync)
@@ -1653,12 +2074,8 @@ class RelayDatabase:
             row = cursor.fetchone()
             if not row:
                 return None
-            d = dict(row)
-            try:
-                d["nodes"] = json.loads(d["nodes"])
-            except Exception:
-                pass
-            return d
+            # issue 08：统一为 MindMapDetail（root/settings 优先 raw_json，兼容旧 nodes）
+            return _normalize_mindmap_detail(dict(row))
 
     async def get_mindmap(self, mindmap_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self.get_mindmap_sync, mindmap_id)
@@ -1973,9 +2390,16 @@ class RelayDatabase:
         return await asyncio.to_thread(self.draw_bank_round_sync, bank_id, mode, size)
 
     def submit_bank_attempt_sync(
-        self, question_id: str, content: list[str], is_doubtful: bool = False
+        self,
+        question_id: str,
+        content: list[str],
+        is_doubtful: bool = False,
+        attempt_id: Optional[str] = None,
+        passed: Optional[bool] = None,
+        created_at: Optional[str] = None,
+        force_local_result: bool = False,
     ) -> dict[str, Any]:
-        """云端服务端独立判题与作答落库。"""
+        """云端服务端独立判题与作答落库（issue 07：可携带统一 attempt_id / 本地权威结果）。"""
         # 先轻量定位 bank_id 以取锁（v0.5.8 体检 P2）：云端 bank 写路径此前无锁
         with self._get_connection() as conn:
             bid_row = conn.execute(
@@ -1984,10 +2408,25 @@ class RelayDatabase:
         if not bid_row:
             raise LookupError("题目不存在或已被移除")
         with self._bank_write_lock(str(bid_row[0])):
-            return self._submit_attempt_locked(question_id, content, is_doubtful)
+            return self._submit_attempt_locked(
+                question_id,
+                content,
+                is_doubtful,
+                attempt_id=attempt_id,
+                passed=passed,
+                created_at=created_at,
+                force_local_result=force_local_result,
+            )
 
     def _submit_attempt_locked(
-        self, question_id: str, content: list[str], is_doubtful: bool = False
+        self,
+        question_id: str,
+        content: list[str],
+        is_doubtful: bool = False,
+        attempt_id: Optional[str] = None,
+        passed: Optional[bool] = None,
+        created_at: Optional[str] = None,
+        force_local_result: bool = False,
     ) -> dict[str, Any]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -2016,37 +2455,68 @@ class RelayDatabase:
 
             answer = q.get("answer", "")
             qtype = q.get("qtype", "single")
-            passed = judge_answer(qtype, answer, content)
+            # issue 07：网页请求自带 attempt_id（同一 ID 贯穿请求/备份/重试）且幂等；
+            # 重试时返回已有记录，不生成第二条 ID。云端备份传 force_local_result 时
+            # 以本地权威 passed 为准，不重新判分。
+            aid = (attempt_id or "").strip() or f"att_{uuid.uuid4().hex[:12]}"
+            if attempt_id:
+                existing = cursor.execute(
+                    "SELECT * FROM bank_attempts WHERE id = ?", (aid,)
+                ).fetchone()
+                if existing is not None:
+                    existing_d = dict(existing)
+                    if str(existing_d.get("question_id") or "") != q["id"]:
+                        conn.rollback()
+                        raise LookupError("attempt_id 已用于其他题目")
+                    conn.rollback()
+                    return {
+                        "attempt_id": aid,
+                        "passed": bool(existing_d.get("is_correct")),
+                        "is_doubtful": bool(existing_d.get("is_doubtful")),
+                        "user_answer": existing_d.get("user_answer") or "",
+                        "answer": answer,
+                        "correct_answer": format_correct_answer(qtype, answer),
+                        "answer_raw": q.get("answer_raw") or answer,
+                        "explanation": q.get("explanation") or "",
+                        "ai_explanation": q.get("ai_explanation") or "",
+                        "created_at": existing_d.get("created_at") or "",
+                        "deduplicated": True,
+                    }
+
+            if force_local_result and passed is not None:
+                judged_passed = bool(passed)
+            else:
+                judged_passed = judge_answer(qtype, answer, content)
             user_ans = ",".join(x.strip().upper() for x in content if x and x.strip())
-            aid = f"att_{uuid.uuid4().hex[:12]}"
             now_str = _now_iso()
+            created_ts = created_at or now_str
 
             attempt_dict = {
                 "id": aid,
                 "bank_id": q["bank_id"],
                 "question_id": q["id"],
                 "content": user_ans,
-                "passed": passed,
+                "passed": judged_passed,
                 "is_doubtful": is_doubtful,
                 "is_revoked": False,
-                "created_at": now_str,
+                "created_at": created_ts,
                 "updated_at": now_str,
                 "user_id": "local",
             }
 
             cursor.execute(
                 """
-                INSERT INTO bank_attempts (id, bank_id, question_id, user_answer, is_correct, is_doubtful, created_at, raw_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO bank_attempts (id, bank_id, question_id, user_answer, is_correct, is_doubtful, is_revoked, created_at, raw_json)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     aid,
                     q["bank_id"],
                     q["id"],
                     user_ans,
-                    1 if passed else 0,
+                    1 if judged_passed else 0,
                     1 if is_doubtful else 0,
-                    now_str,
+                    created_ts,
                     json.dumps(attempt_dict, ensure_ascii=False),
                 ),
             )
@@ -2054,7 +2524,7 @@ class RelayDatabase:
 
             return {
                 "attempt_id": aid,
-                "passed": passed,
+                "passed": judged_passed,
                 "is_doubtful": is_doubtful,
                 "user_answer": user_ans,
                 "answer": answer,
@@ -2062,14 +2532,85 @@ class RelayDatabase:
                 "answer_raw": q.get("answer_raw") or answer,
                 "explanation": q.get("explanation") or "",
                 "ai_explanation": q.get("ai_explanation") or "",
+                "created_at": created_ts,
             }
 
     async def submit_bank_attempt(
-        self, question_id: str, content: list[str], is_doubtful: bool = False
+        self,
+        question_id: str,
+        content: list[str],
+        is_doubtful: bool = False,
+        attempt_id: Optional[str] = None,
+        passed: Optional[bool] = None,
+        created_at: Optional[str] = None,
+        force_local_result: bool = False,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
-            self.submit_bank_attempt_sync, question_id, content, is_doubtful
+            self.submit_bank_attempt_sync,
+            question_id,
+            content,
+            is_doubtful,
+            attempt_id,
+            passed,
+            created_at,
+            force_local_result,
         )
+
+    def revoke_bank_attempt_sync(self, attempt_id: str) -> dict[str, Any]:
+        """issue 07：云端撤回作答（与桌面端/Web 共用同一 attempt_id 与撤回口径）。
+
+        仅允许撤回该题当前最近一次未撤回作答；置 is_revoked=1、刷新 updated_at
+        并同步 raw_json，拉取合并后双端统计口径一致（撤回后均不计入）。
+        """
+        with self._get_connection() as conn:
+            bid_row = conn.execute(
+                "SELECT bank_id FROM bank_attempts WHERE id = ?", (attempt_id,)
+            ).fetchone()
+        if not bid_row:
+            raise LookupError("作答记录不存在")
+        with self._bank_write_lock(str(bid_row[0])):
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                conn.execute("BEGIN IMMEDIATE")
+                cursor.execute("SELECT * FROM bank_attempts WHERE id = ?", (attempt_id,))
+                row = cursor.fetchone()
+                if not row:
+                    conn.rollback()
+                    raise LookupError("作答记录不存在")
+                d = dict(row)
+                if int(d.get("is_revoked") or 0):
+                    conn.rollback()
+                    raise LookupError("作答记录不存在或已撤回")
+                cursor.execute(
+                    """
+                    SELECT id FROM bank_attempts
+                    WHERE question_id = ? AND is_revoked = 0
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (d["question_id"],),
+                )
+                latest_row = cursor.fetchone()
+                if not latest_row or str(latest_row[0]) != attempt_id:
+                    conn.rollback()
+                    raise ValueError("只能撤回本题最近一次作答")
+                now_str = _now_iso()
+                try:
+                    raw_d = json.loads(d["raw_json"]) if d.get("raw_json") else {}
+                except Exception:
+                    raw_d = {}
+                if not isinstance(raw_d, dict):
+                    raw_d = {}
+                raw_d["is_revoked"] = True
+                raw_d["updated_at"] = now_str
+                cursor.execute(
+                    "UPDATE bank_attempts SET is_revoked = 1, raw_json = ? WHERE id = ?",
+                    (json.dumps(raw_d, ensure_ascii=False), attempt_id),
+                )
+                conn.commit()
+            return {"ok": True, "question_id": d["question_id"]}
+
+    async def revoke_bank_attempt(self, attempt_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.revoke_bank_attempt_sync, attempt_id)
 
     def update_bank_question_sync(
         self, question_id: str, updates: dict[str, Any]
@@ -2243,16 +2784,29 @@ class RelayDatabase:
     ) -> dict[str, Any]:
         return await asyncio.to_thread(self.update_bank_question_sync, question_id, updates)
 
-    def save_question_ai_explanation_sync(self, question_id: str, ai_explanation: str) -> None:
-        """持久化保存云端生成的错题 AI 解析。"""
+    def save_question_ai_explanation_sync(
+        self, question_id: str, ai_explanation: str, expected_digest: Optional[str] = None
+    ) -> bool:
+        """持久化保存云端生成的错题 AI 解析。
+
+        issue 23：回写前比对题目内容摘要（题干/选项/答案/解析/配图）；生成期间
+        题目被修改导致摘要不一致时丢弃旧结果，不写回也不刷新 updated_at。
+        返回是否实际写入。
+        """
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
-            cursor.execute("SELECT raw_json FROM bank_questions WHERE id = ?", (question_id,))
+            cursor.execute("SELECT * FROM bank_questions WHERE id = ?", (question_id,))
             row = cursor.fetchone()
             if not row:
-                return
-            raw_d = json.loads(row[0]) if row[0] else {}
+                conn.rollback()
+                return False
+            current_q = _question_row_to_dict(row)
+            if expected_digest is not None and question_content_digest(current_q) != expected_digest:
+                conn.rollback()
+                logger.info("题目内容在 AI 解析生成期间已变化，丢弃旧解析: %s", question_id)
+                return False
+            raw_d = _parse_json_obj(row["raw_json"])
             raw_d["ai_explanation"] = ai_explanation
             raw_d["updated_at"] = _now_iso()
             cursor.execute(
@@ -2260,30 +2814,94 @@ class RelayDatabase:
                 (json.dumps(raw_d, ensure_ascii=False), question_id),
             )
             conn.commit()
+            return True
 
-    async def save_question_ai_explanation(self, question_id: str, ai_explanation: str) -> None:
-        await asyncio.to_thread(self.save_question_ai_explanation_sync, question_id, ai_explanation)
+    async def save_question_ai_explanation(
+        self, question_id: str, ai_explanation: str, expected_digest: Optional[str] = None
+    ) -> bool:
+        return await asyncio.to_thread(
+            self.save_question_ai_explanation_sync, question_id, ai_explanation, expected_digest
+        )
 
-    def update_bank_prompt_sync(self, bank_id: str, ai_prompt: str) -> bool:
-        """更新题库自定义 AI 提示词。"""
+    def update_bank_metadata_sync(
+        self,
+        bank_id: str,
+        name: Optional[str] = None,
+        ai_prompt: Optional[str] = None,
+        question_count: Optional[int] = None,
+    ) -> bool:
+        """更新题库名称/提示词/题量等元数据并刷新版本号（issue 20）。
+
+        版本号（updated_at）单调严格递增，保证网页端修改后能经 pull 回传桌面端，
+        且旧快照不能覆盖新值。
+        """
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT raw_json FROM question_banks WHERE id = ?", (bank_id,))
+            conn.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                "SELECT * FROM question_banks WHERE id = ?", (bank_id,)
+            )
             row = cursor.fetchone()
             if not row:
+                conn.rollback()
                 return False
-            raw_d = json.loads(row[0]) if row[0] else {}
-            raw_d["ai_prompt"] = ai_prompt
+            raw_d = _parse_json_obj(row["raw_json"])
             now_str = _now_iso()
+            prev_ts = str(row["updated_at"] or raw_d.get("updated_at") or "")
+            if prev_ts and now_str <= prev_ts:
+                # 同一微秒/时钟回拨时确保严格大于旧版本
+                try:
+                    from datetime import datetime as _dt
+
+                    prev_dt = _dt.fromisoformat(prev_ts.replace("Z", "+00:00"))
+                    now_str = (prev_dt + timedelta(microseconds=1)).isoformat()
+                except Exception:
+                    now_str = prev_ts + "~"
+            changes: dict[str, Any] = {}
+            if name is not None:
+                new_name = str(name).strip()[:200]
+                if new_name:
+                    changes["name"] = new_name
+            if ai_prompt is not None:
+                changes["ai_prompt"] = str(ai_prompt)
+            if question_count is not None:
+                changes["question_count"] = int(question_count)
+            raw_d.update(changes)
+            raw_d["updated_at"] = now_str
+            new_name_val = changes.get("name", row["name"])
+            new_prompt_val = changes.get("ai_prompt", row["ai_prompt"] or "")
+            new_count_val = changes.get("question_count", row["question_count"] or 0)
             cursor.execute(
-                "UPDATE question_banks SET ai_prompt = ?, raw_json = ?, updated_at = ? WHERE id = ?",
-                (ai_prompt, json.dumps(raw_d, ensure_ascii=False), now_str, bank_id),
+                "UPDATE question_banks SET name = ?, ai_prompt = ?, question_count = ?, raw_json = ?, updated_at = ? WHERE id = ?",
+                (
+                    new_name_val,
+                    new_prompt_val,
+                    new_count_val,
+                    json.dumps(raw_d, ensure_ascii=False),
+                    now_str,
+                    bank_id,
+                ),
             )
             conn.commit()
             return True
 
+    async def update_bank_metadata(
+        self,
+        bank_id: str,
+        name: Optional[str] = None,
+        ai_prompt: Optional[str] = None,
+        question_count: Optional[int] = None,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self.update_bank_metadata_sync, bank_id, name, ai_prompt, question_count
+        )
+
+    def update_bank_prompt_sync(self, bank_id: str, ai_prompt: str) -> bool:
+        """更新题库自定义 AI 提示词（兼容旧调用，刷新版本号）。"""
+        return self.update_bank_metadata_sync(bank_id, ai_prompt=ai_prompt)
+
     async def update_bank_prompt(self, bank_id: str, ai_prompt: str) -> bool:
-        return await asyncio.to_thread(self.update_bank_prompt_sync, bank_id, ai_prompt)
+        return await self.update_bank_metadata(bank_id, ai_prompt=ai_prompt)
 
     def record_study_ping_sync(self, seconds: int) -> None:
         """记录学习时长打点。"""

@@ -233,6 +233,15 @@ async def push_local_data_to_server(
             if resp.status_code == 200:
                 synced_at = payload["synced_at"]
                 update_relay_config(last_sync_at=synced_at)
+                try:
+                    resp_data = resp.json()
+                except Exception:
+                    resp_data = {}
+                unsupported_sync = (
+                    resp_data.get("unsupported_sync")
+                    if isinstance(resp_data, dict)
+                    else None
+                ) or []
                 summary_items = [
                     f"课程 {len(payload['courses'])} 个",
                     f"章节 {len(payload['documents'])} 篇",
@@ -241,6 +250,15 @@ async def push_local_data_to_server(
                 ]
                 if payload.get("learner_profile"):
                     summary_items.append("认知画像已同步")
+                # issue 13：明确提示未同步实体（云端暂不支持的练习/练习作答）
+                unsupported_notes = []
+                for item in unsupported_sync:
+                    if isinstance(item, dict) and item.get("entity"):
+                        unsupported_notes.append(
+                            f"{item.get('entity')}×{item.get('count', '?')}（{item.get('reason', '未同步')}）"
+                        )
+                if unsupported_notes:
+                    summary_items.append("未同步: " + "；".join(unsupported_notes))
                 summary = "，".join(summary_items)
                 logger.info("数据同步成功: %s", summary)
                 return {
@@ -248,6 +266,7 @@ async def push_local_data_to_server(
                     "success": True,
                     "message": f"同步成功（{summary}）",
                     "synced_at": synced_at,
+                    "unsupported_sync": unsupported_sync,
                 }
             elif resp.status_code in (401, 403):
                 return {
@@ -317,6 +336,8 @@ async def pull_cloud_data_to_local(
         banks = data.get("banks") or data.get("question_banks") or []
         bank_questions = data.get("bank_questions") or data.get("questions") or []
         bank_attempts = data.get("bank_attempts") or []
+        annotations_in = data.get("annotations") or []
+        study_days_in = data.get("study_days") or []
         mindmaps = data.get("mindmaps") or []
         learner_profile = data.get("learner_profile")
         # 删除墓碑（v0.5.8 体检 P1）：云端持久化的删除记录，用于抑制 upsert 快照复活
@@ -326,6 +347,7 @@ async def pull_cloud_data_to_local(
             for t in tombstones
             if isinstance(t, dict) and (t.get("object_id") or t.get("id"))
         }
+        conflict_log: list[dict] = []
 
         counts = {
             "courses": 0,
@@ -333,8 +355,19 @@ async def pull_cloud_data_to_local(
             "banks": 0,
             "questions": 0,
             "attempts": 0,
+            "mistakes": 0,
             "mindmaps": 0,
+            "annotations": 0,
+            "study_days": 0,
         }
+        tomb_by_kind: dict[str, set[str]] = {}
+        for t in tombstones:
+            if not isinstance(t, dict):
+                continue
+            oid = str(t.get("object_id") or t.get("id") or "")
+            if oid and _SAFE_ID_RE.fullmatch(oid):
+                tomb_by_kind.setdefault(str(t.get("kind") or ""), set()).add(oid)
+        tombstone_ids = set().union(*tomb_by_kind.values()) if tomb_by_kind else set()
 
         async with async_session_factory() as db:
             # 0. 墓碑先行（v0.5.8 体检 P1）：云端声明已删的条目，本地一并删除并跳过
@@ -669,6 +702,127 @@ async def pull_cloud_data_to_local(
             # 期间阻塞一切并发写（实测 3s 合并阻塞并发写者 2.6s）
             await db.commit()
 
+            # 2b. 合并普通批注（issue 12）：正文与 section 索引落库后按 ID/updated_at/
+            # 删除标记合并新增与修改；无法定位（文档不存在或 section 不在本地）的标 orphan
+            # （待重新挂载），不丢用户笔记。
+            annotations_in = data.get("annotations") or []
+            if annotations_in:
+                from app.models import Annotation as _Annotation
+
+                ann_tomb_ids = set(tomb_by_kind.get("annotation", set())) if tombstone_ids else set()
+                for a in annotations_in:
+                    if not isinstance(a, dict):
+                        continue
+                    aid = str(a.get("id") or "").strip()
+                    did = str(a.get("document_id") or "").strip()
+                    if not aid or not did or aid in ann_tomb_ids:
+                        continue
+                    local_doc = await db.get(Document, did)
+                    if local_doc is None:
+                        # 文档尚未同步到本地：无文档外键无法落库，跳过并记录
+                        counts["annotations_skipped_no_doc"] = (
+                            counts.get("annotations_skipped_no_doc", 0) + 1
+                        )
+                        continue
+                    cloud_ann_updated = str(a.get("updated_at") or "")
+                    existing_ann = await db.get(_Annotation, aid, populate_existing=True)
+                    if existing_ann is not None:
+                        if cloud_ann_updated < (existing_ann.updated_at or ""):
+                            counts["annotations"] += 1
+                            continue
+                    raw_section_id = str(a.get("section_id") or "").strip()
+                    section_valid = False
+                    if raw_section_id:
+                        sec_row = await db.scalar(
+                            select(Section.id).where(
+                                Section.document_id == did, Section.id == raw_section_id
+                            )
+                        )
+                        section_valid = sec_row is not None
+                    # issue 12 残留修正：以本地「能否定位 section」为准——能定位即恢复挂载
+                    # 为 active（即使云端快照 status=orphan）；不能定位一律标 orphan 待重新挂载。
+                    target_status = "active" if section_valid else "orphan"
+                    note_val = a.get("note")
+                    if existing_ann is not None:
+                        existing_ann.section_id = raw_section_id
+                        existing_ann.version = int(
+                            a.get("version") or existing_ann.version or local_doc.version or 1
+                        )
+                        existing_ann.exact = str(a.get("exact") or existing_ann.exact or "")
+                        existing_ann.prefix = str(
+                            a.get("prefix") if a.get("prefix") is not None else existing_ann.prefix
+                        )
+                        existing_ann.suffix = str(
+                            a.get("suffix") if a.get("suffix") is not None else existing_ann.suffix
+                        )
+                        existing_ann.start_offset = int(
+                            a.get("start_offset") if a.get("start_offset") is not None else existing_ann.start_offset
+                        )
+                        existing_ann.end_offset = int(
+                            a.get("end_offset") if a.get("end_offset") is not None else existing_ann.end_offset
+                        )
+                        existing_ann.color = str(a.get("color") or existing_ann.color or "yellow")
+                        existing_ann.note = note_val if note_val is not None else existing_ann.note
+                        if a.get("is_auto") is not None:
+                            existing_ann.is_auto = bool(a.get("is_auto"))
+                        existing_ann.status = target_status
+                        existing_ann.updated_at = cloud_ann_updated or existing_ann.updated_at
+                    else:
+                        db.add(
+                            _Annotation(
+                                id=aid,
+                                document_id=did,
+                                section_id=raw_section_id,
+                                version=int(a.get("version") or local_doc.version or 1),
+                                exact=str(a.get("exact") or ""),
+                                prefix=str(a.get("prefix") or ""),
+                                suffix=str(a.get("suffix") or ""),
+                                start_offset=int(a.get("start_offset") or 0),
+                                end_offset=int(a.get("end_offset") or 0),
+                                color=str(a.get("color") or "yellow"),
+                                note=note_val if note_val is not None else None,
+                                status=target_status,
+                                is_auto=bool(a.get("is_auto", False)),
+                                created_at=a.get("created_at") or utcnow_iso(),
+                                updated_at=cloud_ann_updated or utcnow_iso(),
+                                user_id=a.get("user_id", "local"),
+                            )
+                        )
+                    counts["annotations"] += 1
+                await db.commit()
+
+            # 2c. 合并每日学习时长（issue 13）：按 day 主键、updated_at 新者胜
+            study_days_in = data.get("study_days") or []
+            if study_days_in:
+                for sd in study_days_in:
+                    if not isinstance(sd, dict):
+                        continue
+                    day = str(sd.get("day") or "").strip()
+                    if not day:
+                        continue
+                    try:
+                        sec = max(0, int(sd.get("seconds") or 0))
+                    except (TypeError, ValueError):
+                        continue
+                    sd_updated = str(sd.get("updated_at") or "")
+                    existing_sd = await db.get(StudyDay, day)
+                    if existing_sd is not None:
+                        if sd_updated < (existing_sd.updated_at or ""):
+                            counts["study_days"] += 1
+                            continue
+                        existing_sd.seconds = sec
+                        existing_sd.updated_at = sd_updated or existing_sd.updated_at
+                    else:
+                        db.add(
+                            StudyDay(
+                                day=day,
+                                seconds=sec,
+                                updated_at=sd_updated or utcnow_iso(),
+                            )
+                        )
+                    counts["study_days"] += 1
+                await db.commit()
+
             # 3~5. 合并题库/题目/作答：按 bank 粒度持 _bank_lock 锁内合并（v0.5.2 体检 P1：
             # 此前 pull 绕过本地全部写锁，与并发改题/替换/刷题交错造成丢失更新与 FK 死锁）
             attempts_by_bank: dict[str, list[dict]] = {}
@@ -687,12 +841,31 @@ async def pull_cloud_data_to_local(
                 if not bid:
                     continue
                 async with bank_lock(str(bid)):
-                    existing_bank = await db.get(QuestionBank, bid)
+                    existing_bank = await db.get(QuestionBank, bid, populate_existing=True)
                     if existing_bank:
-                        existing_bank.name = b.get("name", existing_bank.name)
-                        existing_bank.source_file = b.get("source_file", existing_bank.source_file)
-                        existing_bank.question_count = b.get("question_count", existing_bank.question_count)
-                        existing_bank.ai_prompt = b.get("ai_prompt", existing_bank.ai_prompt)
+                        # issue 21：双向同步拉取与推送同一版本规则——仅当云端版本
+                        # 不旧于本地时覆盖本地元数据；本地较新（待推送）时保留本地
+                        # 修改并记录冲突（随后的 push 会把本地较新版本送回云端）。
+                        cloud_b = str(b.get("updated_at") or "")
+                        local_b = str(existing_bank.updated_at or "")
+                        if local_b and (not cloud_b or cloud_b < local_b):
+                            counts["bank_conflicts_local_kept"] = (
+                                counts.get("bank_conflicts_local_kept", 0) + 1
+                            )
+                            conflict_log.append({
+                                "kind": "bank",
+                                "id": str(bid),
+                                "local_updated_at": local_b,
+                                "cloud_updated_at": cloud_b,
+                                "resolution": "keep_local_pending_push",
+                            })
+                        else:
+                            existing_bank.name = b.get("name", existing_bank.name)
+                            existing_bank.source_file = b.get("source_file", existing_bank.source_file)
+                            existing_bank.question_count = b.get("question_count", existing_bank.question_count)
+                            existing_bank.ai_prompt = b.get("ai_prompt", existing_bank.ai_prompt)
+                            if cloud_b:
+                                existing_bank.updated_at = cloud_b
                     else:
                         new_bank = QuestionBank(
                             id=bid,
@@ -701,6 +874,7 @@ async def pull_cloud_data_to_local(
                             question_count=b.get("question_count", 0),
                             ai_prompt=b.get("ai_prompt", ""),
                             created_at=b.get("created_at") or utcnow_iso(),
+                            updated_at=str(b.get("updated_at") or "") or utcnow_iso(),
                             user_id=b.get("user_id", "local"),
                         )
                         db.add(new_bank)
@@ -1049,12 +1223,21 @@ async def pull_cloud_data_to_local(
             summary_items.append("认知画像已同步")
         summary = "，".join(summary_items)
         logger.info("云端数据拉取并合并成功: %s", summary)
+        # issue 13：明确列出未同步项（云端不支持的实体）+ 同步冲突记录
+        truncated_note = "课程练习（exercises/exercise_attempts）仅本地保存，云端未同步"
+        if conflict_log:
+            logger.warning("同步冲突（保留本地待推送修改 %d 条）: %s", len(conflict_log), conflict_log[:20])
         return {
             "ok": True,
             "success": True,
             "message": f"拉取合并成功（{summary}）",
             "synced_at": synced_at,
             "counts": counts,
+            "conflicts": conflict_log,
+            "unsupported": [
+                {"entity": "exercises", "reason": truncated_note},
+                {"entity": "exercise_attempts", "reason": truncated_note},
+            ],
         }
 
     except Exception as exc:
@@ -1097,6 +1280,10 @@ async def execute_bi_directional_sync(
 
     pulled_msg = pull_res.get("message", "拉取成功")
     pushed_msg = push_res.get("message", "推送成功")
+    unsupported_all = []
+    for src in (pull_res.get("unsupported"), push_res.get("unsupported_sync")):
+        if isinstance(src, list):
+            unsupported_all.extend(src)
     return {
         "ok": True,
         "success": True,
@@ -1105,5 +1292,7 @@ async def execute_bi_directional_sync(
         "pulled": pull_res,
         "pushed": push_res,
         "pulled_count": pulled_count,
+        "conflicts": pull_res.get("conflicts") or [],
+        "unsupported": unsupported_all,
     }
 

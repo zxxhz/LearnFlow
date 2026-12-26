@@ -3,6 +3,7 @@
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { getRelayConfig, getRelayStatus } from "../lib/api";
+import { resolveRelayAiMode } from "../lib/relayAiMode";
 import type { RelayConfig, RelayStatus } from "../lib/types";
 
 interface RelayStatusBadgeProps {
@@ -64,18 +65,14 @@ export default function RelayStatusBadge({
   const serverUrl = status?.server_url || config?.server_url || "";
   const errorMessage = status?.last_error || config?.last_error;
 
-  // 云端服务端视角：若本地 Worker 在线且非强制 cloud，则生效模式可走 local；否则走 cloud
-  const configuredAiMode = status?.ai_mode || config?.ai_mode || "auto";
-  const effectiveAiMode = isRelayServer
-    ? (workerOnline && configuredAiMode === "local" ? "local" : (configuredAiMode === "cloud" ? "cloud" : (workerOnline ? "local" : "cloud")))
-    : (status?.effective_ai_mode ||
-      (status as any)?.actual_ai_mode ||
-      config?.effective_ai_mode ||
-      (configuredAiMode === "auto"
-        ? (connState === "connected" ? "local" : "cloud")
-        : configuredAiMode));
-
-  const isCloudAi = effectiveAiMode === "cloud";
+  // 云端服务端视角：统一按后端 effective_ai_mode/ai_available 展示；
+  // unavailable 必须显示原因，不能回退当成 cloud（issue 25）
+  const resolvedAi = resolveRelayAiMode({ config, status, isRelayServer });
+  const aiAvailable = resolvedAi.available;
+  const aiUnavailableReason = resolvedAi.unavailableReason || "AI 服务当前不可用";
+  const knownConfiguredMode = resolvedAi.configuredMode;
+  const isCloudAi = resolvedAi.mode === "cloud";
+  const isLocalAi = resolvedAi.mode === "local";
 
   const handleClick = () => {
     navigate("/settings");
@@ -85,13 +82,31 @@ export default function RelayStatusBadge({
   // 分支一：运行在云端中转服务端 (Relay Server) 网页上
   // ==========================================
   if (isRelayServer) {
-    if (workerOnline) {
+    // 不可用优先：明确展示不可用与原因，绝不显示成云端可用
+    if (!aiAvailable) {
+      return (
+        <button
+          type="button"
+          onClick={handleClick}
+          className={`inline-flex items-center gap-1.5 rounded-full border border-amber-200 dark:border-amber-800/60 bg-amber-50/90 dark:bg-amber-950/40 px-2.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition cursor-pointer ${className}`}
+          title={`AI 服务不可用：${aiUnavailableReason}。当前配置模式：${knownConfiguredMode === "local" ? "本地节点 AI" : knownConfiguredMode === "cloud" ? "云端 AI" : "智能自动"}。点击查看服务设置`}
+        >
+          <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+          <span className="flex items-center gap-1">
+            <span>⚠️ AI 不可用</span>
+            <span className="text-[11px] opacity-75 font-normal truncate max-w-[10rem]">{aiUnavailableReason}</span>
+          </span>
+        </button>
+      );
+    }
+
+    if (workerOnline && isLocalAi) {
       return (
         <button
           type="button"
           onClick={handleClick}
           className={`inline-flex items-center gap-1.5 rounded-full border border-green-200 dark:border-green-800/60 bg-green-50/90 dark:bg-green-950/40 px-2.5 py-0.5 text-xs font-medium text-green-700 dark:text-green-300 hover:bg-green-100 dark:hover:bg-green-900/50 transition cursor-pointer shadow-xs ${className}`}
-          title={`云端中转运行中，本地客户端已连入反向隧道。当前 AI 调度：${isCloudAi ? "云端 AI" : "本地 AI (可调用本地沙箱与模型)"}。点击查看服务设置`}
+          title="云端中转运行中，本地客户端已连入反向隧道。当前 AI 调度：本地 AI (可调用本地沙箱与模型)。点击查看服务设置"
         >
           <span className="relative flex h-2 w-2">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
@@ -105,13 +120,13 @@ export default function RelayStatusBadge({
       );
     }
 
-    if (serverLlmConfigured) {
+    if (serverLlmConfigured || isCloudAi) {
       return (
         <button
           type="button"
           onClick={handleClick}
           className={`inline-flex items-center gap-1.5 rounded-full border border-blue-200 dark:border-blue-800/60 bg-blue-50/90 dark:bg-blue-950/40 px-2.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition cursor-pointer shadow-xs ${className}`}
-          title="云端服务运行中。本地电脑未连接隧道，当前由云端大模型独立提供生成与答疑。点击查看服务设置"
+          title="云端服务运行中。当前由云端大模型独立提供生成与答疑。点击查看服务设置"
         >
           <span className="h-2 w-2 rounded-full bg-blue-500" />
           <span className="flex items-center gap-1">
@@ -157,20 +172,35 @@ export default function RelayStatusBadge({
     );
   }
 
+  // 不可用必须明确展示原因，不能显示成云端或本地可用
+  if (!aiAvailable) {
+    return (
+      <button
+        type="button"
+        onClick={handleClick}
+        className={`inline-flex items-center gap-1.5 rounded-full border border-amber-200 dark:border-amber-800/60 bg-amber-50/90 dark:bg-amber-950/40 px-2.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition cursor-pointer ${className}`}
+        title={`AI 服务不可用：${aiUnavailableReason}。点击前往设置排查`}
+      >
+        <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+        <span>⚠️ AI 不可用{aiUnavailableReason ? `（${aiUnavailableReason}）` : ""}</span>
+      </button>
+    );
+  }
+
   if (connState === "connected") {
     return (
       <button
         type="button"
         onClick={handleClick}
         className={`inline-flex items-center gap-1.5 rounded-full border border-green-200 dark:border-green-800/60 bg-green-50/90 dark:bg-green-950/40 px-2.5 py-0.5 text-xs font-medium text-green-700 dark:text-green-300 hover:bg-green-100 dark:hover:bg-green-900/50 transition cursor-pointer shadow-xs ${className}`}
-        title={`已连接云端中转${serverUrl ? ` (${serverUrl})` : ""}${latency != null ? `，延迟 ${latency}ms` : ""}。当前 AI 执行模式：${isCloudAi ? "云端服务端 AI (Cloud)" : "本地节点 AI (Local)"}。点击管理设置`}
+        title={`已连接云端中转${serverUrl ? ` (${serverUrl})` : ""}${latency != null ? `，延迟 ${latency}ms` : ""}。当前 AI 执行模式：${isLocalAi ? "本地节点 AI (Local)" : "云端服务端 AI (Cloud)"}。点击管理设置`}
       >
         <span className="relative flex h-2 w-2">
           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
           <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
         </span>
         <span className="flex items-center gap-1">
-          <span>{isCloudAi ? "☁️ 云端 AI" : "💻 本地 AI"}</span>
+          <span>{isLocalAi ? "💻 本地 AI" : "☁️ 云端 AI"}</span>
           <span className="text-[11px] opacity-75">就绪</span>
         </span>
         {latency != null && (
@@ -188,11 +218,11 @@ export default function RelayStatusBadge({
         type="button"
         onClick={handleClick}
         className={`inline-flex items-center gap-1.5 rounded-full border border-amber-200 dark:border-amber-800/60 bg-amber-50/90 dark:bg-amber-950/40 px-2.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition cursor-pointer ${className}`}
-        title={`正在连接云端自建中转${serverUrl ? ` (${serverUrl})` : ""}，目标 AI 模式: ${isCloudAi ? "云端 AI" : "本地 AI"}，点击查看详情`}
+        title={`正在连接云端自建中转${serverUrl ? ` (${serverUrl})` : ""}，目标 AI 模式: ${isLocalAi ? "本地 AI" : "云端 AI"}，点击查看详情`}
       >
         <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
         <span className="flex items-center gap-1">
-          <span>{isCloudAi ? "☁️" : "💻"}</span>
+          <span>{isLocalAi ? "💻" : "☁️"}</span>
           <span>连接中…</span>
         </span>
       </button>
@@ -208,7 +238,7 @@ export default function RelayStatusBadge({
       title={`云端中转连接失败${errorMessage ? `: ${errorMessage}` : ""}。点击前往设置排查`}
     >
       <span className="h-2 w-2 rounded-full bg-red-500" />
-      <span>中转断开 ({isCloudAi ? "云端 AI" : "本地 AI"})</span>
+      <span>中转断开 ({isLocalAi ? "本地 AI" : "云端 AI"})</span>
     </button>
   );
 }

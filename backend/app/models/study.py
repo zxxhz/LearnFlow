@@ -50,6 +50,8 @@ class LearnerProfile(Base):
     background_summary: Mapped[str] = mapped_column(Text, default="")
     socratic_mode: Mapped[bool] = mapped_column(default=True)
     updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso, onupdate=utcnow_iso)
+    # 画像演进乐观锁版本号：人工编辑/重置递增，后台演进按请求开始版本条件更新
+    revision: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class LearnerMisconception(UUIDPk, CreatedAt, Base):

@@ -62,6 +62,9 @@ class SectionReviseRequest(BaseModel):
     instruction: str
     apply: bool = False
     revised_markdown: str | None = None
+    # 预览阶段返回的文档基准版本与段落内容哈希；应用时回传用于并发冲突检测
+    base_version: int | None = None
+    section_hash: str | None = None
 
 
 class SectionPracticeImpact(BaseModel):
@@ -81,5 +84,8 @@ class SectionReviseResponse(BaseModel):
     revised_markdown: str
     applied: bool = False
     updated_full_markdown: str | None = None
+    # 预览阶段返回：文档基准版本与目标段落内容哈希（应用时回传以检测并发修改）
+    document_version: int | None = None
+    section_hash: str | None = None
     # apply 成功后返回：该段落挂载的知识点及其练习数量（空 = 无下游练习）
     affected_practice: list[SectionPracticeImpact] = []

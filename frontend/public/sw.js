@@ -2,14 +2,19 @@
 // 缓存名随版本 bump：发版 bump 版本号时同步更新此处，激活时自动清掉旧缓存
 const CACHE_NAME = "learnflow-v0.6.0";
 
+// 自动推导部署基路径（来自 SW 脚本自身地址）：
+// /sw.js -> "/"，/app/sw.js -> "/app/"；同时兼容根路径与子路径部署。
+const BASE = new URL("./", self.location.href).pathname;
+const INDEX_URL = BASE + "index.html";
+
 const PRECACHE_URLS = [
-  "/",
-  "/index.html",
-  "/manifest.webmanifest",
-  "/favicon.ico",
-  "/icons/icon-192.png",
-  "/icons/icon-512.png",
-  "/icons/apple-touch-icon.png",
+  BASE,
+  INDEX_URL,
+  BASE + "manifest.webmanifest",
+  BASE + "favicon.ico",
+  BASE + "icons/icon-192.png",
+  BASE + "icons/icon-512.png",
+  BASE + "icons/apple-touch-icon.png",
 ];
 
 // 1. 安装时预缓存基础核心资源
@@ -49,7 +54,15 @@ self.addEventListener("fetch", (event) => {
   }
 
   // API 路由绝不走静态缓存（避免答题/学习记录/Token 等动态状态被拦截）
+  // API 始终挂载在站点根 /api/，不随前端部署基路径变化
   if (url.pathname.startsWith("/api/")) {
+    return;
+  }
+
+  // 只接管当前应用基路径下的请求（/app/ 部署时忽略站点根其他路径）
+  // 兼容子路径无尾斜杠访问（/app 也属于 /app/ 应用）
+  const baseNoSlash = BASE.length > 1 ? BASE.slice(0, -1) : "";
+  if (url.pathname !== baseNoSlash && !url.pathname.startsWith(BASE)) {
     return;
   }
 
@@ -70,7 +83,7 @@ self.addEventListener("fetch", (event) => {
           }
           if (response && response.status >= 500) {
             // 服务端 5xx（如后端重启瞬间）：同样回落缓存，而非把错误页直接渲染给用户
-            const cached = (await caches.match(cleanRequest)) || (await caches.match("/index.html"));
+            const cached = (await caches.match(cleanRequest)) || (await caches.match(INDEX_URL));
             if (cached) return cached;
           }
           return response;
@@ -78,14 +91,17 @@ self.addEventListener("fetch", (event) => {
         .catch(async () => {
           const cached = await caches.match(cleanRequest);
           if (cached) return cached;
-          return caches.match("/index.html");
+          return caches.match(INDEX_URL);
         })
     );
     return;
   }
 
-  // 静态打包资源（/assets/*、/icons/* 等带 hash 资产）：缓存优先 + 后台更新
-  if (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/icons/")) {
+  // 静态打包资源（基路径下的 assets/*、icons/* 等带 hash 资产）：缓存优先 + 后台更新
+  if (
+    url.pathname.startsWith(BASE + "assets/") ||
+    url.pathname.startsWith(BASE + "icons/")
+  ) {
     event.respondWith(
       caches.match(request).then((cachedResponse) => {
         if (cachedResponse) {

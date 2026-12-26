@@ -991,6 +991,8 @@ async def append_questions(
                 )
             ).scalar_one()
         )
+        # issue 20：题量/题目变更刷新题库元数据版本号
+        bank.updated_at = utcnow_iso()
         await db.commit()
     return len(formatted_questions)
 
@@ -1387,6 +1389,8 @@ async def _replace_bank_locked(
     bank.question_count = len(new_questions)
     if new_file_name:
         bank.source_file = new_file_name
+    # issue 20：替换题库同时刷新元数据版本号
+    bank.updated_at = utcnow_iso()
     # 对齐题目的字段被整体重写，刷新新者胜时间戳（v0.5.8 体检 P1）
     for old_q in matched_old_lookup.values():
         old_q.updated_at = utcnow_iso()

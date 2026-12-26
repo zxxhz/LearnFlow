@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from pydantic import BaseModel
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -211,6 +211,9 @@ async def evolve_profile_from_interaction(
     async with async_session_factory() as db:
         try:
             profile = await get_or_create_profile(db)
+            # 记录请求开始时的画像版本：LLM 等待期间用户可能人工编辑或重置
+            start_revision = int(getattr(profile, "revision", 0) or 0)
+            start_updated_at = profile.updated_at or ""
             current_summary = profile.background_summary or "（暂无，尚待建立）"
 
             prompt = render_prompt(
@@ -234,59 +237,93 @@ async def evolve_profile_from_interaction(
             new_miscs = data.get("new_misconceptions") or []
 
             # P2-9（v0.5.8 全量体检）：LLM 提炼窗口达数十秒，期间并发演进/画像更新
-            # 可能已写库——写回阶段改为「持锁 + 全新短会话重读画像后仅合并本次
-            # 增量」（对齐 mindmap Agent 的 fresh 重放模式），不再基于陈旧快照整包
-            # 覆盖 background_summary
+            # 可能已写库——写回阶段改为「持锁 + 全新短会话重读画像 + 按请求开始版本
+            # 条件更新」：
+            # - 06：记录请求开始时的 revision/updated_at，写入用 CAS；若期间人工编辑
+            #   或重置（版本/时间戳变化），旧任务结果整体丢弃，不覆盖人工结果，也不
+            #   把重置后清空的盲区复活；
+            # - 05：盲区在保存点内逐条 add + flush，循环结束提交外层事务（此前只
+            #   flush/嵌套事务、退出会话前未 commit，新盲区实际未落库；且先 add 再
+            #   进保存点会在唯一约束上提前冲突）。
+            stale_result = False
             async with _profile_evolve_write_lock:
                 async with async_session_factory() as fresh_db:
                     fresh_profile = await get_or_create_profile(fresh_db)
-                    if (
-                        updated_summary
-                        and isinstance(updated_summary, str)
-                        and updated_summary.strip()
-                    ):
-                        # 仅在非空且有内容时更新画像
-                        fresh_profile.background_summary = updated_summary.strip()
-                        fresh_profile.updated_at = utcnow_iso()
-                    await fresh_db.commit()
-
-                    if isinstance(new_miscs, list):
-                        for item in new_miscs:
-                            if not (isinstance(item, dict) and item.get("topic")):
-                                continue
-                            topic_str = str(item["topic"])[:64]
-                            tag_str = str(item.get("tag", "理解偏差"))[:32]
-                            # 去重看全部历史行（含 resolved）：用户已判定掌握的盲区
-                            # 不得被 LLM 再诊断复活
-                            existing = await fresh_db.scalar(
-                                select(LearnerMisconception).where(
-                                    LearnerMisconception.scope == str(scope or "general")[:20],
-                                    LearnerMisconception.topic == topic_str,
-                                    LearnerMisconception.tag == tag_str,
+                    now = utcnow_iso()
+                    new_summary = (
+                        updated_summary.strip()
+                        if (
+                            updated_summary
+                            and isinstance(updated_summary, str)
+                            and updated_summary.strip()
+                        )
+                        else None
+                    )
+                    values: dict[str, Any] = {
+                        "revision": LearnerProfile.revision + 1,
+                        "updated_at": now,
+                    }
+                    if new_summary is not None:
+                        values["background_summary"] = new_summary
+                    cas = await fresh_db.execute(
+                        update(LearnerProfile)
+                        .where(
+                            LearnerProfile.id == fresh_profile.id,
+                            LearnerProfile.revision == start_revision,
+                            LearnerProfile.updated_at == start_updated_at,
+                        )
+                        .values(**values)
+                        .execution_options(synchronize_session=False)
+                    )
+                    if cas.rowcount != 1:
+                        # 版本已变化（人工编辑/重置/同步覆盖）：丢弃旧任务全部结果
+                        await fresh_db.rollback()
+                        stale_result = True
+                    else:
+                        if isinstance(new_miscs, list):
+                            for item in new_miscs:
+                                if not (isinstance(item, dict) and item.get("topic")):
+                                    continue
+                                topic_str = str(item["topic"])[:64]
+                                tag_str = str(item.get("tag", "理解偏差"))[:32]
+                                # 去重看全部历史行（含 resolved）：用户已判定掌握的盲区
+                                # 不得被 LLM 再诊断复活
+                                existing = await fresh_db.scalar(
+                                    select(LearnerMisconception).where(
+                                        LearnerMisconception.scope == str(scope or "general")[:20],
+                                        LearnerMisconception.topic == topic_str,
+                                        LearnerMisconception.tag == tag_str,
+                                    )
                                 )
-                            )
-                            if existing:
-                                continue
-                            misc = LearnerMisconception(
-                                topic=topic_str,
-                                tag=tag_str,
-                                evidence=str(item.get("evidence", ""))[:128],
-                                status="active",
-                                scope=str(scope or "general")[:20],
-                                source_type=str(source_type or "")[:20],
-                                source_id=str(source_id or "")[:64],
-                            )
-                            fresh_db.add(misc)
-                            try:
-                                # A6（v0.5.10 体检）：begin_nested savepoint 只回滚当前条，
-                                # 同批已 flush 的其余盲区不再被整事务 rollback 静默丢弃；
-                                # (scope, topic, tag) 唯一索引兜底并发插入（P2-9 同源）
-                                async with fresh_db.begin_nested():
-                                    await fresh_db.flush()
-                            except IntegrityError:
-                                fresh_db.expunge(misc)
+                                if existing:
+                                    continue
+                                misc = LearnerMisconception(
+                                    topic=topic_str,
+                                    tag=tag_str,
+                                    evidence=str(item.get("evidence", ""))[:128],
+                                    status="active",
+                                    scope=str(scope or "general")[:20],
+                                    source_type=str(source_type or "")[:20],
+                                    source_id=str(source_id or "")[:64],
+                                )
+                                try:
+                                    # 保存点内 add + flush：唯一冲突只回滚当前条，
+                                    # 同批已 flush 的其余盲区不受影响
+                                    async with fresh_db.begin_nested():
+                                        fresh_db.add(misc)
+                                        await fresh_db.flush()
+                                except IntegrityError:
+                                    try:
+                                        fresh_db.expunge(misc)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                        # 外层事务提交：摘要与全部盲区一并落库
+                        await fresh_db.commit()
         except Exception as e:
             logger.warning(f"Failed to evolve learner profile: {e}")
+            return None
+        if stale_result:
+            logger.info("profile evolve result discarded: profile changed during LLM call")
             return None
 
     # 活跃盲区超阈值时后台归并同类项（吸收 DeepTutor Memory consolidator）

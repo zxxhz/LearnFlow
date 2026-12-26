@@ -324,3 +324,5 @@ class BankAttemptRequest(BaseModel):
         default_factory=list, max_length=8
     )  # 提交字母，多选 ["A","C"]
     is_doubtful: bool = False
+    # issue 07：可选作答 ID（请求/重试/云端备份贯穿同一 ID）；缺省由服务端生成
+    attempt_id: str | None = Field(default=None, max_length=64)

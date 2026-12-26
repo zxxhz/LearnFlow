@@ -7,7 +7,7 @@ import re
 from typing import Sequence
 
 from markdown_it import MarkdownIt
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Annotation, Conversation, Document, Message, Section
@@ -244,20 +244,14 @@ async def create_auto_highlights(
     if not sections or not raw_markdown.strip():
         return []
 
-    # 1. 重新生成章节时：清理旧版本残留且未产生对话问答的自动划线。
-    _AUTO_NOTE_PREFIXES = ("重点", "核心", "避坑", "黄金", "关键", "易错", "考点", "必看")
+    # 1. 重新生成章节时：只清理带 is_auto 标志且未产生对话问答的自动划线。
+    # 不再按 note 前缀猜测来源（「重点：复习边界条件」这类手写备注可能命中前缀）；
+    # 旧数据的识别由 core/db.py 中独立的保守迁移负责，来源不明的一律保留。
     existing_auto_anns = (
         await db.scalars(
             select(Annotation).where(
                 Annotation.document_id == doc.id,
-                or_(
-                    Annotation.is_auto.is_(True),
-                    and_(
-                        Annotation.note.isnot(None),
-                        Annotation.note != "",
-                        or_(*[Annotation.note.startswith(p) for p in _AUTO_NOTE_PREFIXES]),
-                    ),
-                ),
+                Annotation.is_auto.is_(True),
             )
         )
     ).all()

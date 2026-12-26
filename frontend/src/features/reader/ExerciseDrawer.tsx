@@ -400,7 +400,7 @@ export default function ExerciseDrawer({
       <ConfirmDialog
         open={regenConfirm !== null}
         title="重新生成本知识点练习"
-        message="重新生成将替换该知识点现有的练习题和作答记录，继续？"
+        message="重新生成将替换该知识点现有的普通练习题和作答记录（不影响随堂小测），继续？"
         confirmText="继续重新生成"
         onCancel={() => setRegenConfirm(null)}
         onConfirm={() => {

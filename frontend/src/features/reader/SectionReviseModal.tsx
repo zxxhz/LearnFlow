@@ -67,6 +67,9 @@ export function SectionReviseModal({
         instruction: instruction.trim(),
         apply: true,
         revised_markdown: editedMarkdown.trim(),
+        // 回传预览时的版本与段落哈希：若期间内容被其他窗口/生成修改，服务端返回 409
+        base_version: reviewResult?.document_version ?? null,
+        section_hash: reviewResult?.section_hash ?? null,
       });
       onSuccess(res.updated_full_markdown, res.affected_practice || []);
       onClose();

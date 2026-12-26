@@ -320,20 +320,28 @@ async def _kp_context(db: AsyncSession, kp: KnowledgePoint) -> tuple[Document, l
     return document, texts
 
 
-async def delete_kp_exercises(db: AsyncSession, kp_ids: list[str]) -> list[str]:
-    """删除知识点的全部练习与作答（出题替换 / 章节重建级联共用）。
+async def delete_kp_exercises(
+    db: AsyncSession, kp_ids: list[str], *, include_quizzes: bool = False
+) -> list[str]:
+    """删除知识点的练习与作答。
 
-    返回被删题目涉及的小测 quiz_id 列表，供调用方清理删空的小测壳行。
+    include_quizzes=False（默认，普通关卡替换）：只删除 quiz_id 为空的普通练习，
+    不动随堂小测的题目与作答。
+    include_quizzes=True（仅在明确重建整个知识点/删除整章时使用）：全量清理，
+    连带小测题并返回受影响 quiz_id 供调用方清理删空的小测壳行。
     """
     if not kp_ids:
         return []
-    old = (
-        await db.scalars(select(Exercise).where(Exercise.knowledge_point_id.in_(kp_ids)))
-    ).all()
+    stmt = select(Exercise).where(Exercise.knowledge_point_id.in_(kp_ids))
+    if not include_quizzes:
+        stmt = stmt.where(or_(Exercise.quiz_id == "", Exercise.quiz_id.is_(None)))
+    old = (await db.scalars(stmt)).all()
     old_ids = [e.id for e in old]
     if not old_ids:
         return []
-    affected_quiz_ids = sorted({e.quiz_id for e in old if e.quiz_id})
+    affected_quiz_ids = (
+        sorted({e.quiz_id for e in old if e.quiz_id}) if include_quizzes else []
+    )
     # 分批 in_（v0.5.3 体检 P3）：SQLite 绑定变量上限 32766，超大章节一次绑定会 500
     for i in range(0, len(old_ids), 500):
         chunk = old_ids[i : i + 500]
@@ -510,11 +518,9 @@ async def _generate_for_kp_locked(
     if not verified:
         raise ValueError("生成的练习题均未通过落库前自验，请重试")
 
-    # 旧练习的删除必须放在自验通过之后：生成/自验失败时不能误删学习者已有的关卡与作答
-    affected_quiz_ids = await delete_kp_exercises(db, [kp.id])
-    if affected_quiz_ids:
-        from app.services.quiz import cleanup_empty_quizzes
-        await cleanup_empty_quizzes(db, affected_quiz_ids)
+    # 旧普通练习的删除必须放在自验通过之后：生成/自验失败时不能误删学习者已有的关卡与作答。
+    # 只替换普通关卡（quiz_id 为空）；随堂小测题目与作答不受影响。
+    await delete_kp_exercises(db, [kp.id], include_quizzes=False)
     saved: list[Exercise] = []
     for idx, (item, vflag) in enumerate(verified):
         row = Exercise(
@@ -1073,7 +1079,10 @@ async def purge_document_exercises(db: AsyncSession, document_ids: list[str]) ->
     exercises = (
         await db.scalars(select(Exercise).where(Exercise.document_id.in_(document_ids)))
     ).all()
-    await delete_kp_exercises(db, list({e.knowledge_point_id for e in exercises}))
+    # 删除文档属明确的整体清理：连同小测题一并清掉（小测壳行随下面 Quiz 删除）
+    await delete_kp_exercises(
+        db, list({e.knowledge_point_id for e in exercises}), include_quizzes=True
+    )
     from app.models import Quiz
 
     await db.execute(Quiz.__table__.delete().where(Quiz.document_id.in_(document_ids)))

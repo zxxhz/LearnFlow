@@ -9,6 +9,8 @@ export interface ExamDraft {
   elapsed: number;
   durationSec: number;
   shuffle: boolean;
+  /** issue 07：本次考试每道题已生成（提交失败待重试）的 attempt_id，恢复草稿后同 ID 幂等重试 */
+  attemptIds?: Record<string, string>;
   savedAt?: number;
 }
 
@@ -56,7 +58,14 @@ export function buildExamDraft(input: {
   elapsed: number;
   durationSec: number;
   shuffle: boolean;
+  attemptIds?: Record<string, string>;
 }): ExamDraft {
+  const attemptIds: Record<string, string> = {};
+  if (input.attemptIds && typeof input.attemptIds === "object") {
+    for (const [qid, aid] of Object.entries(input.attemptIds)) {
+      if (typeof aid === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(aid)) attemptIds[qid] = aid;
+    }
+  }
   return {
     round: sanitizeExamRound(input.round),
     answers: { ...input.answers },
@@ -65,6 +74,7 @@ export function buildExamDraft(input: {
     elapsed: Math.max(0, Math.floor(input.elapsed)),
     durationSec: Math.max(1, Math.floor(input.durationSec)),
     shuffle: !!input.shuffle,
+    ...(Object.keys(attemptIds).length > 0 ? { attemptIds } : {}),
     savedAt: Date.now(),
   };
 }
@@ -116,6 +126,14 @@ export function normalizeExamDraft(raw: unknown, bankId: string): ExamDraft | nu
     }
   }
 
+  const attemptIds: Record<string, string> = {};
+  if (d.attemptIds && typeof d.attemptIds === "object") {
+    for (const [qid, aid] of Object.entries(d.attemptIds as Record<string, unknown>)) {
+      if (!validIds.has(qid) || typeof aid !== "string") continue;
+      if (/^[A-Za-z0-9_-]{1,64}$/.test(aid)) attemptIds[qid] = aid;
+    }
+  }
+
   return {
     round: cleanRound,
     answers,
@@ -124,6 +142,7 @@ export function normalizeExamDraft(raw: unknown, bankId: string): ExamDraft | nu
     elapsed: Math.max(0, Math.floor(elapsed)),
     durationSec: Math.max(1, Math.floor(durationSec)),
     shuffle: !!d.shuffle,
+    ...(Object.keys(attemptIds).length > 0 ? { attemptIds } : {}),
     savedAt: typeof d.savedAt === "number" && Number.isFinite(d.savedAt) ? d.savedAt : undefined,
   };
 }

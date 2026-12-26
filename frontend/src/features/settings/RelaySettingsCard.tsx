@@ -25,6 +25,8 @@ import type {
 import { Button, Input, Spinner } from "../../components/ui";
 import { showToast } from "../../lib/toast";
 import { formatSyncTime } from "../../lib/format";
+import { resolveRelayAiMode } from "../../lib/relayAiMode";
+import { describeRelaySync } from "../../lib/relaySync";
 
 const SERVER_PROVIDER_PRESETS = [
   { label: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
@@ -289,13 +291,24 @@ export default function RelaySettingsCard() {
         if (res.pulled_count != null || res.pushed_count != null) {
           detailMsg += ` (拉取: ${res.pulled_count ?? 0} 项，推送: ${res.pushed_count ?? 0} 项)`;
         }
-
+        // issue 13：明确展示未同步实体（课程练习/练习作答）与同步冲突数；pull/push/both 均覆盖
+        const syncNotes = describeRelaySync(res);
+        if (syncNotes.unsupportedCount > 0) {
+          detailMsg += `。${syncNotes.unsupportedText}`;
+        }
+        if (syncNotes.conflictCount > 0) {
+          detailMsg += `。${syncNotes.conflictsText}`;
+        }
         setSyncFeedback({
           type: "success",
-          message: `✅ ${actionDesc}完成`,
+          message: `✅ ${actionDesc}完成${syncNotes.unsupportedCount > 0 ? "（含未同步项）" : ""}`,
           details: detailMsg,
         });
-        showToast(`✅ ${actionDesc}成功：${res.message || "数据已合并"}`);
+        const toastSuffix =
+          syncNotes.unsupportedCount > 0
+            ? `（${syncNotes.unsupportedText}）`
+            : "";
+        showToast(`✅ ${actionDesc}成功：${res.message || "数据已合并"}${toastSuffix}`);
 
         qc.invalidateQueries({ queryKey: ["relay-config"] });
         qc.invalidateQueries({ queryKey: ["relay-status"] });
@@ -331,12 +344,18 @@ export default function RelaySettingsCard() {
   const activeLatency = statusData?.latency_ms ?? config?.latency_ms;
   const activeError = statusData?.last_error || config?.last_error;
 
-  // 当前实际生效的 AI 执行模式
-  const effectiveAiMode =
-    statusData?.effective_ai_mode ||
-    (statusData as any)?.actual_ai_mode ||
-    config?.effective_ai_mode ||
-    (aiMode === "auto" ? (activeStatus === "connected" ? "local" : "cloud") : aiMode);
+  // 当前实际生效的 AI 执行模式：统一按后端 effective_ai_mode/ai_available 展示，
+  // unavailable 明确展示原因，不能回退显示成 cloud（issue 25）
+  const resolvedAi = resolveRelayAiMode({
+    config,
+    status: statusData,
+    preferredMode: aiMode,
+    isRelayServer,
+  });
+  const aiAvailable = resolvedAi.available;
+  const aiUnavailableReason = resolvedAi.unavailableReason || "AI 服务当前不可用";
+  const isLocalAi = resolvedAi.mode === "local";
+  const isCloudAi = resolvedAi.mode === "cloud";
 
   return (
     <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6 shadow-sm transition-all">
@@ -562,12 +581,23 @@ export default function RelaySettingsCard() {
               </div>
               {/* 当前生效提示 */}
               {enabled && (
-                <span className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium bg-brand-50 dark:bg-brand-900/40 text-brand-700 dark:text-brand-300 border border-brand-200 dark:border-brand-800">
-                  <span>当前生效：</span>
-                  <span className="font-semibold">
-                    {effectiveAiMode === "cloud" ? "☁️ 云端服务端 AI" : "💻 本地节点 AI"}
+                aiAvailable ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium bg-brand-50 dark:bg-brand-900/40 text-brand-700 dark:text-brand-300 border border-brand-200 dark:border-brand-800">
+                    <span>当前生效：</span>
+                    <span className="font-semibold">
+                      {isCloudAi ? "☁️ 云端服务端 AI" : "💻 本地节点 AI"}
+                    </span>
                   </span>
-                </span>
+                ) : (
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+                    title={`当前配置模式：${aiMode === "local" ? "本地节点 AI" : aiMode === "cloud" ? "云端服务端 AI" : "智能自动"}。原因：${aiUnavailableReason}`}
+                  >
+                    <span>当前生效：</span>
+                    <span className="font-semibold">⚠️ 不可用</span>
+                    <span className="font-normal opacity-80">（{aiUnavailableReason}）</span>
+                  </span>
+                )
               )}
             </div>
 
@@ -643,6 +673,8 @@ export default function RelaySettingsCard() {
                   {isRelayServer && (
                     workerOnline ? (
                       <span className="text-[11px] text-green-600 dark:text-green-400 font-medium">✅ 本地电脑在线</span>
+                    ) : aiMode === "local" ? (
+                      <span className="text-[11px] text-red-600 dark:text-red-400 font-medium">⚠️ 本地电脑离线（不可用）</span>
                     ) : (
                       <span className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">⚠️ 本地电脑离线</span>
                     )
@@ -683,8 +715,26 @@ export default function RelaySettingsCard() {
                 <div className="mt-3 pt-2 border-t border-gray-100 dark:border-gray-800 text-[11px] text-gray-400 dark:text-gray-500 flex items-center justify-between">
                   <span>⭐ 优先本地 · 离线自动平滑降级</span>
                   {isRelayServer && (
-                    <span className="text-[11px] text-brand-600 dark:text-brand-400 font-medium">
-                      {workerOnline ? "当前调度本地" : "当前调度云端"}
+                    <span
+                      className={`text-[11px] font-medium ${
+                        !aiAvailable && aiMode === "auto"
+                          ? "text-amber-600 dark:text-amber-400"
+                          : "text-brand-600 dark:text-brand-400"
+                      }`}
+                    >
+                      {aiMode === "auto"
+                        ? !aiAvailable
+                          ? `当前不可用（${aiUnavailableReason}）`
+                          : isLocalAi
+                          ? "当前调度本地"
+                          : "当前调度云端"
+                        : aiMode === "local"
+                        ? !aiAvailable
+                          ? "本地节点离线"
+                          : "已选本地节点"
+                        : isCloudAi
+                        ? "已选云端服务端"
+                        : "云端大模型未配置"}
                     </span>
                   )}
                 </div>
@@ -998,7 +1048,7 @@ export default function RelaySettingsCard() {
                   <div>
                     <div className="font-medium">{syncFeedback.message}</div>
                     {syncFeedback.details && (
-                      <div className="mt-0.5 text-[11px] opacity-90">{syncFeedback.details}</div>
+                      <div className="mt-0.5 text-[11px] opacity-90 whitespace-pre-wrap break-words">{syncFeedback.details}</div>
                     )}
                   </div>
                 </div>

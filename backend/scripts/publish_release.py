@@ -37,8 +37,7 @@ NSIS_DIR = REPO / "desktop/src-tauri/target/release/bundle/nsis"
 API = "https://api.github.com"
 UPLOAD = "https://uploads.github.com"
 OWNER, REPO_NAME = "zxxhz", "LearnFlow"
-# B5（v0.5.10 体检）：从资产上传 URL 提取 release_id，供 422 删旧资产重传
-_RELEASE_ID_RE = __import__("re").compile(r"/releases/(\d+)/assets")
+REMOTE_URL = f"https://github.com/{OWNER}/{REPO_NAME}.git"
 
 
 def run(
@@ -163,6 +162,91 @@ def github_direct_proxy(port: int = 19997, target_ip: str = "140.82.112.4"):
             pass
 
 
+def _remote_lacks_atomic_support(err_output: str) -> bool:
+    """仅当错误明确表示「远端不支持原子推送」时返回 True，允许回落分别推送。
+
+    git 的明确文案是 "the receiving end does not support --atomic push"
+    （部分旧版本/转发层可能省略 push 或无空格）；而原子推送被业务拒绝时输出
+    "error: atomic push failed for ref ..." / "atomic transaction failed"，
+    这些必须视为真实推送失败立即终止，绝不能回落成非原子推送。
+    """
+    low = (err_output or "").lower()
+    if "atomic push failed" in low or "atomic transaction failed" in low:
+        return False
+    return bool(
+        "does not support --atomic" in low
+        or "does not support atomic" in low
+        or "doesn't support --atomic" in low
+        or "doesn't support atomic" in low
+    )
+
+
+def _sha256_bytes(data: bytes) -> str:
+    import hashlib as _hashlib
+
+    return _hashlib.sha256(data).hexdigest()
+
+
+def _list_release_assets(client: httpx.Client, headers: dict, release_id: object) -> list[dict]:
+    r = client.get(
+        f"{API}/repos/{OWNER}/{REPO_NAME}/releases/{release_id}/assets",
+        headers=headers,
+        timeout=30,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"查询 Release 资产失败：HTTP {r.status_code}: {r.text[:200]}")
+    data = r.json()
+    if not isinstance(data, list):
+        raise RuntimeError("查询 Release 资产返回异常结构")
+    return data
+
+
+def _remote_asset_matches(client: httpx.Client, headers: dict, asset: dict, data: bytes) -> bool:
+    """远端资产内容是否与本地一致：优先 GitHub digest，其次大小+下载比对 sha256。"""
+    expected = _sha256_bytes(data)
+    digest = str(asset.get("digest") or "").strip().lower()
+    if digest.startswith("sha256:"):
+        return digest.split(":", 1)[1].strip() == expected
+    size = asset.get("size")
+    if size is not None:
+        try:
+            if int(size) != len(data):
+                return False
+        except (TypeError, ValueError):
+            pass
+    url = str(asset.get("url") or "")
+    if not url:
+        # 无法核验内容时按冲突处理（宁可停止，不静默覆盖/重复）
+        raise RuntimeError(f"远端资产 {asset.get('name')!r} 缺少 digest/size/url，无法确认内容是否一致")
+    r = client.get(
+        url,
+        headers={**headers, "Accept": "application/octet-stream"},
+        follow_redirects=True,
+        timeout=120,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"下载远端资产 {asset.get('name')!r} 校验失败：HTTP {r.status_code}")
+    return _sha256_bytes(r.content) == expected
+
+
+def _existing_asset_conflicts(
+    client: httpx.Client,
+    headers: dict,
+    assets: list[dict],
+    local_assets: list[tuple[str, bytes, str]],
+) -> list[str]:
+    """返回冲突资产名列表：远端同名资产存在但内容与本地不一致。缺失或一致不冲突。"""
+    by_name = {str(a.get("name") or ""): a for a in assets if a.get("name")}
+    conflicts: list[str] = []
+    for name, data, _ctype in local_assets:
+        asset = by_name.get(name)
+        if asset is None:
+            continue
+        if not _remote_asset_matches(client, headers, asset, data):
+            conflicts.append(name)
+    return conflicts
+
+
 def upload_with_retry(client: httpx.Client, headers: dict, url: str, name: str, data: bytes | Path, content_type: str) -> None:
     last_err = ""
     for attempt in (1, 2):
@@ -171,27 +255,29 @@ def upload_with_retry(client: httpx.Client, headers: dict, url: str, name: str, 
             if r.status_code in (200, 201):
                 print(f"  ✅ 资产已上传：{name}")
                 return
-            # B5（v0.5.10 体检）：同名资产 422——删旧资产后重传（断点续传半发布的
-            # 恢复路径；旧实现重试同错并退出，重跑又被「exe 已存在」拒绝卡死）
             if r.status_code == 422:
-                m = _RELEASE_ID_RE.search(url)
+                # 同名资产已存在（可能是并发/重跑）：核对内容——一致视为成功并跳过，
+                # 不一致明确冲突停止，绝不擅自删旧资产覆盖
+                m = __import__("re").search(r"/releases/(\d+)/assets", url)
                 if m:
-                    lst = client.get(
-                        f"{API}/repos/{OWNER}/{REPO_NAME}/releases/{m.group(1)}/assets",
-                        headers=headers,
-                        timeout=30,
-                    )
-                    if lst.status_code == 200:
-                        for a in lst.json():
+                    try:
+                        assets = _list_release_assets(client, headers, m.group(1))
+                        raw = data.read_bytes() if isinstance(data, Path) else data
+                        for a in assets:
                             if a.get("name") == name:
-                                d = client.delete(
-                                    f"{API}/repos/{OWNER}/{REPO_NAME}/releases/assets/{a['id']}",
-                                    headers=headers,
-                                    timeout=60,
-                                )
-                                print(f"  ℹ️ 已删除旧同名资产 {name}（HTTP {d.status_code}），重传")
-                                continue
+                                if _remote_asset_matches(client, headers, a, raw):
+                                    print(f"  ℹ️ 远端已有内容一致的资产 {name}，跳过重传")
+                                    return
+                                print(f"❌ 远端同名资产 {name} 内容与本地不一致，终止发布（请人工核对后处理）")
+                                sys.exit(1)
+                    except SystemExit:
+                        raise
+                    except Exception as ve:  # noqa: BLE001
+                        print(f"❌ 核对远端同名资产 {name} 失败，终止发布：{ve}")
+                        sys.exit(1)
             last_err = f"HTTP {r.status_code}: {r.text[:300]}"
+        except SystemExit:
+            raise
         except Exception as e:  # noqa: BLE001 — 网络/超时一律可重试
             last_err = repr(e)
         if attempt == 1:
@@ -234,7 +320,9 @@ def main() -> int:
     # 构建重跑后拿旧 latest.json 配新 exe，全体客户端 updater 验签会失败
     import hashlib as _hashlib
 
-    exe_sha = _hashlib.sha256(exe.read_bytes()).hexdigest()
+    exe_bytes = exe.read_bytes()
+    latest_bytes = latest_path.read_bytes()
+    exe_sha = _hashlib.sha256(exe_bytes).hexdigest()
     claimed_sha = ""
     try:
         claimed_sha = str(
@@ -250,7 +338,7 @@ def main() -> int:
         return 1
 
     pat = get_pat()
-    remote_url = f"https://github.com/{OWNER}/{REPO_NAME}.git"
+    remote_url = REMOTE_URL
     basic_auth = base64.b64encode(f"x-access-token:{pat}".encode("utf-8")).decode("ascii")
     git_auth_env = {
         "GIT_CONFIG_COUNT": "1",
@@ -270,12 +358,40 @@ def main() -> int:
     except Exception as e:
         print(f"  ⚠️ 查询 Release 状态失败，将尝试继续发布: {e}")
 
+    local_assets = [
+        (exe.name, exe_bytes, "application/octet-stream"),
+        ("latest.json", latest_bytes, "application/json"),
+    ]
+    pending_assets = list(local_assets)
     if existing_release and not args.dry_run:
-        assets = existing_release.get("assets", [])
-        if any(a.get("name") == exe.name for a in assets):
-            print(f"❌ 远程已存在 Release {tag} 且包含安装包，拒绝重复发布")
+        # 按资产分别核对：内容一致跳过、缺失补传、冲突停止。
+        # 支持「安装包已上传、latest.json 失败后重跑只补传 latest.json」的断点续传。
+        try:
+            with httpx.Client(follow_redirects=False) as _client:
+                assets = list(existing_release.get("assets") or [])
+                if not assets or any("digest" not in a for a in assets):
+                    assets = _list_release_assets(_client, headers, existing_release["id"])
+                conflicts = _existing_asset_conflicts(_client, headers, assets, local_assets)
+        except Exception as e:  # noqa: BLE001
+            print(f"❌ 核对远程 Release 已有资产失败，终止发布：{e}")
             return 1
-        print(f"  ℹ️ 远程存在标签/Release {tag} 但资产不全，将继续上传补充资产...")
+        if conflicts:
+            print(
+                f"❌ 远程 Release {tag} 已存在同名资产但内容与本地不一致：{'、'.join(conflicts)}——"
+                "终止发布，请人工核对后处理"
+            )
+            return 1
+        present = {str(a.get("name") or "") for a in assets}
+        pending_assets = [a for a in local_assets if a[0] not in present]
+        if not pending_assets:
+            print(f"  ✅ 远程 Release {tag} 已包含全部一致资产，无需重复上传")
+            print(f"RELEASE_URL={existing_release.get('html_url', '')}")
+            return 0
+        names = "、".join(a[0] for a in pending_assets)
+        if any(a[0] == exe.name for a in pending_assets):
+            print(f"  ℹ️ 远程存在标签/Release {tag} 但资产不全，将继续上传补充资产：{names}...")
+        else:
+            print(f"  ℹ️ 远程 Release {tag} 安装包已存在且内容一致，仅补传：{names}...")
 
     with github_direct_proxy() as proxy_url:
         if args.dry_run:
@@ -305,43 +421,89 @@ def main() -> int:
             print(f"  ℹ️ 当前 HEAD 已包含目标提交：{commit_msg}")
 
         tag_check = run(["git", "tag", "-l", tag])
+        head_sha = run(["git", "rev-parse", "HEAD"]).stdout.strip()
+        if not head_sha:
+            print("❌ 无法解析本地 HEAD 提交")
+            return 1
         if tag not in tag_check.stdout.splitlines():
             must(["git", "tag", tag], "git tag")
             print(f"  ✅ 已打标签：{tag}")
         else:
-            print(f"  ℹ️ 本地标签已就绪：{tag}")
+            # 本地已有同名标签必须核对目标提交：旧标签指向旧提交时直接打标会被静默保留
+            local_tag_sha = run(["git", "rev-list", "-n", "1", tag]).stdout.strip()
+            if local_tag_sha != head_sha:
+                print(
+                    f"❌ 本地标签 {tag} 指向 {local_tag_sha[:12]}，不是目标提交 {head_sha[:12]}——"
+                    "请删除/重打标签后再发布"
+                )
+                return 1
+            print(f"  ℹ️ 本地标签已就绪且指向目标提交：{tag}")
 
-        # 尝试推送代码与标签，先直连，失败回落（凭据经 GIT_CONFIG_* 环境变量注入，不入命令行）
+        # 优先原子推送 main + tag；不支持原子推送的远端回落为分别推送，
+        # 但推送失败必须停止发布（不做“存在即成功”的宽松判定），并在发布前
+        # 严格校验远端 main 与标签实际指向目标提交。
+        remote_main_sha = ""
+        remote_tag_sha = ""
         push_ok = False
-        for push_cmd in [
-            ["git", "-c", "http.sslbackend=schannel", "push", remote_url, "main", "--tags"],
-            ["git", "-c", "http.sslbackend=openssl", "push", remote_url, "main", "--tags"],
-            ["git", "-c", "http.sslbackend=openssl", "-c", f"http.proxy={proxy_url}", "push", remote_url, "main", "--tags"],
-        ]:
-            p = run(push_cmd, extra_env=git_auth_env)
-            if p.returncode == 0 or "Everything up-to-date" in p.stdout or "Everything up-to-date" in p.stderr:
-                push_ok = True
-                break
-        if not push_ok:
-            # B2（v0.5.10 体检）：回落判定同时校验 main 与 tag——旧逻辑只查 tag，
-            # main 非 fast-forward 被拒时误报「已推送」，造成 tag 已发而 main 缺提交
-            chk = run(["git", "ls-remote", remote_url, f"refs/tags/{tag}", "refs/heads/main"], extra_env=git_auth_env)
-            if chk.returncode == 0:
-                out = chk.stdout
-                tag_ok = f"refs/tags/{tag}" in out
-                main_ok = "refs/heads/main" in out
-                if tag_ok and main_ok:
+        push_variants = [
+            ["push", "--atomic", remote_url, "refs/heads/main:refs/heads/main", f"refs/tags/{tag}:refs/tags/{tag}"],
+            ["push", remote_url, "refs/heads/main:refs/heads/main", f"refs/tags/{tag}:refs/tags/{tag}"],
+        ]
+        for variant in push_variants:
+            last_err = ""
+            for backend_cfg in (
+                ["-c", "http.sslbackend=schannel"],
+                ["-c", "http.sslbackend=openssl"],
+                ["-c", "http.sslbackend=openssl", "-c", f"http.proxy={proxy_url}"],
+            ):
+                p = run(["git", *backend_cfg, *variant], extra_env=git_auth_env)
+                if p.returncode == 0:
                     push_ok = True
-                elif tag_ok:
-                    print(
-                        "❌ tag 已推送但 main 分支未更新（推送被拒）——终止发布，"
-                        "请先同步 main 分叉后重跑（本脚本支持断点续发）"
-                    )
-                    return 1
-        if not push_ok:
-            print("❌ git push 最终失败（tag/Release 未创建，可解决网络后直接重跑）")
+                    break
+                last_err = ((p.stderr or "") + "\n" + (p.stdout or "")).strip()
+            if push_ok:
+                break
+            if "--atomic" in variant and _remote_lacks_atomic_support(last_err):
+                # 远端明确不支持原子推送才回落为分别推送（随后仍严格校验远端指向）
+                print("  ℹ️ 远端不支持 --atomic 推送，回落为分别推送 main 与标签")
+                continue
+            print(f"❌ git push 失败——停止发布：{last_err[:400]}")
             return 1
-        print("  ✅ 已推送 origin main --tags")
+        if not push_ok:
+            # 推送失败必须停止：绝不因远端「存在」某个 main/标签就继续创建 Release
+            # （旧逻辑存在即通过会导致 main 指向旧提交或标签指向旧提交时误发版）
+            print("❌ git push 最终失败——停止发布（tag/Release 未创建，可解决网络后直接重跑）")
+            return 1
+        # 推送成功后仍在创建 Release 前核对远端实际指向目标提交（含附注标签剥离后提交）
+        chk = run(
+            ["git", "ls-remote", remote_url, "refs/heads/main", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+            extra_env=git_auth_env,
+        )
+        if chk.returncode != 0:
+            print(f"❌ 校验远端 main/标签失败，停止发布：{chk.stderr.strip() or chk.stdout.strip()}")
+            return 1
+        for line in chk.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            sha, ref = parts[0], parts[1]
+            if ref == "refs/heads/main":
+                remote_main_sha = sha
+            elif ref == f"refs/tags/{tag}^{{}}":
+                remote_tag_sha = sha
+            elif ref == f"refs/tags/{tag}" and not remote_tag_sha:
+                remote_tag_sha = sha
+        if remote_main_sha != head_sha:
+            print(
+                f"❌ 远端 main 实际指向 {remote_main_sha[:12] or '<缺失>'}，不是目标提交 {head_sha[:12]}——终止发布"
+            )
+            return 1
+        if remote_tag_sha != head_sha:
+            print(
+                f"❌ 远端标签 {tag} 实际指向 {remote_tag_sha[:12] or '<缺失>'}，不是目标提交 {head_sha[:12]}——终止发布"
+            )
+            return 1
+        print("  ✅ 已推送 origin main 与标签（远端指向已核对）")
 
     # 2. GitHub API
     with httpx.Client(follow_redirects=False) as client:
@@ -371,8 +533,8 @@ def main() -> int:
             print(f"  ✅ Release 已创建：{html_url}")
 
         upload_base = f"{UPLOAD}/repos/{OWNER}/{REPO_NAME}/releases/{release_id}/assets"
-        upload_with_retry(client, headers, upload_base, exe.name, exe.read_bytes(), "application/octet-stream")
-        upload_with_retry(client, headers, upload_base, "latest.json", latest_path.read_bytes(), "application/json")
+        for name, data, ctype in pending_assets:
+            upload_with_retry(client, headers, upload_base, name, data, ctype)
 
     print(f"RELEASE_URL={html_url}")
     return 0

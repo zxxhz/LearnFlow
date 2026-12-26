@@ -256,6 +256,8 @@ async def init_db() -> None:
             # v0.5.8 同步「新者胜」字段级时间戳（"" 视为最旧的历史行）与删除墓碑表（建表由 create_all 承担）
             "ALTER TABLE bank_questions ADD COLUMN updated_at VARCHAR(40) DEFAULT ''",
             "ALTER TABLE bank_attempts ADD COLUMN updated_at VARCHAR(40) DEFAULT ''",
+            # issue 20：题库元数据版本号（存量行随后统一回填当前时刻）
+            "ALTER TABLE question_banks ADD COLUMN updated_at VARCHAR(40) DEFAULT ''",
             # v0.6.0 题目标记：收藏 / 重点 / 已斩（题库扩展）
             "ALTER TABLE bank_questions ADD COLUMN is_favorite INTEGER DEFAULT 0",
             "ALTER TABLE bank_questions ADD COLUMN is_key INTEGER DEFAULT 0",
@@ -268,6 +270,8 @@ async def init_db() -> None:
             "CREATE TABLE IF NOT EXISTS data_fixes (key TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
             # LLM 用量缓存命中 tokens（prompt_tokens 的子集；旧数据按 0 兼容）
             "ALTER TABLE llm_usages ADD COLUMN cache_hit_tokens INTEGER DEFAULT 0",
+            # v0.6.1 画像演进乐观锁版本号（后台旧任务不得覆盖人工编辑/重置）
+            "ALTER TABLE learner_profiles ADD COLUMN revision INTEGER DEFAULT 0",
         ]
         for ddl in migrations:
             try:
@@ -287,7 +291,7 @@ async def init_db() -> None:
         # 真实时间戳，新者胜比较立即正确生效。幂等：回填后不再命中 WHERE 条件
         from app.models.base import utcnow_iso as _ts
 
-        for _tbl in ("bank_questions", "bank_attempts"):
+        for _tbl in ("bank_questions", "bank_attempts", "question_banks"):
             await conn.execute(
                 text(
                     f"UPDATE {_tbl} SET updated_at = :ts "
@@ -382,6 +386,13 @@ async def init_db() -> None:
 
         # v0.5.5 一次性数据修复：撤回历史误触重答流水（marker 门控，幂等）
         await _revoke_misclick_double_submissions(conn)
+
+        # v0.6.1 独立迁移：旧版自动划重点保守标记 is_auto=1（来源不明保留手写）
+        from app.services.generation.legacy_auto_highlight_migration import (
+            migrate_legacy_auto_highlights,
+        )
+
+        await migrate_legacy_auto_highlights(conn)
 
     # 数据保留裁剪：仅裁运行痕迹类大表（代码执行记录 / LLM 用量），messages、
     # 作答记录等用户内容一律不动。created_at 为 UTC ISO 字符串，字典序即时间序。

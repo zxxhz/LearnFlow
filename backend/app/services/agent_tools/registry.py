@@ -425,7 +425,7 @@ AGENT_TOOLS_SCHEMA = [
         "function": {
             "name": "generate_exercises",
             "description": (
-                "为知识点生成闯关练习（会替换该知识点下的全部旧关卡）。"
+                "为知识点生成闯关练习（会替换该知识点下的全部普通旧关卡，不影响随堂小测）。"
                 "用于学员主动要求加练/换题。"
             ),
             "parameters": {
@@ -1609,13 +1609,22 @@ async def _tool_import_course_material(
 
 async def _tool_regenerate_document(db: AsyncSession, args: dict[str, Any]) -> dict[str, Any]:
     from app.models import Document
+    from app.services.document_guard import ensure_document_mutable
     from app.services.generation.pipeline import queue_single_document
 
     document_id = str(args.get("document_id") or "")
     doc = await db.get(Document, document_id)
     if doc is None:
         return {"error": f"未找到章节文档 {document_id}"}
-    course_id = await queue_single_document(document_id, None, None)
+    # 导入文档保护放在服务入口（queue_single_document 内同样校验），这里提前给出明确提示
+    try:
+        ensure_document_mutable(doc, action="regenerate")
+    except ValueError as e:
+        return {"error": str(e)}
+    try:
+        course_id = await queue_single_document(document_id, None, None)
+    except ValueError as e:
+        return {"error": str(e)}
     return {
         "status": "success",
         "message": f"《{doc.title}》已加入重新生成队列（后台执行，原正文将在生成完成后被替换）",
@@ -1626,6 +1635,7 @@ async def _tool_regenerate_document(db: AsyncSession, args: dict[str, Any]) -> d
 
 async def _tool_revise_section(db: AsyncSession, args: dict[str, Any]) -> dict[str, Any]:
     from app.models import Document, Section
+    from app.services.document_guard import ensure_document_mutable
     from app.services.revision import apply_section_revision, review_section_revision
 
     document_id = str(args.get("document_id") or "")
@@ -1641,11 +1651,33 @@ async def _tool_revise_section(db: AsyncSession, args: dict[str, Any]) -> dict[s
     ).first()
     if doc is None or sec is None:
         return {"error": "文档或小节不存在"}
+    # 导入文档保护：与界面接口同口径，审校与应用前均拒绝改写导入原文
+    try:
+        ensure_document_mutable(doc, action="revise")
+    except ValueError as e:
+        return {"error": str(e)}
+    from app.services.revision import section_content_hash
+    from app.services.sections_text import load_document_markdown
+
+    base_version = doc.version
+    base_hash = section_content_hash(load_document_markdown(doc), sec.order_index)
     original_md, review = await review_section_revision(db, doc, sec, instruction)
     revised = getattr(review, "revised_markdown", "") or getattr(review, "revised", "")
     if not revised:
         return {"error": "审校未产出修订稿", "review": str(review)[:400]}
-    await apply_section_revision(db, doc, sec, revised)
+    # 助教工具在审校后立即应用：带上审校前的版本与段落哈希，防止覆盖人工新修改
+    try:
+        await apply_section_revision(
+            db,
+            doc,
+            sec,
+            revised,
+            base_version=base_version,
+            section_hash=base_hash,
+        )
+    except ValueError as e:
+        await db.rollback()
+        return {"error": str(e)}
     return {
         "status": "success",
         "section_heading": _clip(str(getattr(sec, "heading_path", "") or ""), 200),
@@ -1672,7 +1704,7 @@ async def _tool_generate_exercises(db: AsyncSession, args: dict[str, Any]) -> di
     return {
         "status": "success",
         "generated": len(rows),
-        "note": "该知识点下的旧关卡已被替换；新题未作答前答案不展示",
+        "note": "该知识点下的普通旧关卡已被替换（随堂小测不受影响）；新题未作答前答案不展示",
         "exercises": [{"id": e.id, "title": e.title, "kind": e.kind} for e in rows[:10]],
     }
 
@@ -1796,6 +1828,8 @@ async def _tool_set_bank_prompt(db: AsyncSession, args: dict[str, Any]) -> dict[
         return {"error": f"未找到题库 {bank_id}"}
     # ai_prompt 列 NOT NULL：空串即恢复默认答疑提示词（与 PATCH /banks/{id} 同口径）
     bank.ai_prompt = prompt
+    # issue 20：元数据变更刷新版本号
+    bank.updated_at = utcnow_iso()
     await db.commit()
     return {
         "status": "success",
@@ -2086,6 +2120,11 @@ async def _tool_update_learner_profile(db: AsyncSession, args: dict[str, Any]) -
         profile.background_summary = str(background).strip()[:2000]
     if socratic is not None:
         profile.socratic_mode = bool(socratic)
+    # 助教人工更新画像同样递增版本，使在途后台演进旧结果失效
+    from app.models.base import utcnow_iso as _utcnow_iso
+
+    profile.revision = int(getattr(profile, "revision", 0) or 0) + 1
+    profile.updated_at = _utcnow_iso()
     await db.commit()
     return {"status": "success", "socratic_enabled": bool(profile.socratic_mode)}
 
@@ -2205,6 +2244,8 @@ async def _tool_update_resource_title(
         if bank is None:
             return {"error": "题库不存在"}
         bank.name = title[:120]
+        # issue 20：元数据变更刷新版本号
+        bank.updated_at = utcnow_iso()
     elif kind == "mindmap":
         from app.services.mindmap import update_mindmap
         from app.schemas.mindmap import MindMapUpdate
