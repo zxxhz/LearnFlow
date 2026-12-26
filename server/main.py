@@ -16,6 +16,7 @@ import json
 import logging
 import mimetypes
 import re
+import secrets
 import urllib.parse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -1144,8 +1145,88 @@ async def proxy_api_catch_all(request: Request, full_path: str):
 # ----------------------------------------------------
 # 5. 公开首页、管理后台静态页与 /app 前端 SPA 托管
 # ----------------------------------------------------
-def _render_blank_homepage() -> str:
-    """对外公开首页：白色背景上的 LearnFlow 悬浮卡片，无导航/无脚本；底部固定备案号与链接。"""
+_HOME_PAGE_SCRIPT = """(function () {
+    var frame = document.querySelector('.lf-stage');
+    var card = frame.firstElementChild;
+    var motion = window.matchMedia('(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)');
+    var buffer = 84, limit = 8;
+    var x = 0, y = 0, tx = 0, ty = 0, id = 0, last = 0;
+    var bounds, radius;
+
+    function animate(now) {
+        var dt = Math.max(0, Math.min(now - last, 64));
+        last = now;
+        // 与帧率无关的指数阻尼：离开时回位更慢，靠近时跟随更紧
+        var alpha = 1 - Math.exp(-dt / (tx || ty ? 68 : 124));
+        x += (tx - x) * alpha;
+        y += (ty - y) * alpha;
+        var done = Math.hypot(tx - x, ty - y) < 0.003;
+        if (done) { x = tx; y = ty; }
+        var angle = Math.hypot(x, y);
+        card.style.transform = angle
+            ? 'perspective(640px) rotate3d(' + x + ',' + y + ',0,' + angle + 'deg)'
+            : '';
+        id = done ? 0 : requestAnimationFrame(animate);
+    }
+
+    function aim(a, b) {
+        tx = a; ty = b;
+        if (!id && (x !== tx || y !== ty)) {
+            last = performance.now();
+            id = requestAnimationFrame(animate);
+        }
+    }
+
+    function measure() {
+        bounds = frame.getBoundingClientRect();
+        radius = Math.min(parseFloat(getComputedStyle(frame).borderTopLeftRadius), bounds.height / 2);
+        aim(0, 0);
+    }
+
+    function follow(event) {
+        if (!motion.matches || event.pointerType !== 'mouse') return;
+        // 始终以静止外框为基准，沿圆角轮廓计算缓冲带距离；鼠标在卡片哪侧，卡片就朝相反方向倾斜躲开
+        var w = bounds.width / 2, h = bounds.height / 2;
+        var dx = event.clientX - bounds.left - w;
+        var dy = event.clientY - bounds.top - h;
+        var d = Math.hypot(
+            Math.max(0, Math.abs(dx) - w + radius),
+            Math.max(0, Math.abs(dy) - h + radius)
+        ) - radius;
+        if (d >= buffer) return center();
+        var t = Math.max(0, d) / buffer;
+        var u = dx / w, v = dy / h;
+        var r = Math.hypot(u, v);
+        if (!r) return center();
+        var angle = limit * Math.sin(Math.min(1, r) * Math.PI / 2);
+        var gain = angle * (1 - t * t * (3 - 2 * t)) / r;
+        aim(-v * gain, u * gain);
+    }
+
+    function center() { aim(0, 0); }
+
+    function reset() {
+        cancelAnimationFrame(id);
+        id = 0; x = y = tx = ty = 0;
+        card.style.transform = '';
+    }
+
+    measure();
+    window.addEventListener('pointerdown', function (event) {
+        if (event.pointerType === 'touch') reset();
+    }, { passive: true });
+    window.addEventListener('resize', measure);
+    window.addEventListener('pointermove', follow, { passive: true });
+    document.documentElement.addEventListener('pointerleave', center);
+    window.addEventListener('pointercancel', center);
+    window.addEventListener('blur', center);
+    document.addEventListener('visibilitychange', reset);
+    motion.addEventListener('change', reset);
+})();"""
+
+
+def _render_blank_homepage(nonce: str = "") -> str:
+    """对外公开首页：白色背景上的 LearnFlow 悬浮卡片（指针连续跟随、阻尼回弹），底部固定备案号与链接。"""
     site = admin_db.get_site_settings()
 
     def _filing_link(number: str, url: str) -> str:
@@ -1176,6 +1257,7 @@ def _render_blank_homepage() -> str:
         if links
         else ""
     )
+    script_tag = f'<script nonce="{nonce}">{_HOME_PAGE_SCRIPT}</script>'
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1190,82 +1272,65 @@ def _render_blank_homepage() -> str:
         body {{
             min-height: 100vh;
             min-height: 100dvh;
-            background: #ffffff;
+            display: grid;
+            place-items: center;
+            padding-bottom: 72px;
+            overflow: hidden;
+            background: radial-gradient(ellipse 52% 48% at 50% 53%, #f1f7ff, white);
             color: #0f172a;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 24px 16px 84px;
-            overflow-x: hidden;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
         }}
-        .lf-float {{
+        .lf-stage {{
+            width: min(480px, 86vw, 135vh);
+            aspect-ratio: 1.92;
             position: relative;
-            width: min(360px, calc(100vw - 32px));
-            animation: lf-float 5.2s ease-in-out infinite;
-            will-change: transform;
+            isolation: isolate;
+            container-type: inline-size;
+            border-radius: clamp(16px, 6vw, 34px);
         }}
-        .lf-float::before {{
+        .lf-stage::after {{
             content: "";
             position: absolute;
-            inset: 0;
-            border-radius: 24px;
-            z-index: 0;
-            pointer-events: none;
-            opacity: 0.55;
-            animation: lf-glow 5.2s ease-in-out infinite;
-            transition: opacity 0.35s ease;
-            box-shadow: 0 16px 36px -20px rgba(15, 23, 42, 0.24), 0 6px 14px -8px rgba(37, 99, 235, 0.16);
+            inset: 4% 3% 1%;
+            border-radius: inherit;
+            z-index: -1;
+            box-shadow: 0 12px 24px #20497d17, 0 24px 48px #2854a321,
+                        0 42px 85px #568eff24;
         }}
-        .lf-float:hover {{
-            animation-play-state: paused;
+        .lf-stage::before {{
+            content: "";
+            position: absolute;
+            inset: 110% 10% -19%;
+            border-radius: 50%;
+            background: #21458152;
+            filter: blur(17px);
+            z-index: -1;
         }}
-        .lf-float:hover::before {{ opacity: 1; }}
         .lf-card {{
-            position: relative;
-            z-index: 1;
-            width: 100%;
-            padding: 44px 28px;
-            border-radius: 24px;
-            background: #ffffff;
-            border: 1px solid #e2e8f0;
-            text-align: center;
-            cursor: default;
-            box-shadow: 0 18px 40px -22px rgba(15, 23, 42, 0.28), 0 6px 14px -8px rgba(37, 99, 235, 0.18);
-            transform-origin: center center;
-            transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.38s ease, border-color 0.38s ease;
-            will-change: transform, box-shadow;
-        }}
-        .lf-float:hover .lf-card {{
-            transform: translateY(-14px) rotate(-3deg) scale(1.06);
-            border-color: #bfdbfe;
-            box-shadow: 0 34px 66px -24px rgba(37, 99, 235, 0.5), 0 18px 30px -16px rgba(15, 23, 42, 0.3);
+            margin: 0;
+            position: absolute;
+            inset: 0;
+            display: grid;
+            place-items: center;
+            border: 1px solid #dfe6ef;
+            border-radius: inherit;
+            background: linear-gradient(145deg, #fff 12%, #f9fbff 56%, #edf5ff);
+            transform-origin: 50% 50%;
+            box-shadow: inset 0 2px 2px white, inset 0 -3px 5px #b6cced30;
+            font: 800 13cqw/1.2 "Segoe UI", system-ui, sans-serif;
+            letter-spacing: -.055em;
         }}
         .lf-title {{
             margin: 0;
-            font-size: clamp(32px, 9vw, 46px);
-            font-weight: 800;
-            letter-spacing: -0.03em;
-            line-height: 1.1;
-            color: #1d4ed8;
-            background: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
-            -webkit-background-clip: text;
+            padding-inline: .06em;
+            background: linear-gradient(105deg, #247bf8 4%, #495ff5 50%, #8044ed 98%);
             background-clip: text;
+            -webkit-background-clip: text;
+            color: transparent;
             -webkit-text-fill-color: transparent;
         }}
-        .lf-sub {{
-            margin: 12px 0 0;
-            font-size: 13px;
-            letter-spacing: 0.08em;
-            color: #64748b;
-        }}
-        @keyframes lf-float {{
-            0%, 100% {{ transform: translateY(0) rotate(-0.5deg); }}
-            50% {{ transform: translateY(-9px) rotate(0.7deg) scale(1.015); }}
-        }}
-        @keyframes lf-glow {{
-            0%, 100% {{ box-shadow: 0 16px 36px -20px rgba(15, 23, 42, 0.24), 0 6px 14px -8px rgba(37, 99, 235, 0.16); }}
-            50% {{ box-shadow: 0 30px 54px -22px rgba(37, 99, 235, 0.42), 0 14px 26px -12px rgba(15, 23, 42, 0.28); }}
+        @media (forced-colors: active) {{
+            .lf-title {{ color: CanvasText; -webkit-text-fill-color: CanvasText; }}
         }}
         .filing {{
             position: fixed;
@@ -1279,6 +1344,7 @@ def _render_blank_homepage() -> str:
             font-size: 12px;
             line-height: 1.8;
             overflow-wrap: anywhere;
+            z-index: 3;
         }}
         .filing a {{
             color: #475569;
@@ -1289,27 +1355,28 @@ def _render_blank_homepage() -> str:
         .filing a:hover {{ color: #1d4ed8; text-decoration: underline; }}
         .filing .sep {{ margin: 0 8px; color: #94a3b8; }}
         @media (max-width: 420px) {{
-            body {{ padding: 16px 12px 88px; }}
-            .lf-card {{ padding: 36px 20px; border-radius: 20px; }}
-            .lf-float::before {{ border-radius: 20px; }}
-        }}
-        @media (prefers-reduced-motion: reduce) {{
-            .lf-float, .lf-float::before {{ animation: none; }}
-            .lf-card {{ transition: none; }}
-            .lf-float:hover .lf-card {{ transform: translateY(-4px); }}
+            body {{ padding-bottom: 76px; }}
+            .lf-stage {{ width: min(86vw, 135vh); }}
         }}
     </style>
 </head>
 <body>
-    <div class="lf-float">
-        <div class="lf-card">
-            <h1 class="lf-title">LearnFlow</h1>
-            <p class="lf-sub">轻悬浮 · 专注学习</p>
-        </div>
-    </div>
+<main class="lf-stage"><h1 class="lf-card"><span class="lf-title">LearnFlow</span></h1></main>
 {footer}
+{script_tag}
 </body>
 </html>"""
+
+
+def _homepage_csp(nonce: str) -> str:
+    """公开首页内联脚本使用单次 nonce 放行，其余保持默认安全基线。"""
+    return (
+        "default-src 'self'; "
+        f"script-src 'nonce-{nonce}'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    )
 
 
 def _render_app_unavailable_page() -> str:
@@ -1383,9 +1450,14 @@ async def serve_public_homepage():
         raise
     except Exception:
         pass
+    nonce = secrets.token_urlsafe(16)
     return HTMLResponse(
-        content=_render_blank_homepage(),
-        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
+        content=_render_blank_homepage(nonce),
+        headers={
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow",
+            "Content-Security-Policy": _homepage_csp(nonce),
+        },
     )
 
 

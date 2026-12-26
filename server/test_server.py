@@ -174,13 +174,14 @@ def test_auth_and_api():
 
         r_home = client.get("/", headers={"accept": "text/html"})
         assert r_home.status_code == 200
-        assert "<script" not in r_home.text.lower()
         assert "LearnFlow" in r_home.text
         assert "<title>LearnFlow</title>" in r_home.text
         assert "#15171c" not in r_home.text.lower()
         assert "color-scheme: light" in r_home.text
         assert 'class="lf-card"' in r_home.text
-        assert ":hover" in r_home.text and "@keyframes" in r_home.text
+        assert "rotate3d(" in r_home.text and "Math.exp(" in r_home.text
+        assert "requestAnimationFrame" in r_home.text
+        assert "nonce-" in r_home.headers.get("content-security-policy", "")
 
         # 未携带 key 访问受保护 API -> 401 JSON
         r = client.get("/api/relay/status")

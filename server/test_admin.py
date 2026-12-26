@@ -453,25 +453,24 @@ def test_homepage_filing_settings_and_app_routes():
         user, key = env.create_user("页面测试用户")
         h = {"x-server-token": key}
 
-        # 未配置备案号时首页为白色 LearnFlow 悬浮卡片页：无脚本、无近黑背景、无 footer
+        # 未配置备案号时首页为白色 LearnFlow 悬浮卡片页：无近黑背景、无 footer
         r_home = admin_client.get("/")
         assert r_home.status_code == 200
         home = r_home.text
-        assert "<script" not in home.lower()
-        assert "onmouseover" not in home.lower()
+        assert "onmouseover" not in home.lower() and "onclick" not in home.lower()
         assert "LearnFlow" in home
         assert "<title>LearnFlow</title>" in home
         # 白色主题（不含旧近黑背景）
         assert "#15171c" not in home.lower()
         assert "#fff" in home.lower()
         assert "color-scheme: light" in home
-        # 悬浮卡片 + 待机动画 + hover 反馈
+        # 首页为白色 LearnFlow 立体悬浮卡片：始终悬浮静止，鼠标靠近时按连续指针位置朝反方向轻微倾斜躲开
         assert 'class="lf-card"' in home
-        assert ".lf-float:hover" in home and ".lf-card" in home
-        assert "@keyframes lf-float" in home
-        assert "animation:" in home
-        assert "translateY(" in home and "rotate(" in home and "scale(" in home
-        assert "prefers-reduced-motion" in home
+        assert "<script" in home.lower()
+        assert "nonce-" in r_home.headers.get("content-security-policy", "")
+        assert "rotate3d(" in home and "Math.exp(" in home and "requestAnimationFrame" in home
+        assert "buffer = 84" in home and "limit = 8" in home
+        assert "(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)" in home
         assert '<footer class="filing">' not in home  # 未配置备案号时不渲染 footer
         assert not (settings.data_dir / "admin_setup_token.txt").exists()
 
