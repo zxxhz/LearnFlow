@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from pydantic import BaseModel, Field
 
 from server.admin_api import router as admin_router
-from server.admin_auth import ensure_setup_token, is_https_request, setup_token_path
+from server.admin_auth import ensure_setup_token, is_https_request
 from server.admin_db import admin_db
 from server.api_sync import router as sync_router
 from server.api_system import router as system_router
@@ -120,9 +120,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         token = ensure_setup_token()
         logger.warning(
             "尚未初始化管理员：请访问 /admin，使用一次性初始化码完成建号与 2FA 绑定。"
-            "初始化码: %s（同样保存在 %s，也可通过环境变量 ADMIN_SETUP_TOKEN 指定）",
+            "初始化码: %s（仅本次启动日志中可见，不会写入磁盘；如需固定，可设置环境变量 ADMIN_SETUP_TOKEN）",
             token,
-            setup_token_path(),
         )
     else:
         logger.info("管理后台已就绪: /admin（用户访问入口: /app，公开首页: /）")
@@ -1143,10 +1142,10 @@ async def proxy_api_catch_all(request: Request, full_path: str):
 
 
 # ----------------------------------------------------
-# 5. 公开空白首页、管理后台静态页与 /app 前端 SPA 托管
+# 5. 公开首页、管理后台静态页与 /app 前端 SPA 托管
 # ----------------------------------------------------
 def _render_blank_homepage() -> str:
-    """对外公开首页：非纯白空背景、无导航/无脚本/无介绍，仅底部悬挂备案号与链接。"""
+    """对外公开首页：白色背景上的 LearnFlow 悬浮卡片，无导航/无脚本；底部固定备案号与链接。"""
     site = admin_db.get_site_settings()
 
     def _filing_link(number: str, url: str) -> str:
@@ -1183,36 +1182,131 @@ def _render_blank_homepage() -> str:
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="robots" content="noindex,nofollow">
-    <title></title>
+    <title>LearnFlow</title>
     <style>
-        html, body {{ margin: 0; padding: 0; min-height: 100%; }}
+        :root {{ color-scheme: light; }}
+        * {{ box-sizing: border-box; }}
+        html, body {{ margin: 0; padding: 0; }}
         body {{
             min-height: 100vh;
-            background: #15171c;
+            min-height: 100dvh;
+            background: #ffffff;
+            color: #0f172a;
             display: flex;
-            align-items: flex-end;
+            align-items: center;
             justify-content: center;
-            padding: 0 14px 16px;
-            box-sizing: border-box;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            padding: 24px 16px 84px;
+            overflow-x: hidden;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+        }}
+        .lf-float {{
+            position: relative;
+            width: min(360px, calc(100vw - 32px));
+            animation: lf-float 5.2s ease-in-out infinite;
+            will-change: transform;
+        }}
+        .lf-float::before {{
+            content: "";
+            position: absolute;
+            inset: 0;
+            border-radius: 24px;
+            z-index: 0;
+            pointer-events: none;
+            opacity: 0.55;
+            animation: lf-glow 5.2s ease-in-out infinite;
+            transition: opacity 0.35s ease;
+            box-shadow: 0 16px 36px -20px rgba(15, 23, 42, 0.24), 0 6px 14px -8px rgba(37, 99, 235, 0.16);
+        }}
+        .lf-float:hover {{
+            animation-play-state: paused;
+        }}
+        .lf-float:hover::before {{ opacity: 1; }}
+        .lf-card {{
+            position: relative;
+            z-index: 1;
+            width: 100%;
+            padding: 44px 28px;
+            border-radius: 24px;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            text-align: center;
+            cursor: default;
+            box-shadow: 0 18px 40px -22px rgba(15, 23, 42, 0.28), 0 6px 14px -8px rgba(37, 99, 235, 0.18);
+            transform-origin: center center;
+            transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.38s ease, border-color 0.38s ease;
+            will-change: transform, box-shadow;
+        }}
+        .lf-float:hover .lf-card {{
+            transform: translateY(-14px) rotate(-3deg) scale(1.06);
+            border-color: #bfdbfe;
+            box-shadow: 0 34px 66px -24px rgba(37, 99, 235, 0.5), 0 18px 30px -16px rgba(15, 23, 42, 0.3);
+        }}
+        .lf-title {{
+            margin: 0;
+            font-size: clamp(32px, 9vw, 46px);
+            font-weight: 800;
+            letter-spacing: -0.03em;
+            line-height: 1.1;
+            color: #1d4ed8;
+            background: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
+            -webkit-background-clip: text;
+            background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }}
+        .lf-sub {{
+            margin: 12px 0 0;
+            font-size: 13px;
+            letter-spacing: 0.08em;
+            color: #64748b;
+        }}
+        @keyframes lf-float {{
+            0%, 100% {{ transform: translateY(0) rotate(-0.5deg); }}
+            50% {{ transform: translateY(-9px) rotate(0.7deg) scale(1.015); }}
+        }}
+        @keyframes lf-glow {{
+            0%, 100% {{ box-shadow: 0 16px 36px -20px rgba(15, 23, 42, 0.24), 0 6px 14px -8px rgba(37, 99, 235, 0.16); }}
+            50% {{ box-shadow: 0 30px 54px -22px rgba(37, 99, 235, 0.42), 0 14px 26px -12px rgba(15, 23, 42, 0.28); }}
         }}
         .filing {{
-            color: #7c8494;
+            position: fixed;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            width: 100%;
+            padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+            text-align: center;
+            color: #64748b;
             font-size: 12px;
             line-height: 1.8;
-            text-align: center;
+            overflow-wrap: anywhere;
         }}
         .filing a {{
-            color: #7c8494;
+            color: #475569;
             text-decoration: none;
             margin: 0 4px;
             display: inline-block;
         }}
-        .filing a:hover {{ color: #c8cfdb; text-decoration: underline; }}
-        .filing .sep {{ margin: 0 8px; opacity: 0.6; }}
+        .filing a:hover {{ color: #1d4ed8; text-decoration: underline; }}
+        .filing .sep {{ margin: 0 8px; color: #94a3b8; }}
+        @media (max-width: 420px) {{
+            body {{ padding: 16px 12px 88px; }}
+            .lf-card {{ padding: 36px 20px; border-radius: 20px; }}
+            .lf-float::before {{ border-radius: 20px; }}
+        }}
+        @media (prefers-reduced-motion: reduce) {{
+            .lf-float, .lf-float::before {{ animation: none; }}
+            .lf-card {{ transition: none; }}
+            .lf-float:hover .lf-card {{ transform: translateY(-4px); }}
+        }}
     </style>
 </head>
 <body>
+    <div class="lf-float">
+        <div class="lf-card">
+            <h1 class="lf-title">LearnFlow</h1>
+            <p class="lf-sub">轻悬浮 · 专注学习</p>
+        </div>
+    </div>
 {footer}
 </body>
 </html>"""
@@ -1273,10 +1367,10 @@ def _spa_file_response(target: Path, static_root: Path, url_path: str) -> Option
 
 @app.get("/", include_in_schema=False)
 async def serve_public_homepage():
-    """公开首页：空白页面 + 底部备案号（登录后的 /app 与管理后台不显示备案信息）。
+    """公开首页：白色背景 LearnFlow 悬浮卡片 + 底部备案号（登录后的 /app 与管理后台不显示备案信息）。
 
     issue 26：若前端构建基路径为 "/"（根路径部署），根路径直接返回 SPA index；
-    只有 /app/ 基路径构建（默认 Docker 部署）时 "/" 才是公开空白备案页。
+    只有 /app/ 基路径构建（默认 Docker 部署）时 "/" 才是公开白色备案页。
     """
     try:
         static_root = settings.static_dir.resolve()

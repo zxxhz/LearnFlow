@@ -14,7 +14,7 @@ services:
     environment:
       # 服务监听端口（改动此处会同时生效于容器内部 Uvicorn 与端口映射）
       - SERVER_PORT=${SERVER_PORT:-8421}
-      # 可选：固定首次初始化码；不设置则首次启动自动生成到日志与 data/admin_setup_token.txt
+      # 可选：固定首次初始化码；不设置则首次启动在内存中自动生成并只输出到启动日志（不落盘）
       - ADMIN_SETUP_TOKEN=${ADMIN_SETUP_TOKEN:-}
       # 可选：管理员会话有效期（小时）
       - ADMIN_SESSION_HOURS=${ADMIN_SESSION_HOURS:-12}

@@ -160,7 +160,7 @@ services:
       - "${SERVER_PORT:-8421}:${SERVER_PORT:-8421}"
     environment:
       - SERVER_PORT=${SERVER_PORT:-8421}
-      # 可选：固定首次初始化码；不设置则首次启动自动生成到日志与 data/admin_setup_token.txt
+      # 可选：固定首次初始化码；不设置则首次启动在内存中自动生成并只输出到启动日志（不落盘）
       # - ADMIN_SETUP_TOKEN=your_one_time_setup_token
       # 管理后台 /admin（密码 + 2FA），普通用户使用后台创建的 API Key 访问 /app/ 与 API
       - WATCHTOWER_URL=http://watchtower:8080/v1/update

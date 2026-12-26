@@ -1,14 +1,14 @@
 # LearnFlow 云端中转服务端 (LearnFlow Relay Server)
 
-> 自建云端中转与独立学习服务端：公开空白首页（底部悬挂 ICP/公安备案信息）、管理后台（密码 + 2FA）、多用户 API Key 与每用户独立数据/私有 LLM 配置、反向隧道 Worker 隔离、云端 SQLite 数据同步与 Docker 一体化部署。
+> 自建云端中转与独立学习服务端：公开首页（白色背景 LearnFlow 悬浮卡片，底部悬挂 ICP/公安备案信息）、管理后台（密码 + 2FA）、多用户 API Key 与每用户独立数据/私有 LLM 配置、反向隧道 Worker 隔离、云端 SQLite 数据同步与 Docker 一体化部署。
 
 ---
 
 ## 核心特性
 
-- **公开空白首页 `/`**：非纯白空背景，无导航/无脚本/无介绍，仅在页面底部显示管理后台配置的 ICP 备案号与公安备案号（带链接）。登录后的网页 SPA（`/app/`）与管理后台（`/admin`）不显示备案信息。
+- **公开首页 `/`**：白色背景上居中展示 LearnFlow 悬浮卡片（纯 CSS 悬浮动画，鼠标悬停有上浮/倾斜/缩放反馈），无导航/无脚本；页面底部固定显示管理后台配置的 ICP 备案号与公安备案号（带链接）。登录后的网页 SPA（`/app/`）与管理后台（`/admin`）不显示备案信息。
 - **管理后台 `/admin`**：
-  - 首次启动使用一次性初始化码（启动日志输出 / `data/admin_setup_token.txt` / 环境变量 `ADMIN_SETUP_TOKEN`）创建管理员并强制绑定 TOTP 2FA；
+  - 首次启动使用一次性初始化码（仅进程内存生成并输出到启动日志，不写入磁盘；可用环境变量 `ADMIN_SETUP_TOKEN` 固定）创建管理员并强制绑定 TOTP 2FA；
   - 登录：密码（scrypt 加盐哈希）+ TOTP 动态验证码，支持一次性恢复码；
   - CSRF 校验 + 同源校验 + 登录/验证码限速 + 会话 Cookie（HttpOnly / SameSite=Lax，HTTPS 下 Secure）；
   - 支持修改密码、重新生成 2FA 恢复码、查看服务端版本并触发在线更新（Watchtower / Docker Socket / 自定义命令）。
@@ -44,7 +44,7 @@ services:
       - "${SERVER_PORT:-8421}:${SERVER_PORT:-8421}"
     environment:
       - SERVER_PORT=8421
-      # 可选：固定首次初始化码；不设置则首次启动自动生成到日志与 data/admin_setup_token.txt
+      # 可选：固定首次初始化码；不设置则首次启动在内存中自动生成并只输出到启动日志（不落盘）
       # - ADMIN_SETUP_TOKEN=your_one_time_setup_token
       # 可选：管理员会话有效期（小时），默认 12
       # - ADMIN_SESSION_HOURS=12
@@ -79,7 +79,7 @@ services:
 启动后：
 
 1. 查看日志中的一次性初始化码：`docker compose logs learnflow-relay | grep 初始化码`
-   （或读取 `data/admin_setup_token.txt` / 自行配置 `ADMIN_SETUP_TOKEN`）；
+   （初始化码只保存在进程内存中，不会写入文件；也可自行配置 `ADMIN_SETUP_TOKEN` 固定）；
 2. 打开 `https://你的域名/admin`，输入初始化码创建管理员并绑定 TOTP 验证器，保存一次性恢复码；
 3. 在管理后台「用户与 Key」中添加用户并复制生成的访问 Key；
 4. 在管理后台「备案设置」中填写 ICP 备案号/链接与公安备案号/链接，对外首页 `/` 底部立即生效；
@@ -96,9 +96,9 @@ services:
 | :--- | :---: | :--- |
 | `SERVER_HOST` | `0.0.0.0` | 服务端监听地址 |
 | `SERVER_PORT` | `8421` | 服务端监听端口 |
-| `DATA_DIR` | `server/data`（容器内 `/app/data`） | 持久化目录：`admin.db`、`users/<id>/relay.db`、初始化码文件等 |
+| `DATA_DIR` | `server/data`（容器内 `/app/data`） | 持久化目录：`admin.db`、`users/<id>/relay.db` 等（初始化码不落盘） |
 | `STATIC_DIR` | 自动探测 | 前端构建产物目录（容器内 `/app/static`，前端以 `/app/` 基路径构建） |
-| `ADMIN_SETUP_TOKEN` | 空 | 可选：固定首次初始化码；不设置则自动生成 |
+| `ADMIN_SETUP_TOKEN` | 空 | 可选：固定首次初始化码；不设置则在进程内存中自动生成并输出到启动日志 |
 | `ADMIN_SESSION_HOURS` | `12` | 管理员登录会话有效期（小时） |
 | `WATCHTOWER_URL` / `WATCHTOWER_TOKEN` | 空 | 内网 Watchtower 更新触发端点与密钥 |
 | `UPDATE_COMMAND` | 空 | 可选：自定义在线更新命令（管理后台触发） |
@@ -113,7 +113,7 @@ services:
 
 | 路径 | 访问要求 | 说明 |
 | :--- | :---: | :--- |
-| `/` | 公开 | 空白首页 + 底部备案信息（无脚本、无导航） |
+| `/` | 公开 | 公开首页（LearnFlow 悬浮卡片）+ 底部备案信息（无脚本、无导航） |
 | `/health`、`/api/relay/health` | 公开 | 轻量探针，供 Docker/反代健康检查 |
 | `/api/relay/system/version` | 公开 | 服务端版本信息 |
 | `/admin`、`/admin/assets/*` | 公开壳 + 管理登录 | 独立管理后台静态界面 |
@@ -130,7 +130,7 @@ Key 可通过 `x-server-token` / `x-access-token` 请求头、`?token=` 查询�
 ## 管理后台 CLI
 
 ```bash
-# 查看/生成首次初始化码
+# 打印首次初始化码（内存生成或读取 ADMIN_SETUP_TOKEN，不落盘）
 python -m server.admin_cli setup-token
 
 # 创建/重置管理员（密码至少 8 位；create-admin 首次登录会要求绑定 2FA）

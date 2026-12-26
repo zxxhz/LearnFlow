@@ -21,7 +21,6 @@ from pathlib import Path
 from server.admin_auth import (
     ensure_setup_token,
     hash_password,
-    setup_token_path,
 )
 from server.admin_db import (
     admin_db,
@@ -283,9 +282,9 @@ def cmd_import_legacy(args: argparse.Namespace) -> int:
 
 
 def cmd_setup_token(args: argparse.Namespace) -> int:
+    """打印一次性初始化码（内存生成或读取 ADMIN_SETUP_TOKEN，不写入磁盘）。"""
     token = ensure_setup_token()
     print(f"一次性初始化码: {token}")
-    print(f"文件: {setup_token_path()}")
     return 0
 
 
@@ -318,7 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_import_legacy)
 
-    p = sub.add_parser("setup-token", help="查看/生成首次初始化码")
+    p = sub.add_parser("setup-token", help="打印首次初始化码（内存生成或读取 ADMIN_SETUP_TOKEN，不落盘）")
     p.set_defaults(func=cmd_setup_token)
 
     return parser

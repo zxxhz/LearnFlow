@@ -6,7 +6,7 @@ import shutil
 import tempfile
 from typing import Optional
 
-from server.admin_auth import admin_rate_limiter, clear_setup_token_file
+from server.admin_auth import admin_rate_limiter, clear_setup_token_cache
 from server.admin_db import admin_db, generate_api_key, hash_api_key, make_key_prefix
 from server.auth import auth_rate_limiter
 from server.config import settings
@@ -25,6 +25,7 @@ class IsolatedEnv:
     def start(self):
         settings.data_dir = self.tmp_dir
         admin_db.db_path = self.tmp_dir / "admin.db"
+        clear_setup_token_cache()
         admin_db.reload_cache()
         admin_db.reset_touch_cache()
         admin_db.init_db_sync()
@@ -50,7 +51,7 @@ class IsolatedEnv:
         reset_tenant_cache()
         auth_rate_limiter.clear()
         admin_rate_limiter.clear()
-        clear_setup_token_file()
+        clear_setup_token_cache()
         settings.data_dir = self._old_data_dir
         settings.static_dir = self._old_static_dir
         admin_db.db_path = self._old_admin_db_path
