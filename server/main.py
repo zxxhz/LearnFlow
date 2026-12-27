@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, status
+from fastapi import Body, FastAPI, HTTPException, Request, Response, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -654,6 +654,24 @@ async def get_bank_stats(bank_id: str):
     if stats is not None:
         return stats
     raise HTTPException(status_code=404, detail="题库不存在")
+
+
+@app.post("/api/banks/{bank_id}/question-images")
+async def question_images(
+    bank_id: str,
+    question_ids: list[str] = Body(embed=True, min_length=1, max_length=50),
+):
+    if tunnel_manager.is_worker_online():
+        try:
+            code, _, data = await tunnel_manager.dispatch_full(
+                "POST", f"/api/banks/{urllib.parse.quote(bank_id, safe='')}/question-images",
+                body=json.dumps({"question_ids": question_ids}).encode("utf-8"),
+            )
+            if code not in (404, 405):
+                return Response(content=data, status_code=code, media_type="application/json")
+        except Exception as e:
+            logger.warning("模考配图转发失败，回退云端: %s", e)
+    return {"images": await relay_db.get_bank_images(bank_id, question_ids)}
 
 
 @app.post("/api/banks/{bank_id}/round")

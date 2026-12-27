@@ -820,6 +820,11 @@ export const api = {
     list: (documentId?: string) =>
       request<Bank[]>(documentId ? `/banks?document_id=${encodeURIComponent(documentId)}` : "/banks"),
     stats: (id: string) => request<BankStats>(`/banks/${id}/stats`),
+    questionImages: (id: string, questionIds: string[]) =>
+      request<{ images: Record<string, string[]> }>(`/banks/${encodeURIComponent(id)}/question-images`, {
+        method: "POST",
+        ...jsonBody({ question_ids: questionIds }),
+      }),
     round: (id: string, mode: BankRoundMode, size: number) =>
       request<BankRound>(`/banks/${id}/round`, {
         method: "POST",

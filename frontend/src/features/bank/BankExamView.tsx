@@ -160,9 +160,10 @@ export default function BankExamView({
     void saveExamMedia(bank.id, media);
   }, [bank.id, questions, mediaHydrated]);
 
-  // 草稿恢复时配图不在 localStorage：优先从 IndexedDB 取回，失败再按题库导出数据重取
+  // 新卷已随抽题取得全部配图。只有恢复草稿时才补图，且不请求答案、解析。
   useEffect(() => {
-    const missing = questions.filter((q) => !q.images || q.images.length === 0);
+    const wanted = new Set(initialDraft?.imageQuestionIds);
+    const missing = round.questions.filter((q) => wanted.has(q.id) && !q.images?.length);
     if (missing.length === 0) {
       setMediaHydrated(true);
       return;
@@ -171,7 +172,7 @@ export default function BankExamView({
     const applyMedia = (media: Record<string, string[]>) => {
       setQuestions((prev) =>
         prev.map((q) => {
-          if (q.images && q.images.length > 0) return q;
+          if (!wanted.has(q.id) || q.images?.length) return q;
           const imgs = Array.isArray(media[q.id])
             ? media[q.id].filter(
                 (s): s is string => typeof s === "string" && s.startsWith("data:image/"),
@@ -185,28 +186,15 @@ export default function BankExamView({
       try {
         const cached = await loadExamMedia(bank.id);
         if (cancelled) return;
-        if (cached) {
-          applyMedia(cached);
-          const stillMissing = missing.filter((q) => !(cached[q.id]?.length > 0));
-          if (stillMissing.length === 0) return;
-        }
-        try {
-          const exp = await api.banks.getExportData(bank.id);
-          if (cancelled) return;
-          const fallback: Record<string, string[]> = {};
-          for (const q of missing) {
-            if (cached?.[q.id]?.length) continue;
-            const matched = exportQuestionFor(exp, q);
-            const imgs = Array.isArray(matched?.images)
-              ? matched.images.filter(
-                  (s): s is string => typeof s === "string" && s.startsWith("data:image/"),
-                )
-              : [];
-            if (imgs.length > 0) fallback[q.id] = imgs;
+        if (cached) applyMedia(cached);
+        const ids = missing.filter((q) => !cached?.[q.id]?.length).map((q) => q.id);
+        for (let i = 0; i < ids.length && !cancelled; i += 50) {
+          try {
+            const { images } = await api.banks.questionImages(bank.id, ids.slice(i, i + 50));
+            if (!cancelled) applyMedia(images);
+          } catch {
+            // 离线时保留已恢复的图片，其他题目仍可作答。
           }
-          if (Object.keys(fallback).length > 0) applyMedia(fallback);
-        } catch {
-          /* 配图恢复失败不影响作答 */
         }
       } finally {
         if (!cancelled) setMediaHydrated(true);
@@ -215,8 +203,7 @@ export default function BankExamView({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bank.id, questions.length]);
+  }, [bank.id, initialDraft, round.questions]);
 
   // 时间到自动交卷
   useEffect(() => {
@@ -260,6 +247,7 @@ export default function BankExamView({
       bank.id,
       buildExamDraft({
         round: { ...round, questions: questionsRef.current },
+        imageQuestionIds: initialDraft?.imageQuestionIds,
         answers: overrides?.answers ?? s.answers,
         idx: overrides?.idx ?? s.idx,
         remaining: overrides?.remaining ?? s.remaining,
@@ -364,6 +352,7 @@ export default function BankExamView({
         bank.id,
         buildExamDraft({
           round: { ...round, questions },
+          imageQuestionIds: initialDraft?.imageQuestionIds,
           answers: effectiveAnswers,
           idx,
           remaining,
@@ -462,11 +451,7 @@ export default function BankExamView({
           const exp = await api.banks.getExportData(bank.id);
           for (const q of missing) {
             if (lookup[q.id]) continue;
-            const bySeq = exp.questions[q.seq - 1];
-            const eq =
-              bySeq && bySeq.title === q.title && bySeq.qtype === q.qtype
-                ? bySeq
-                : exp.questions.find((x) => x.title === q.title && x.qtype === q.qtype);
+            const eq = exportQuestionFor(exp, q);
             if (eq) {
               lookup[q.id] = {
                 answer: eq.answer,

@@ -9,7 +9,7 @@ import logging
 import re
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -590,6 +590,21 @@ async def list_banks(
 async def bank_stats(bank_id: str, db: AsyncSession = Depends(get_db)):
     bank = await _bank_or_404(db, bank_id)
     return BankStatsOut(**(await bank_service.bank_stats(db, bank)))
+
+
+@router.post("/{bank_id}/question-images")
+async def question_images(
+    bank_id: str,
+    question_ids: list[str] = Body(embed=True, min_length=1, max_length=50),
+    db: AsyncSession = Depends(get_db),
+):
+    """模考续答只补取本题库指定题目的配图。"""
+    rows = await db.execute(
+        select(BankQuestion.id, BankQuestion.images).where(
+            BankQuestion.bank_id == bank_id, BankQuestion.id.in_(question_ids)
+        )
+    )
+    return {"images": {qid: bank_service.parse_question_images(raw) for qid, raw in rows}}
 
 
 @router.post("/{bank_id}/round", response_model=BankRoundOut)

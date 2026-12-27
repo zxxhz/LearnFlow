@@ -2671,6 +2671,20 @@ class RelayDatabase:
 
         return outs, pool_size, bank
 
+    def get_bank_images_sync(self, bank_id: str, question_ids: list[str]) -> dict[str, list[str]]:
+        if not question_ids:
+            return {}
+        placeholders = ",".join("?" * len(question_ids))
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT id, images FROM bank_questions WHERE bank_id = ? AND id IN ({placeholders})",
+                [bank_id, *question_ids],
+            )
+            return {qid: _sanitize_images_update(_images_to_list(raw)) for qid, raw in rows}
+
+    async def get_bank_images(self, bank_id: str, question_ids: list[str]) -> dict[str, list[str]]:
+        return await asyncio.to_thread(self.get_bank_images_sync, bank_id, question_ids)
+
     async def draw_bank_round(
         self, bank_id: str, mode: str, size: int
     ) -> tuple[list[dict[str, Any]], int, Optional[dict[str, Any]]]:

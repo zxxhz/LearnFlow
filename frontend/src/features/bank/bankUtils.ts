@@ -208,7 +208,7 @@ export function clockText(totalSeconds: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-/** 从题库导出数据按原序号/题干题型匹配题目，用于草稿恢复时补回被剥离的题干配图 */
+/** 交卷后为报告匹配缺失的参考答案与解析。 */
 export function exportQuestionFor(exp: BankExportData, q: BankQuestion) {
   const bySeq = exp.questions[q.seq - 1];
   if (bySeq && bySeq.title === q.title && bySeq.qtype === q.qtype) return bySeq;

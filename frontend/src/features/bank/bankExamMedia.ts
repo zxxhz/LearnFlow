@@ -1,5 +1,5 @@
 // 模考题目配图独立持久化：data URL 体积大，不塞进 localStorage 草稿；有 IndexedDB 时按题库缓存配图，
-// 恢复草稿时优先从缓存取回，缓存不可用再回退题库导出数据重取。
+// 恢复草稿时优先从缓存取回，未命中时按题目 ID 请求配图。
 const DB_NAME = "learnflow-bank-exam-media";
 const STORE_NAME = "media";
 const DB_VERSION = 1;

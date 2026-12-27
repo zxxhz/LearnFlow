@@ -3,6 +3,8 @@ import type { BankAttemptResult, BankQuestion, BankRound } from "../../lib/types
 
 export interface ExamDraft {
   round: BankRound;
+  /** 仅记录原卷有图的题目。旧草稿没有此字段，恢复时才按卷内 ID 查询。 */
+  imageQuestionIds?: string[];
   answers: Record<string, string[]>;
   idx: number;
   remaining: number;
@@ -46,7 +48,7 @@ function sanitizeQuestion(q: Partial<BankQuestion>): BankQuestion {
     title: String(q.title ?? ""),
     options: Array.isArray(q.options) ? q.options.map((x) => String(x ?? "")) : [],
     difficulty: String(q.difficulty ?? ""),
-    // 配图 data URL 体积极大，不写入 localStorage 草稿；恢复草稿时按题库导出数据重新取图
+    // 配图独立存放，localStorage 只保留 imageQuestionIds。
     images: [],
     is_favorite: !!q.is_favorite,
     is_key: !!q.is_key,
@@ -71,6 +73,7 @@ export function sanitizeExamRound(round: BankRound): BankRound {
 
 export function buildExamDraft(input: {
   round: BankRound;
+  imageQuestionIds?: string[];
   answers: Record<string, string[]>;
   idx: number;
   remaining: number;
@@ -110,6 +113,8 @@ export function buildExamDraft(input: {
   }
   return {
     round: sanitizeExamRound(input.round),
+    imageQuestionIds: input.imageQuestionIds ??
+      input.round.questions.filter((q) => q.images?.length).map((q) => q.id),
     answers: { ...input.answers },
     idx: Math.max(0, Math.floor(input.idx)),
     remaining: Math.max(0, Math.floor(input.remaining)),
@@ -209,6 +214,9 @@ export function normalizeExamDraft(raw: unknown, bankId: string): ExamDraft | nu
 
   return {
     round: cleanRound,
+    imageQuestionIds: Array.isArray(d.imageQuestionIds)
+      ? [...new Set(d.imageQuestionIds.filter((id) => validIds.has(id)))]
+      : [...validIds],
     answers,
     idx,
     remaining: Math.max(0, Math.floor(remaining)),
