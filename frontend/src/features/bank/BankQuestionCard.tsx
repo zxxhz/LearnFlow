@@ -60,19 +60,27 @@ export default function BankQuestionCard({
   }, [question]);
 
   const multi = curQuestion.qtype === "multi";
+  const essay = curQuestion.qtype === "essay";
   // 恢复草稿时回填上次提交的选项与存疑标记，配合 initialResult 直接呈现锁定态
   const [picked, setPicked] = useState<string[]>(() =>
-    initialResult?.user_answer
+    essay
+      ? []
+      : initialResult?.user_answer
       ? initialResult.user_answer
           .split(",")
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean)
       : [],
   );
+  // 主观题作答文本（参考答案自查前可编辑）
+  const [essayText, setEssayText] = useState<string>(() =>
+    essay ? initialResult?.user_answer || (curQuestion.answer ? "" : "") : "",
+  );
   const [isDoubtful, setIsDoubtful] = useState(!!initialResult?.is_doubtful);
   const [result, setResult] = useState<BankAttemptResult | null>(initialResult ?? null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const [selfGrading, setSelfGrading] = useState(false);
   // 本题当前待确认的 attempt_id：网络失败重试复用；切换选项/存疑状态/成功/撤回后清理
   const attemptIdsRef = useRef<Record<string, string>>({});
   const attemptKey = curQuestion.id;
@@ -177,13 +185,27 @@ export default function BankQuestionCard({
   }
 
   async function submit() {
+    if (essay && !essayText.trim()) {
+      setError("请先填写作答内容");
+      return;
+    }
     setPending(true);
     setError("");
     // 同一选项/存疑状态网络失败后重试复用同一 attempt_id（后端幂等返回原结果）
-    const attemptId = getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
+    const attemptId = essay ? undefined : getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
     try {
-      const r = await api.banks.attempt(question.id, picked, isDoubtful, attemptId);
-      clearAttemptId(attemptIdsRef.current, attemptKey);
+      const r = await api.banks.attempt(
+        question.id,
+        essay ? [essayText] : picked,
+        isDoubtful,
+        attemptId,
+      );
+      if (essay && r.grade_pending) {
+        // 主观题先核对参考答案，尚未落库；学员自评后再提交
+        setResult(r);
+        return;
+      }
+      if (!essay) clearAttemptId(attemptIdsRef.current, attemptKey);
       setResult(r);
       if (r.ai_explanation && !aiText) {
         setAiText(r.ai_explanation);
@@ -194,6 +216,26 @@ export default function BankQuestionCard({
       setError((e as Error).message);
     } finally {
       setPending(false);
+    }
+  }
+
+  /** 主观题学员自评：核对参考答案后点「我答对了 / 我答错了」落库 */
+  async function submitSelfGrade(selfPassed: boolean) {
+    if (selfGrading) return;
+    setSelfGrading(true);
+    setError("");
+    try {
+      const r = await api.banks.attempt(question.id, [essayText], isDoubtful, undefined, selfPassed);
+      setResult(r);
+      if (r.ai_explanation && !aiText) {
+        setAiText(r.ai_explanation);
+        onAiExplained?.(r.ai_explanation);
+      }
+      onAnswered(r, []);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSelfGrading(false);
     }
   }
 
@@ -208,6 +250,7 @@ export default function BankQuestionCard({
       clearAttemptId(attemptIdsRef.current, attemptKey);
       setResult(null);
       setPicked([]);
+      if (essay) setEssayText("");
       setIsDoubtful(false);
       onRevoked?.(curQuestion.id);
     } catch (e) {
@@ -301,7 +344,7 @@ export default function BankQuestionCard({
                   ? "passed"
                   : "failed"
                 : "pending";
-              onAskAssistant(picked, judgeStatus);
+              onAskAssistant(essay ? [essayText] : picked, judgeStatus);
             }}
             className="text-gray-400 hover:text-brand-600 dark:hover:text-brand-400 transition text-[11px] flex items-center gap-0.5 ml-1"
             title="在右侧 AI 助教中连续追问本题（可让它画导图、关联你学过的课）"
@@ -326,45 +369,102 @@ export default function BankQuestionCard({
       </p>
       <BankQuestionImages images={curQuestion.images} />
 
-      <div className="mt-3 space-y-1.5">
-        {opts.map((opt) => {
-          const isPicked = picked.includes(opt.letter);
-          return (
-            <button
-              key={opt.letter}
-              disabled={!!result || pending}
-              onClick={() => toggle(opt.letter)}
-              className={`drill-option-btn flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
-                result && result.answer.includes(opt.letter)
-                  ? "border-green-400 dark:border-green-600 bg-green-50 dark:bg-green-900/30 text-green-800 dark:text-green-300 font-medium"
-                  : isPicked
-                    ? "border-brand-500 bg-brand-50 dark:bg-brand-900/30 text-brand-800 dark:text-brand-300 font-medium"
-                    : "border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-600"
-              }`}
-            >
-              <span
-                className={`drill-option-badge flex shrink-0 items-center justify-center font-bold ${
-                  multi ? "rounded" : "rounded-full"
-                } ${
-                  isPicked
-                    ? "bg-brand-600 text-white"
-                    : "bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400"
+      {essay ? (
+        <div className="mt-3">
+          <label className="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">
+            你的作答（核对参考答案后自评）
+          </label>
+          <textarea
+            rows={4}
+            value={essayText}
+            disabled={!!result && !result.grade_pending}
+            onChange={(e) => setEssayText(e.target.value)}
+            placeholder="在这里写下你的思路或完整答案…"
+            className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500 disabled:bg-gray-50 disabled:text-gray-600 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100 dark:disabled:bg-gray-800/60 dark:disabled:text-gray-400"
+          />
+        </div>
+      ) : (
+        <div className="mt-3 space-y-1.5">
+          {opts.map((opt) => {
+            const isPicked = picked.includes(opt.letter);
+            return (
+              <button
+                key={opt.letter}
+                disabled={!!result || pending}
+                onClick={() => toggle(opt.letter)}
+                className={`drill-option-btn flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
+                  result && result.answer.includes(opt.letter)
+                    ? "border-green-400 dark:border-green-600 bg-green-50 dark:bg-green-900/30 text-green-800 dark:text-green-300 font-medium"
+                    : isPicked
+                      ? "border-brand-500 bg-brand-50 dark:bg-brand-900/30 text-brand-800 dark:text-brand-300 font-medium"
+                      : "border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-600"
                 }`}
               >
-                {opt.letter}
-              </span>
-              <span className="flex-1">{opt.text}</span>
-            </button>
-          );
-        })}
-      </div>
+                <span
+                  className={`drill-option-badge flex shrink-0 items-center justify-center font-bold ${
+                    multi ? "rounded" : "rounded-full"
+                  } ${
+                    isPicked
+                      ? "bg-brand-600 text-white"
+                      : "bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400"
+                  }`}
+                >
+                  {opt.letter}
+                </span>
+                <span className="flex-1">{opt.text}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
-      {result ? (
+      {essay && result?.grade_pending ? (
+        <div className="drill-result-banner mt-3 rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-sm dark:border-amber-800 dark:bg-amber-950/20">
+          <div className="font-semibold text-amber-800 dark:text-amber-300">
+            📖 参考答案（请对照自查后选择）
+          </div>
+          <div className="mt-2 whitespace-pre-wrap rounded-lg border border-amber-200/70 bg-white/70 p-2.5 text-gray-800 dark:border-amber-900/60 dark:bg-gray-900/60 dark:text-gray-200">
+            <MarkdownLite text={result.correct_answer || "（暂无参考答案）"} className="msg-md prose prose-sm max-w-none dark:prose-invert" />
+          </div>
+          {result.explanation && (
+            <p className="drill-explanation-text mt-2 whitespace-pre-wrap leading-relaxed text-gray-600 dark:text-gray-400">
+              {result.explanation}
+            </p>
+          )}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button disabled={selfGrading} onClick={() => submitSelfGrade(true)}>
+              ✓ 我答对了
+            </Button>
+            <Button variant="secondary" disabled={selfGrading} onClick={() => submitSelfGrade(false)}>
+              ✗ 我答错了
+            </Button>
+            <button
+              type="button"
+              onClick={() => setResult(null)}
+              className="ml-auto text-[11px] text-gray-400 hover:text-brand-600 dark:hover:text-brand-400 px-1"
+              title="返回修改作答"
+            >
+              ← 修改作答
+            </button>
+          </div>
+        </div>
+      ) : result ? (
         <div className="drill-result-banner mt-3 rounded-lg bg-gray-50 dark:bg-gray-800/60 p-3">
           <div className="flex items-center gap-2 flex-wrap">
             <span className={result.passed ? "text-green-700 dark:text-green-400 font-semibold" : "text-red-700 dark:text-red-400 font-semibold"}>
-              {result.passed ? "✓ 回答正确" : `✗ 回答错误 · 正确答案：${result.correct_answer}`}
+              {essay
+                ? result.passed
+                  ? "✓ 自评：答对了"
+                  : "✗ 自评：答错了"
+                : result.passed
+                ? "✓ 回答正确"
+                : `✗ 回答错误 · 正确答案：${result.correct_answer}`}
             </span>
+            {essay && (
+              <span className="text-xs text-gray-500 dark:text-gray-400">
+                参考答案：{result.correct_answer || "—"}
+              </span>
+            )}
             {result.is_doubtful && (
               <span className="rounded-full bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 px-2 py-0.5 text-xs text-amber-800 dark:text-amber-300 font-normal">
                 🤔 存疑作答（已留存强化）
@@ -521,11 +621,16 @@ export default function BankQuestionCard({
                 已选 {[...picked].sort().join("、")}
               </span>
             )}
-            <Button disabled={pending || picked.length === 0} onClick={submit}>
+            <Button
+              disabled={pending || (essay ? !essayText.trim() : picked.length === 0)}
+              onClick={submit}
+            >
               {pending ? (
                 <>
                   <Spinner className="h-3.5 w-3.5" /> 判定中…
                 </>
+              ) : essay ? (
+                "核对参考答案"
               ) : multi ? (
                 "提交（可多选）"
               ) : (

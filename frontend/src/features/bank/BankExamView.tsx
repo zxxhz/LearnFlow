@@ -38,7 +38,17 @@ interface AnswerInfo {
   explanation: string;
 }
 
-const EXAM_TYPE_ORDER = ["single", "multi", "judge"];
+const EXAM_TYPE_ORDER = ["single", "multi", "judge", "essay"];
+
+/** 作答展示拆解：客观题按逗号拆字母大写；主观题整段原文（不拆不转大写） */
+function splitUserPicked(q: BankQuestion, userAnswer?: string): string[] {
+  if (!userAnswer) return [];
+  if (q.qtype === "essay") return [userAnswer];
+  return userAnswer
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+}
 
 export default function BankExamView({
   bank,
@@ -203,7 +213,14 @@ export default function BankExamView({
         const attemptId = getOrCreateAttemptId(attemptIdsRef.current, q.id);
         // 请求发出前先落盘 ID：若提交中关闭页面/网络中断，恢复草稿后仍能用同一 ID 幂等重试
         persistTakingDraft();
-        const r = await api.banks.attempt(q.id, answers[q.id], false, attemptId);
+        // 主观题：交卷时默认按「自评未通过」落库（题干/参考答案在报告中展示，学员可再自评）
+        const r = await api.banks.attempt(
+          q.id,
+          answers[q.id],
+          false,
+          attemptId,
+          q.qtype === "essay" ? false : undefined,
+        );
         clearAttemptId(attemptIdsRef.current, q.id);
         nextResults[q.id] = r;
         setResults({ ...nextResults });
@@ -489,10 +506,7 @@ export default function BankExamView({
                   bankId={bank.id}
                   shuffle={effectiveShuffle}
                   status="wrong"
-                  userPicked={(results[q.id]?.user_answer || "")
-                    .split(",")
-                    .map((s) => s.trim().toUpperCase())
-                    .filter(Boolean)}
+                  userPicked={splitUserPicked(q, results[q.id]?.user_answer)}
                   info={infoFor(q)}
                   result={results[q.id]}
                 />
@@ -552,14 +566,7 @@ export default function BankExamView({
                       bankId={bank.id}
                       shuffle={effectiveShuffle}
                       status={status}
-                      userPicked={
-                        r?.user_answer
-                          ? r.user_answer
-                              .split(",")
-                              .map((s) => s.trim().toUpperCase())
-                              .filter(Boolean)
-                          : []
-                      }
+                      userPicked={splitUserPicked(q, r?.user_answer)}
                       info={infoFor(q)}
                       result={r}
                       embedded
@@ -592,6 +599,7 @@ export default function BankExamView({
 
   const opts = orderedOptions(current, bank.id, effectiveShuffle);
   const picked = answers[current.id] ?? [];
+  const isEssay = current.qtype === "essay";
 
   return (
     <div className="mx-auto max-w-5xl p-8" style={rootStyle}>
@@ -651,37 +659,56 @@ export default function BankExamView({
             </div>
             <BankQuestionImages images={current.images} />
 
-            <div className="mt-3 space-y-1.5">
-              {opts.map((opt) => {
-                const isPicked = picked.includes(opt.letter);
-                return (
-                  <button
-                    key={opt.letter}
-                    type="button"
-                    onClick={() => toggleOption(opt.letter)}
-                    className={`drill-option-btn flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
-                      isPicked
-                        ? "border-brand-500 bg-brand-50 font-medium text-brand-800 dark:border-brand-400 dark:bg-brand-900/30 dark:text-brand-300"
-                        : "border-gray-200 bg-white text-gray-700 hover:border-gray-300 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:border-gray-600"
-                    }`}
-                  >
-                    <span
-                      className={`drill-option-badge flex shrink-0 items-center justify-center rounded-full font-bold ${
+            {isEssay ? (
+              <div className="mt-3">
+                <textarea
+                  rows={4}
+                  value={picked.join("\n")}
+                  onChange={(e) =>
+                    setAnswers((prev) => ({
+                      ...prev,
+                      [current.id]: e.target.value ? [e.target.value] : [],
+                    }))
+                  }
+                  placeholder="在这里写下你的思路或完整答案…"
+                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                />
+              </div>
+            ) : (
+              <div className="mt-3 space-y-1.5">
+                {opts.map((opt) => {
+                  const isPicked = picked.includes(opt.letter);
+                  return (
+                    <button
+                      key={opt.letter}
+                      type="button"
+                      onClick={() => toggleOption(opt.letter)}
+                      className={`drill-option-btn flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
                         isPicked
-                          ? "bg-brand-600 text-white"
-                          : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
+                          ? "border-brand-500 bg-brand-50 font-medium text-brand-800 dark:border-brand-400 dark:bg-brand-900/30 dark:text-brand-300"
+                          : "border-gray-200 bg-white text-gray-700 hover:border-gray-300 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:border-gray-600"
                       }`}
                     >
-                      {opt.letter}
-                    </span>
-                    <MathText text={opt.text} className="flex-1 leading-relaxed" />
-                  </button>
-                );
-              })}
-            </div>
+                      <span
+                        className={`drill-option-badge flex shrink-0 items-center justify-center rounded-full font-bold ${
+                          isPicked
+                            ? "bg-brand-600 text-white"
+                            : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
+                        }`}
+                      >
+                        {opt.letter}
+                      </span>
+                      <MathText text={opt.text} className="flex-1 leading-relaxed" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <p className="mt-2 text-[11px] text-gray-400 dark:text-gray-500">
-              {current.qtype === "multi"
+              {isEssay
+                ? "简答题：交卷后展示参考答案，主观题按自评为未通过暂存错题池，可在错题本中重新自评。"
+                : current.qtype === "multi"
                 ? "多选题：可选择多个选项，点击已选项可取消；交卷前可随时修改。"
                 : "交卷前可随时修改作答；交卷后才会显示答案与解析。"}
             </p>
@@ -873,6 +900,8 @@ function ReportQuestionCard({
         : picked.includes("B")
         ? "错误"
         : picked.join("、")
+      : q.qtype === "essay"
+      ? picked.join("\n")
       : picked.join("、");
 
   const statusBadge =

@@ -34,7 +34,12 @@ DEFAULT_BANK_AI_PROMPT = """你是一位资深、专业且讲理透彻的学科�
 
 
 def judge_answer(qtype: str, answer: str, submitted: list[str]) -> bool:
-    """判分纯函数：提交字母集合与正确答案集合比对（single/judge/multi 统一）。"""
+    """判分纯函数：提交字母集合与正确答案集合比对（single/judge/multi 统一）。
+
+    主观题（essay）为参考答案自查，不走该自动判分；调用方应跳过重判/使用 self_passed。
+    """
+    if qtype == "essay":
+        return False
     picks = {s.strip().upper() for s in submitted if s and s.strip()}
     if not picks:
         return False
@@ -42,9 +47,11 @@ def judge_answer(qtype: str, answer: str, submitted: list[str]) -> bool:
 
 
 def format_correct_answer(qtype: str, answer: str) -> str:
-    """提交结果里的「正确答案」展示串：判断题给 正确/错误，选择题给字母（多选顿号连接）。"""
+    """提交结果里的「正确答案」展示串：判断题给 正确/错误，选择题给字母（多选顿号连接），主观题给参考答案。"""
     if qtype == "judge":
         return "正确" if answer.strip().upper() == "A" else "错误"
+    if qtype == "essay":
+        return answer
     return answer.replace(",", "、")
 
 
@@ -70,6 +77,8 @@ def build_server_explain_messages(
     qtype = question.get("qtype", "single")
     if qtype == "judge":
         opts_formatted = "A. 正确\nB. 错误"
+    elif qtype == "essay":
+        opts_formatted = "（主观题，无选项）"
     else:
         opts_formatted = "\n".join(
             f"{LETTERS[i]}. {opt}" for i, opt in enumerate(opts) if str(opt).strip()
@@ -81,6 +90,7 @@ def build_server_explain_messages(
         "single": "单选题",
         "multi": "多选题",
         "judge": "判断题",
+        "essay": "简答/主观题",
     }.get(qtype, qtype)
 
     if qtype == "judge":
@@ -88,6 +98,8 @@ def build_server_explain_messages(
             "正确" if x.upper() == "A" else "错误" if x.upper() == "B" else x
             for x in picked_letters
         ) or "（未选）"
+    elif qtype == "essay":
+        student_display = "".join(str(x) for x in picked_letters).strip() or "（未作答）"
     else:
         student_display = "、".join(sorted(x.upper() for x in picked_letters if str(x).strip())) or "（未选）"
 

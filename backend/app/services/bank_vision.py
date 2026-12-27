@@ -22,6 +22,7 @@ from app.services.bank import (
     _parse_text_questions,
     build_bank_report,
     parse_bank,
+    parse_bank_bundles,
 )
 from app.services.images import build_vision_messages
 from app.services.llm import create_adapter_from_settings
@@ -44,10 +45,10 @@ _SCANNED_PDF_SYSTEM_PROMPT = """你是严谨的题库录入助手。请从所给
 输出格式（严格 JSON，不要输出任何解释文字或 Markdown 代码块）：
 {"questions": [
   {
-    "qtype": "单选题 | 多选题 | 判断题",
+    "qtype": "单选题 | 多选题 | 判断题 | 简答题",
     "title": "题干文本",
     "options": ["选项A内容", "选项B内容", "..."],
-    "answer": "A 或 A,C 或 正确/错误；图片中未给出答案时留空字符串",
+    "answer": "A 或 A,C 或 正确/错误 或 简答题参考答案；图片中未给出答案时留空字符串",
     "explanation": "解析文本；图片中没有解析时留空字符串",
     "difficulty": "简单 | 普通 | 困难；无法判断时留空字符串"
   }
@@ -55,8 +56,8 @@ _SCANNED_PDF_SYSTEM_PROMPT = """你是严谨的题库录入助手。请从所给
 
 规则：
 1. 按试卷顺序提取全部题目；不要编造题目，也不要遗漏。
-2. options 按 A、B、C… 顺序给出选项纯文本，不要带 "A." / "A、" 等前缀；判断题 options 为空数组。
-3. answer 只填选项字母（多选大写字母以英文逗号分隔，如 A,C）或判断题写「正确」/「错误」；若图片未显示答案，必须留空，绝不猜测。
+2. options 按 A、B、C… 顺序给出选项纯文本，不要带 "A." / "A、" 等前缀；判断题与简答题 options 为空数组。
+3. answer 只填选项字母（多选大写字母以英文逗号分隔，如 A,C）或判断题写「正确」/「错误」；简答题给出参考答案原文；若图片未显示答案，必须留空，绝不猜测。
 4. explanation 忠实原文解析，没有就留空；数学公式保留 LaTeX 原文。
 5. 看不清或信息不足的题目仍按字段填写，不要输出 JSON 以外的内容。"""
 
@@ -264,3 +265,23 @@ async def parse_bank_with_vision_async(db, data: bytes, filename: str) -> tuple[
     if not low_name.endswith(".pdf"):
         return await asyncio.to_thread(parse_bank, data, filename)
     return await _parse_pdf_bank_with_vision(db, data, filename)
+
+
+async def parse_bank_bundles_with_vision_async(
+    db, data: bytes, filename: str
+) -> list[dict]:
+    """解析为若干题库包（多题库备份 JSON 拆多个）；PDF 走文字层/视觉转写。"""
+    if len(data) > MAX_BANK_BYTES:
+        raise BankParseError("题库文件过大（上限 20MB）")
+    low_name = (filename or "").lower()
+    if not low_name.endswith(".pdf"):
+        return await asyncio.to_thread(parse_bank_bundles, data, filename)
+    questions, report = await _parse_pdf_bank_with_vision(db, data, filename)
+    return [
+        {
+            "name": report["name"],
+            "questions": questions,
+            "skipped": report.get("skipped") or [],
+            "is_backup": False,
+        }
+    ]

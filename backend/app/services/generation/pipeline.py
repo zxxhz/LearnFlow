@@ -19,6 +19,7 @@ from app.models import (
     Document,
     KnowledgePoint,
     Message,
+    QuestionBank,
     Section,
 )
 from app.models.base import utcnow_iso
@@ -508,6 +509,13 @@ async def purge_course_data(db: AsyncSession, course: Course) -> None:
             await db.execute(delete(Section).where(Section.document_id.in_(chunk)))
         for chunk in _chunked(doc_ids):
             await db.execute(delete(CodeExecution).where(CodeExecution.document_id.in_(chunk)))
+        # 章节删除前解除题库挂靠（普通字符串列无外键，不解除会成为指向已删章节的悬空引用）。
+        # 刷新 updated_at 让「云端旧快照」在同步新者胜比较中不会把挂靠回退回来。
+        await db.execute(
+            update(QuestionBank)
+            .where(QuestionBank.document_id.in_(doc_ids))
+            .values(document_id="", updated_at=utcnow_iso())
+        )
         for chunk in _chunked(doc_ids):
             await db.execute(delete(Document).where(Document.id.in_(chunk)))
         # FTS 全文索引行不随外键级联：不清理则旧章节正文永久残留 app.db（库无限膨胀）

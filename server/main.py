@@ -75,6 +75,8 @@ class BankAttemptRequest(BaseModel):
     question_id: str
     content: list[str] = Field(default_factory=list)
     is_doubtful: bool = False
+    # 主观题（essay）自查：None=仅返回参考答案不落库（grade_pending）；True/False=按自评落库
+    self_passed: bool | None = None
     # issue 07：请求/备份/重试贯穿同一作答 ID（可选；缺省由服务端生成）
     attempt_id: str | None = Field(default=None, max_length=64)
 
@@ -326,14 +328,32 @@ async def get_document_content(doc_id: str):
 
 
 @app.get("/api/banks")
-async def get_banks_list():
-    """获取题库列表。"""
-    banks = await relay_db.list_banks()
+async def get_banks_list(request: Request):
+    """获取题库列表；?document_id= 过滤挂靠该章节的题库（与桌面端同口径）。"""
+    document_id = request.query_params.get("document_id")
+    banks = await relay_db.list_banks(document_id)
     if banks:
         return banks
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, body = await tunnel_manager.dispatch_full("GET", "/api/banks")
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return []
+
+
+@app.get("/api/banks/chapter-options")
+async def get_bank_chapter_options():
+    """可挂靠章节列表（须先于 /api/banks/{bank_id} 静态注册防路由截断）。"""
+    options = await relay_db.list_chapter_options()
+    if options:
+        return options
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/banks/chapter-options"
+            )
             return Response(content=body, status_code=status_code, media_type="application/json")
         except Exception:
             pass
@@ -422,6 +442,7 @@ async def submit_bank_attempt(body: BankAttemptRequest):
             body.is_doubtful,
             attempt_id=body.attempt_id,
             created_at=None,
+            self_passed=body.self_passed,
         )
 
     if tunnel_manager.is_worker_online():
@@ -445,6 +466,8 @@ async def submit_bank_attempt(body: BankAttemptRequest):
         return result
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 async def _backup_attempt_to_cloud(body: BankAttemptRequest, resp_body: bytes, status_code: int) -> None:
@@ -459,6 +482,9 @@ async def _backup_attempt_to_cloud(body: BankAttemptRequest, resp_body: bytes, s
         local_res = {}
     attempt_id = str(local_res.get("attempt_id") or body.attempt_id or "").strip() or None
     passed = local_res.get("passed")
+    if local_res.get("grade_pending") and body.self_passed is None:
+        # 主观题仅核对参考答案、学员尚未自评：不落库
+        return
     if passed is None:
         # 本地结果缺判分时再按当前题目判一次，仍保证同一 ID 与撤回口径
         q = await relay_db.get_question_by_id(body.question_id)
@@ -575,6 +601,8 @@ async def draw_bank_round(bank_id: str, body: BankRoundRequest):
             detail = "今日错题为空，去刷题或重刷历史错题吧"
         elif body.mode == "new":
             detail = f"新题已全部刷完（题库共 {bank.get('question_count', 0)} 题均已作答过，可选择【做题模式】综合复习）"
+        elif body.mode == "essay":
+            detail = "该题库暂无简答/主观题"
         else:
             detail = "题库为空"
         raise HTTPException(status_code=400, detail=detail)
@@ -727,12 +755,14 @@ async def update_bank(bank_id: str, request: Request):
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "PATCH", f"/api/banks/{bank_id}", body=json.dumps(body).encode("utf-8")
             )
-            if 200 <= status_code < 300 and any(k in body for k in ("ai_prompt", "name")):
+            if 200 <= status_code < 300 and any(k in body for k in ("ai_prompt", "name", "document_id")):
                 try:
                     await relay_db.update_bank_metadata(
                         bank_id,
                         name=body.get("name") if "name" in body else None,
                         ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
+                        question_count=body.get("question_count") if "question_count" in body else None,
+                        document_id=body.get("document_id") if "document_id" in body else None,
                     )
                 except Exception as e:
                     logger.warning("题库元数据云端备份失败（不影响本地结果）: %s", e)
@@ -740,11 +770,13 @@ async def update_bank(bank_id: str, request: Request):
         except Exception as e:
             logger.warning("题库更新隧道转发本地失败，回退云端: %s", e)
 
-    if "ai_prompt" in body or "name" in body:
+    if "ai_prompt" in body or "name" in body or "document_id" in body or "question_count" in body:
         ok = await relay_db.update_bank_metadata(
             bank_id,
             name=body.get("name") if "name" in body else None,
             ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
+            question_count=body.get("question_count") if "question_count" in body else None,
+            document_id=body.get("document_id") if "document_id" in body else None,
         )
         if not ok:
             raise HTTPException(status_code=404, detail="题库不存在")

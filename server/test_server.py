@@ -832,6 +832,102 @@ def test_standalone_bank_drilling():
         assert r_dp.status_code == 200
         assert "核心考点" in r_dp.json()["default_prompt"]
 
+    # 10. 纯 Web（VPS 无本地 Worker）：章节刷题接口
+        # 10.1 章节选项（静态路由须先于 /api/banks/{bank_id}；空列表=云端无章节时回退本地 worker/空）
+        r_ch = client.get("/api/banks/chapter-options", headers=headers)
+        assert r_ch.status_code == 200, r_ch.text
+        ch_data = r_ch.json()
+        assert isinstance(ch_data, list), ch_data
+
+        # 10.2 云端题库带挂靠章节：列表/筛选/详情展示 chapter_label；主观题自评不落库→自评落库
+        r_seed2 = client.post(
+            "/api/relay/sync/push",
+            headers=headers,
+            json={
+                "courses": [{"id": "ch_course", "title": "章节课程", "status": "ready"}],
+                "documents": [
+                    {"id": "ch_doc", "course_id": "ch_course", "chapter_index": 8, "title": "第八章 多态"}
+                ],
+                "banks": [
+                    {
+                        "id": "ch_bank",
+                        "name": "第八章章节作业",
+                        "question_count": 1,
+                        "document_id": "ch_doc",
+                    }
+                ],
+                "bank_questions": [
+                    {
+                        "id": "ch_q1",
+                        "bank_id": "ch_bank",
+                        "seq": 1,
+                        "qtype": "essay",
+                        "title": "解释封装",
+                        "options": [],
+                        "answer": "封装是隐藏内部细节并仅暴露有限接口。",
+                        "analysis": "",
+                    }
+                ],
+            },
+        )
+        assert r_seed2.status_code == 200, r_seed2.text
+        r_ch2 = client.get("/api/banks/chapter-options", headers=headers)
+        assert any(
+            o["document_id"] == "ch_doc" and o["course_id"] == "ch_course" and o["chapter_index"] == 8
+            for o in r_ch2.json()
+        ), r_ch2.text
+        r_bl = client.get("/api/banks?document_id=ch_doc", headers=headers)
+        assert r_bl.status_code == 200
+        bl = r_bl.json()
+        assert len(bl) == 1 and bl[0]["id"] == "ch_bank"
+        assert bl[0]["document_id"] == "ch_doc" and bl[0]["chapter_label"].startswith("第 8 章"), bl
+        assert bl[0]["course_title"] == "章节课程"
+        r_all = client.get("/api/banks", headers=headers).json()
+        assert any(b["id"] == "ch_bank" and b.get("chapter_label") for b in r_all)
+        r_det = client.get("/api/banks/ch_bank", headers=headers)
+        assert r_det.status_code == 200 and r_det.json().get("chapter_label", "").startswith("第 8 章")
+
+        r_er = client.post("/api/banks/ch_bank/round", json={"mode": "essay", "size": 5}, headers=headers)
+        assert r_er.status_code == 200, r_er.text
+        eqs = r_er.json()["questions"]
+        assert len(eqs) == 1 and eqs[0]["qtype"] == "essay" and "answer" not in eqs[0]
+        r_pend = client.post(
+            "/api/banks/attempts",
+            headers=headers,
+            json={"question_id": "ch_q1", "content": ["我的作答"]},
+        )
+        assert r_pend.status_code == 200, r_pend.text
+        assert r_pend.json().get("grade_pending") is True
+        assert "封装" in r_pend.json()["correct_answer"]
+        r_st = client.get("/api/banks/ch_bank/stats", headers=headers).json()
+        assert r_st["answered"] == 0, r_st
+        r_fail = client.post(
+            "/api/banks/attempts",
+            headers=headers,
+            json={"question_id": "ch_q1", "content": ["我的作答"], "self_passed": False},
+        )
+        assert r_fail.status_code == 200 and r_fail.json()["passed"] is False
+        r_wb = client.get("/api/banks/ch_bank/wrong", headers=headers).json()
+        assert len(r_wb) == 1 and r_wb[0]["id"] == "ch_q1"
+        r_ok = client.post(
+            "/api/banks/attempts",
+            headers=headers,
+            json={"question_id": "ch_q1", "content": ["我的作答"], "self_passed": True},
+        )
+        assert r_ok.status_code == 200 and r_ok.json()["passed"] is True
+        assert client.get("/api/banks/ch_bank/wrong", headers=headers).json() == []
+
+        # 10.3 文档墓碑删除后云端解除题库挂靠
+        r_tomb = client.post(
+            "/api/relay/sync/push",
+            headers=headers,
+            json={"tombstones": [{"object_id": "ch_doc", "kind": "document", "deleted_at": "2026-12-27T00:00:00"}]},
+        )
+        assert r_tomb.status_code == 200, r_tomb.text
+        r_det2 = client.get("/api/banks/ch_bank", headers=headers).json()
+        assert r_det2["document_id"] == "" and r_det2.get("chapter_label", "") == ""
+        assert client.get("/api/banks?document_id=ch_doc", headers=headers).json() == []
+
         r_ping = client.post("/api/study/ping", json={"seconds": 30}, headers=headers)
         assert r_ping.status_code == 200
         assert r_ping.json()["ok"] is True

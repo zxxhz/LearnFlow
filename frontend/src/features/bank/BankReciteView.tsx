@@ -41,6 +41,7 @@ export default function BankReciteView({
   const opts = orderedOptions(current, bank.id, shuffle);
   const correctLetters = answerLetters(current.answer);
   const answerText = correctAnswerLabel(current.qtype, current.answer, current.answer_raw);
+  const isEssay = current.qtype === "essay";
 
   const handleMarked = (updated: BankQuestion) => {
     setQuestions((prev) =>
@@ -138,7 +139,21 @@ export default function BankReciteView({
 
           <div className="mt-3 rounded-lg border border-green-200 bg-green-50/60 p-3 text-sm dark:border-green-900/60 dark:bg-green-950/20">
             <div className="font-semibold text-green-800 dark:text-green-300">
-              ✅ 正确答案：{answerText}
+              {isEssay ? "✅ 参考答案：" : "✅ 正确答案："}
+              {isEssay ? (
+                <div className="mt-1 whitespace-pre-wrap font-normal text-gray-800 dark:text-gray-200">
+                  {answerText ? (
+                    <MarkdownLite
+                      text={answerText}
+                      className="msg-md prose prose-sm max-w-none dark:prose-invert"
+                    />
+                  ) : (
+                    <span className="text-xs text-gray-400 dark:text-gray-500">（暂无参考答案）</span>
+                  )}
+                </div>
+              ) : (
+                answerText
+              )}
             </div>
             <div className="mt-2 border-t border-green-200/70 pt-2 text-gray-700 dark:border-green-900/60 dark:text-gray-300">
               <div className="mb-1 text-xs font-semibold text-gray-600 dark:text-gray-400">📖 解析</div>

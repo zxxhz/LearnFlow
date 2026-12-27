@@ -1,7 +1,12 @@
 // 题库前端共用工具：题型文案、选项展示层乱序（按题库持久化）、答案格式化、时间格式化
 import type { BankQuestion, BankQuestionType } from "../../lib/types";
 
-export const TYPE_LABEL: Record<string, string> = { single: "单选", multi: "多选", judge: "判断" };
+export const TYPE_LABEL: Record<string, string> = {
+  single: "单选",
+  multi: "多选",
+  judge: "判断",
+  essay: "简答",
+};
 export const LETTERS = "ABCDEFGH".split("");
 
 /** 导入题库支持的全部文件后缀（与后端 BANK_EXTENSIONS 对齐） */
@@ -13,8 +18,9 @@ export interface OptionItem {
   text: string;
 }
 
-/** 可选项列表：判断题固定 A=正确 / B=错误；选择题按列位映射字母并过滤空项。 */
+/** 可选项列表：判断题固定 A=正确 / B=错误；主观题无选项；选择题按列位映射字母并过滤空项。 */
 export function visibleOptions(q: { qtype: BankQuestionType; options: string[] }): OptionItem[] {
+  if (q.qtype === "essay") return [];
   if (q.qtype === "judge") {
     return [
       { letter: "A", text: "正确" },
@@ -57,7 +63,7 @@ export function orderedOptions(
   shuffle: boolean,
 ): OptionItem[] {
   const base = visibleOptions(q);
-  if (!shuffle || q.qtype === "judge" || base.length <= 1) return base;
+  if (!shuffle || q.qtype === "judge" || q.qtype === "essay" || base.length <= 1) return base;
   const rnd = mulberry32(hashString(`${bankId}:${q.id}`));
   const arr = [...base];
   for (let i = arr.length - 1; i > 0; i--) {
@@ -164,13 +170,14 @@ export function answerLetters(answer: string | undefined | null): string[] {
     .filter(Boolean);
 }
 
-/** 正确答案展示文案：优先原答案文本，否则按字母映射（判断 A=正确 / B=错误） */
+/** 正确答案展示文案：优先原答案文本，否则按字母映射（判断 A=正确 / B=错误；主观题为参考答案） */
 export function correctAnswerLabel(
   qtype: BankQuestionType | string,
   answer?: string | null,
   answerRaw?: string | null,
 ): string {
   if (answerRaw && answerRaw.trim()) return answerRaw.trim();
+  if (qtype === "essay") return answer?.trim() || "—";
   const letters = answerLetters(answer);
   if (qtype === "judge") {
     if (letters.includes("A")) return "正确";

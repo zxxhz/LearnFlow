@@ -19,6 +19,7 @@ const TYPE_NAME: Record<string, string> = {
   single: "单选题",
   multi: "多选题",
   judge: "判断题",
+  essay: "简答题",
 };
 
 const MAX_QUESTION_IMAGES = 5;
@@ -63,7 +64,7 @@ export default function EditQuestionModal({
     initialExplanation !== undefined || (question as BankWrongQuestion).explanation !== undefined;
 
   const getInitialOptions = () => {
-    if (question.qtype === "judge") return [] as string[];
+    if (question.qtype === "judge" || question.qtype === "essay") return [] as string[];
     const raw = (question as BankWrongQuestion).options || question.options || [];
     const arr = [...raw];
     while (arr.length > 2 && !String(arr[arr.length - 1] ?? "").trim()) arr.pop();
@@ -82,9 +83,9 @@ export default function EditQuestionModal({
     // 保留内部空槽的占位，保证字母位置与原题一致（用 visibleOptions 压缩回填会使含空槽题错位）
     setOptions(getInitialOptions());
 
-    // 正确答案：优先使用传入的标准答案或题目对象自身的答案
-    const curAns = (initialCorrectAnswer || (question as BankWrongQuestion).answer || "A").trim().toUpperCase();
-    setAnswer(curAns);
+    // 正确答案：优先使用传入的标准答案或题目对象自身的答案；主观题保留参考答案原文
+    const rawAns = (initialCorrectAnswer || (question as BankWrongQuestion).answer || "A").trim();
+    setAnswer(qtype === "essay" ? rawAns : rawAns.toUpperCase());
     setAnswerTouched(false);
 
     // 解析回填
@@ -214,6 +215,8 @@ export default function EditQuestionModal({
         setErrorMsg("请选择判断题正确答案（正确或错误）");
         return;
       }
+    } else if (qtype === "essay") {
+      finalOptions = [];
     } else {
       const cleanOpts = options.map((o) => o.trim());
       if (cleanOpts.filter((o) => o).length < 2) {
@@ -279,9 +282,8 @@ export default function EditQuestionModal({
           initialExplanation !== undefined
             ? initialExplanation
             : (question as BankWrongQuestion).explanation || "";
-        const initAns = (initialCorrectAnswer || (question as BankWrongQuestion).answer || "A")
-          .trim()
-          .toUpperCase();
+        const rawInitAns = (initialCorrectAnswer || (question as BankWrongQuestion).answer || "A").trim();
+        const initAns = qtype === "essay" ? rawInitAns : rawInitAns.toUpperCase();
         return (
           title !== question.title ||
           difficulty !== (question.difficulty || "普通") ||
@@ -289,7 +291,8 @@ export default function EditQuestionModal({
           JSON.stringify(options) !== JSON.stringify(getInitialOptions()) ||
           JSON.stringify(images) !== JSON.stringify(question.images ?? []) ||
           ((hasInitialExplanation || explanationTouched) && explanation.trim() !== initExp.trim()) ||
-          ((hasInitialAnswer || answerTouched) && answer.trim().toUpperCase() !== initAns)
+          ((hasInitialAnswer || answerTouched) &&
+            (qtype === "essay" ? answer.trim() : answer.trim().toUpperCase()) !== initAns)
         );
       }}
       confirmCloseMessage="纠错修改尚未保存，确定丢弃并关闭？"
@@ -415,7 +418,23 @@ export default function EditQuestionModal({
         </div>
 
         {/* 选项与正确答案设定 */}
-        {qtype === "judge" ? (
+        {qtype === "essay" ? (
+          <div>
+            <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1">
+              参考答案 <span className="font-normal text-gray-400">（核对自查用，可留空由 AI 补全）</span>
+            </label>
+            <Textarea
+              rows={4}
+              value={answer}
+              onChange={(e) => {
+                setAnswerTouched(true);
+                setAnswer(e.target.value);
+              }}
+              placeholder="简答/主观题的参考答案或评分要点…"
+              className="text-xs"
+            />
+          </div>
+        ) : qtype === "judge" ? (
           <div>
             <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1.5">
               正确答案设定 <span className="text-red-500">*</span>（点击选择）
@@ -568,12 +587,15 @@ export default function EditQuestionModal({
             id="recalibrate-checkbox"
             checked={recalibrate}
             onChange={(e) => setRecalibrate(e.target.checked)}
-            className="mt-0.5 rounded text-brand-600 focus:ring-brand-500"
+            disabled={qtype === "essay"}
+            className="mt-0.5 rounded text-brand-600 focus:ring-brand-500 disabled:opacity-50"
           />
           <label htmlFor="recalibrate-checkbox" className="text-[11px] text-gray-600 dark:text-gray-300 cursor-pointer">
             <strong className="font-semibold text-gray-800 dark:text-gray-200">自动根据新答案重新判定作答</strong>
             <p className="mt-0.5 text-gray-500 dark:text-gray-400">
-              勾选后，若您此前的作答符合修正后的新答案，系统将即时纠偏为「回答正确」并移出错题池（存疑作答仍保留待重答）。
+              {qtype === "essay"
+                ? "主观题为参考答案自查，修改参考答案不会重判历史作答。"
+                : "勾选后，若您此前的作答符合修正后的新答案，系统将即时纠偏为「回答正确」并移出错题库（存疑作答仍保留待重答）。"}
             </p>
           </label>
         </div>

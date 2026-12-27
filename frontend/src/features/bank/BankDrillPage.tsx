@@ -6,7 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import MarkdownIt from "markdown-it";
 import renderMathInElement from "katex/contrib/auto-render";
 import { api } from "../../lib/api";
-import { Badge, Button, ErrorText, Input, Select, Spinner, Toast } from "../../components/ui";
+import { Badge, Button, ErrorText, Input, Modal, Select, Spinner, Toast } from "../../components/ui";
 import { FontSizeControl } from "../../components/FontSizeControl";
 import { useFontSize } from "../../lib/fontSize";
 import BankQuestionCard from "./BankQuestionCard";
@@ -21,6 +21,7 @@ import BankExamView from "./BankExamView";
 import BankAiFillModal from "./BankAiFillModal";
 import BankPrintView from "./BankPrintView";
 import BankQuestionImages from "./BankQuestionImages";
+import { ChapterSelect } from "./BankListPage";
 import {
   clearExamDraft,
   loadExamDraft,
@@ -59,7 +60,7 @@ const KATEX_DELIMITERS = [
 ];
 
 const SIZES = [10, 20, 50];
-const TYPE_LABEL: Record<string, string> = { single: "单选", multi: "多选", judge: "判断" };
+const TYPE_LABEL: Record<string, string> = { single: "单选", multi: "多选", judge: "判断", essay: "简答" };
 
 function roundModeLabel(mode: BankRoundMode): string {
   if (mode === "wrong") return "📕 错题重刷";
@@ -68,6 +69,7 @@ function roundModeLabel(mode: BankRoundMode): string {
   if (mode === "speed") return "⚡ 速刷模式";
   if (mode === "recite") return "📖 背题模式";
   if (mode === "exam") return "📝 模考模式";
+  if (mode === "essay") return "✍️ 主观题";
   return "🎯 做题模式";
 }
 
@@ -140,9 +142,24 @@ export default function BankDrillPage() {
 
   const { data: banks, isLoading, error: loadError } = useQuery({
     queryKey: ["banks"],
-    queryFn: api.banks.list,
+    queryFn: () => api.banks.list(),
   });
   const bank = banks?.find((b) => b.id === bankId);
+  const { data: chapterOptions } = useQuery({
+    queryKey: ["bank-chapter-options"],
+    queryFn: api.banks.chapterOptions,
+    staleTime: 30_000,
+  });
+  const [bindOpen, setBindOpen] = useState(false);
+  const bindChapter = useMutation({
+    mutationFn: (documentId: string) => api.banks.update(bankId!, { document_id: documentId }),
+    onSuccess: (updated) => {
+      setBindOpen(false);
+      qc.invalidateQueries({ queryKey: ["banks"] });
+      setToastMsg(updated.document_id ? "已挂靠到章节" : "已解除章节挂靠");
+    },
+    onError: (e) => setToastMsg(`❌ ${(e as Error).message}`),
+  });
 
   // 存档恢复：答完的轮（小结态）直接回看；未答完的不自动跳，经模式选择页「继续上次」恢复
   const [draft, setDraft] = useState<DrillDraft | null>(() => loadDraft(bankId!));
@@ -641,6 +658,7 @@ export default function BankDrillPage() {
                 onAiExplained={(text) => handleAiExplained(q.id, text)}
                 onQuestionUpdated={handleQuestionUpdated}
                 onMarked={handleMarked}
+                onRegraded={(qId, r) => setResults((prev) => ({ ...prev, [qId]: r }))}
               />
             ))}
           </div>
@@ -867,7 +885,29 @@ export default function BankDrillPage() {
         </div>
       </div>
       <h1 className="mt-1 text-2xl font-bold text-gray-900 dark:text-gray-100">🎯 {bank.name}</h1>
-      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">来源：{bank.source_file}</p>
+      <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+        <span>来源：{bank.source_file}</span>
+        {bank.document_id ? (
+          <span className="inline-flex items-center gap-1 rounded-full border border-brand-200 bg-brand-50 px-2 py-0.5 text-brand-700 dark:border-brand-800 dark:bg-brand-950/40 dark:text-brand-300">
+            📖 {bank.course_title} / {bank.chapter_label || bank.document_title}
+            <button
+              type="button"
+              onClick={() => setBindOpen(true)}
+              className="ml-1 text-[11px] underline hover:text-brand-500"
+            >
+              更换
+            </button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setBindOpen(true)}
+            className="inline-flex items-center gap-1 rounded-full border border-gray-200 bg-white px-2 py-0.5 text-gray-500 hover:border-brand-400 hover:text-brand-600 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-400"
+          >
+            📖 未挂靠章节 · 点击挂靠
+          </button>
+        )}
+      </p>
 
       {/* 题库扩展操作：AI 补答案 / 导出 JSON / 打印存 PDF */}
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -1208,6 +1248,34 @@ export default function BankDrillPage() {
                 </div>
               </div>
 
+              {/* 简答 / 主观题（参考答案自查） */}
+              {(s.by_type?.essay?.total ?? 0) > 0 && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/30 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/10">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+                          ✍️ 简答题
+                        </h2>
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300">
+                          参考答案自查 · 自评落库
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                        共 {s.by_type.essay.total} 道简答/主观题（含原「不确定」题）：先自己作答，再对照参考答案点「我答对了 / 我答错了」，自评结果计入统计与错题池。
+                      </p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      disabled={start.isPending}
+                      onClick={() => start.mutate({ mode: "essay" })}
+                    >
+                      {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始刷简答题
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               {/* 模考模式 */}
               <div className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/10">
                 <div className="flex flex-wrap items-start gap-3">
@@ -1337,6 +1405,27 @@ export default function BankDrillPage() {
         bank={bank}
         onClose={() => setPromptOpen(false)}
       />
+      <Modal
+        open={bindOpen}
+        onClose={() => setBindOpen(false)}
+        title={`📖 挂靠章节 · ${bank.name}`}
+        width="max-w-md"
+      >
+        <p className="mb-3 text-xs text-gray-500 dark:text-gray-400">
+          挂靠后，该题库会在对应课程的章节详情与阅读页出现「章节刷题」入口；选择「不挂靠」则恢复为独立题库。
+        </p>
+        <ChapterSelect
+          options={chapterOptions ?? []}
+          value={bank.document_id ?? ""}
+          disabled={bindChapter.isPending}
+          onChange={(docId) => bindChapter.mutate(docId)}
+        />
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="secondary" onClick={() => setBindOpen(false)}>
+            取消
+          </Button>
+        </div>
+      </Modal>
       <AddQuestionModal
         open={addModalOpen}
         bankId={bank.id}
@@ -1387,6 +1476,7 @@ function WrongQuestionItem({
   initialAiExplain,
   onAiExplained,
   onQuestionUpdated,
+  onRegraded,
   bankId,
   shuffle,
   onMarked,
@@ -1396,12 +1486,15 @@ function WrongQuestionItem({
   initialAiExplain?: string;
   onAiExplained?: (text: string) => void;
   onQuestionUpdated?: (updatedQ: BankQuestion, updatedRes?: BankAttemptResult | null) => void;
+  onRegraded?: (qId: string, r: BankAttemptResult) => void;
   bankId: string;
   shuffle: boolean;
   onMarked?: (qId: string, updatedQ: BankQuestion) => void;
 }) {
+  const qc = useQueryClient();
   const [curQuestion, setCurQuestion] = useState(question);
   const [editModalOpen, setEditModalOpen] = useState(false);
+  const [selfGrading, setSelfGrading] = useState(false);
   useEffect(() => {
     setCurQuestion(question);
   }, [question]);
@@ -1455,8 +1548,23 @@ function WrongQuestionItem({
     // 优先使用实际作答字段 user_answer，兼容历史仅有 answer 的场景（判断题/单选等）
     const ans = result?.user_answer ?? result?.answer;
     if (!ans) return [];
+    if (curQuestion.qtype === "essay") return [ans];
     return ans.split(/[,、]/).map((x) => x.trim()).filter(Boolean);
-  }, [result]);
+  }, [result, curQuestion.qtype]);
+
+  // 主观题：核对参考答案后重新自评落库
+  async function regradeEssay(selfPassed: boolean) {
+    if (selfGrading || !result?.user_answer) return;
+    setSelfGrading(true);
+    try {
+      const r = await api.banks.attempt(curQuestion.id, [result.user_answer], false, undefined, selfPassed);
+      onRegraded?.(curQuestion.id, r);
+      qc.invalidateQueries({ queryKey: ["banks"] });
+      qc.invalidateQueries({ queryKey: ["bank-wrong", bankId] });
+    } finally {
+      setSelfGrading(false);
+    }
+  }
 
   const correctPicked = useMemo(() => {
     // 正确答案高亮取题目的标准答案字母串（answer 如 "A" 或 "A,C"）
@@ -1597,7 +1705,8 @@ function WrongQuestionItem({
         <div className="drill-result-banner mt-3 rounded-lg bg-gray-50 dark:bg-gray-800/60 p-2.5">
           <div className="flex items-center justify-between flex-wrap gap-2 text-red-700 dark:text-red-400 font-semibold">
             <span>
-              ✗ 你的作答：
+              {curQuestion.qtype === "essay" ? "✗ 自评：答错了" : "✗ 回答错误"}
+              ：
               {curQuestion.qtype === "judge"
                 ? // 判断题与 correct_answer 同口径显示文案（否则一边 B 一边「正确」）
                   result.user_answer === "A"
@@ -1605,11 +1714,40 @@ function WrongQuestionItem({
                   : result.user_answer === "B"
                   ? "错误"
                   : "未选"
+                : curQuestion.qtype === "essay"
+                ? result.user_answer || "（未作答）"
                 : result.user_answer
                 ? result.user_answer.replace(/,/g, "、")
                 : "未选"}{" "}
-              · 正确答案：{result.correct_answer}
+              · {curQuestion.qtype === "essay" ? "参考答案：" : "正确答案："}
+              {curQuestion.qtype === "essay" ? (
+                <span className="font-normal whitespace-pre-wrap text-gray-700 dark:text-gray-300">
+                  {result.correct_answer || "—"}
+                </span>
+              ) : (
+                result.correct_answer
+              )}
             </span>
+            {curQuestion.qtype === "essay" && (
+              <span className="inline-flex items-center gap-1.5 font-normal">
+                <Button
+                  variant="secondary"
+                  className="!py-0.5 !px-2 text-[11px]"
+                  disabled={selfGrading}
+                  onClick={() => void regradeEssay(true)}
+                >
+                  ✓ 我答对了
+                </Button>
+                <Button
+                  variant="secondary"
+                  className="!py-0.5 !px-2 text-[11px]"
+                  disabled={selfGrading}
+                  onClick={() => void regradeEssay(false)}
+                >
+                  ✗ 我答错了
+                </Button>
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setEditModalOpen(true)}

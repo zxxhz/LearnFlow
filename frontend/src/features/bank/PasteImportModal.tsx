@@ -33,6 +33,7 @@ const TYPE_NAME: Record<string, string> = {
   single: "单选题",
   multi: "多选题",
   judge: "判断题",
+  essay: "简答题",
 };
 
 export default function PasteImportModal({ open, onClose, onSuccess }: Props) {
@@ -204,7 +205,7 @@ export default function PasteImportModal({ open, onClose, onSuccess }: Props) {
                   </p>
 
                   {/* 选项 */}
-                  {q.qtype !== "judge" && q.options && q.options.length > 0 && (
+                  {q.qtype !== "judge" && q.qtype !== "essay" && q.options && q.options.length > 0 && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pl-2">
                       {q.options.map((opt, optIdx) => {
                         const letter = String.fromCharCode(65 + optIdx);
@@ -228,7 +229,8 @@ export default function PasteImportModal({ open, onClose, onSuccess }: Props) {
 
                   <div className="flex items-center gap-3 pt-1 border-t border-gray-100 dark:border-gray-800 text-[11px]">
                     <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
-                      答案：{q.qtype === "judge" ? (q.answer === "A" ? "正确" : "错误") : q.answer}
+                      {q.qtype === "essay" ? "参考答案：" : "答案："}
+                      {q.qtype === "judge" ? (q.answer === "A" ? "正确" : "错误") : q.answer}
                     </span>
                     {q.explanation && (
                       <span className="text-gray-500 dark:text-gray-400 truncate flex-1" title={q.explanation}>

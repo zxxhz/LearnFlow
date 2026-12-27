@@ -4,7 +4,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import { subscribeSSE } from "../../lib/sse";
-import type { ChapterProgress, ProgressSSEEvent } from "../../lib/types";
+import type { Bank, ChapterProgress, ProgressSSEEvent } from "../../lib/types";
 import { Badge, Button, ConfirmDialog, DropdownMenu, EmptyState, ErrorText, Input, Modal, Spinner } from "../../components/ui";
 import OutlineEditor from "./OutlineEditor";
 import CourseAskPanel from "./CourseAskPanel";
@@ -150,6 +150,12 @@ export default function CourseDetailPage() {
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [mindmapOpen, setMindmapOpen] = useState(false);
+  const { data: courseBanks } = useQuery({
+    queryKey: ["banks"],
+    queryFn: () => api.banks.list(),
+    enabled: !!courseId,
+  });
+  // 章节 → 挂靠题库（同一章节可能挂多个题库）
 
   const rename = useMutation({
     mutationFn: (title: string) => api.courses.rename(courseId!, title),
@@ -239,6 +245,13 @@ export default function CourseDetailPage() {
   const docs = liveDocs ?? course.documents;
   const doneCount = docs.filter((d) => d.status === "done").length;
   const firstDone = docs.find((d) => d.status === "done");
+  const banksByDoc = new Map<string, Bank[]>();
+  for (const b of courseBanks ?? []) {
+    if (!b.document_id) continue;
+    const list = banksByDoc.get(b.document_id) ?? [];
+    list.push(b);
+    banksByDoc.set(b.document_id, list);
+  }
 
   const retry = async (documentId: string) => {
     try {
@@ -445,6 +458,30 @@ export default function CourseDetailPage() {
                   <div className="flex shrink-0 items-center gap-2">
                     <Badge color={st.color}>{st.label}</Badge>
                     {d.source === "imported" && <Badge color="blue">导入·原文保留</Badge>}
+                    {(() => {
+                      const chapterBanks = banksByDoc.get(d.document_id) ?? [];
+                      if (chapterBanks.length === 0) return null;
+                      if (chapterBanks.length === 1) {
+                        const b = chapterBanks[0];
+                        return (
+                          <Link to={`/bank/${b.id}`} title={`章节刷题：${b.name}`}>
+                            <Button variant="secondary">📝 刷题 {b.question_count}</Button>
+                          </Link>
+                        );
+                      }
+                      return (
+                        <DropdownMenu
+                          label={`📝 刷题 (${chapterBanks.length}) ▾`}
+                          title="本章节挂靠的题库"
+                          triggerClassName="inline-flex items-center gap-1 rounded-lg border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:border-brand-400 hover:text-brand-600 dark:border-gray-600 dark:text-gray-300"
+                          items={chapterBanks.map((b) => ({
+                            label: `${b.name} · ${b.question_count} 题`,
+                            icon: "📝",
+                            onSelect: () => navigate(`/bank/${b.id}`),
+                          }))}
+                        />
+                      );
+                    })()}
                     {d.status === "done" && (
                       <Link to={`/read/${d.document_id}`}>
                         <Button>阅读</Button>

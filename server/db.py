@@ -414,6 +414,7 @@ class RelayDatabase:
                 source_file TEXT DEFAULT '',
                 question_count INTEGER DEFAULT 0,
                 ai_prompt TEXT DEFAULT '',
+                document_id TEXT DEFAULT '',
                 created_at TEXT,
                 updated_at TEXT,
                 raw_json TEXT
@@ -558,6 +559,12 @@ class RelayDatabase:
             if "knowledge_point_id" not in _bq_cols:
                 cursor.execute(
                     "ALTER TABLE bank_questions ADD COLUMN knowledge_point_id TEXT DEFAULT ''"
+                )
+
+            cursor.execute("PRAGMA table_info(question_banks)")
+            if "document_id" not in {row[1] for row in cursor.fetchall()}:
+                cursor.execute(
+                    "ALTER TABLE question_banks ADD COLUMN document_id TEXT DEFAULT ''"
                 )
 
             # v0.5.5 一次性数据修复：撤回历史误触重答流水（marker 门控，幂等）
@@ -854,13 +861,14 @@ class RelayDatabase:
                 raw_b["updated_at"] = effective_b_ts
                 cursor.execute(
                     """
-                    INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, created_at, updated_at, raw_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         source_file = excluded.source_file,
                         question_count = excluded.question_count,
                         ai_prompt = excluded.ai_prompt,
+                        document_id = excluded.document_id,
                         updated_at = excluded.updated_at,
                         raw_json = excluded.raw_json
                     """,
@@ -870,6 +878,7 @@ class RelayDatabase:
                         b.get("source_file", ""),
                         b.get("question_count", 0),
                         b.get("ai_prompt", ""),
+                        str(b.get("document_id") or "")[:32],
                         b.get("created_at", now_str),
                         effective_b_ts,
                         json.dumps(raw_b, ensure_ascii=False),
@@ -1013,11 +1022,21 @@ class RelayDatabase:
                     f"(SELECT id FROM documents WHERE course_id IN ({ph}))",
                     chunk,
                 )
+                # 章节删除（含课程整删）后解除题库挂靠，避免悬空引用
+                cursor.execute(
+                    f"UPDATE question_banks SET document_id = '' WHERE document_id IN "
+                    f"(SELECT id FROM documents WHERE course_id IN ({ph}))",
+                    chunk,
+                )
                 cursor.execute(f"DELETE FROM documents WHERE course_id IN ({ph})", chunk)
                 cursor.execute(f"DELETE FROM courses WHERE id IN ({ph})", chunk)
             for chunk in _tomb_chunks(d_tombs):
                 ph = ",".join("?" * len(chunk))
                 cursor.execute(f"DELETE FROM annotations WHERE document_id IN ({ph})", chunk)
+                cursor.execute(
+                    f"UPDATE question_banks SET document_id = '' WHERE document_id IN ({ph})",
+                    chunk,
+                )
                 cursor.execute(f"DELETE FROM documents WHERE id IN ({ph})", chunk)
             for chunk in _tomb_chunks(mm_tombs):
                 ph = ",".join("?" * len(chunk))
@@ -1385,7 +1404,7 @@ class RelayDatabase:
                 documents.append(d_dict)
 
             # banks（issue 20：回传云端版本号；raw_json 可能缺少 updated_at 列值）
-            cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
+            cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
             banks = []
             for r in cursor.fetchall():
                 if not r["raw_json"]:
@@ -1393,6 +1412,8 @@ class RelayDatabase:
                 b_dict = json.loads(r["raw_json"])
                 if not b_dict.get("updated_at") and r["updated_at"]:
                     b_dict["updated_at"] = r["updated_at"]
+                if "document_id" not in b_dict:
+                    b_dict["document_id"] = r["document_id"] or ""
                 banks.append(b_dict)
 
             # bank_questions
@@ -1796,14 +1817,82 @@ class RelayDatabase:
             }
         return out
 
-    def list_banks_sync(self) -> list[dict[str, Any]]:
+    def _chapter_info_map(self, conn: sqlite3.Connection, document_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """挂靠章节的展示信息：{document_id: {document_title, course_title, chapter_label}}。"""
+        ids = [str(x) for x in document_ids if x]
+        if not ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            ph = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"SELECT d.id AS document_id, d.title AS document_title, d.chapter_index AS chapter_index, "
+                f"c.title AS course_title FROM documents d JOIN courses c ON d.course_id = c.id "
+                f"WHERE d.id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[str(r["document_id"])] = {
+                    "document_title": r["document_title"] or "",
+                    "course_title": r["course_title"] or "",
+                    "chapter_label": f"第 {int(r['chapter_index'] or 0)} 章 · {r['document_title'] or ''}",
+                }
+        return out
+
+    def list_chapter_options_sync(self) -> list[dict[str, Any]]:
+        """可挂靠章节（Document → Course 联表，跳过 archived 课程），与桌面端同序。"""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id AS document_id, d.title AS document_title, d.chapter_index AS chapter_index,
+                       c.id AS course_id, c.title AS course_title
+                FROM documents d JOIN courses c ON d.course_id = c.id
+                WHERE COALESCE(c.status, '') != 'archived'
+                ORDER BY c.title, c.id, d.chapter_index, d.id
+                """
+            ).fetchall()
+            return [
+                {
+                    "document_id": r["document_id"],
+                    "document_title": r["document_title"] or "",
+                    "chapter_index": int(r["chapter_index"] or 0),
+                    "course_id": r["course_id"],
+                    "course_title": r["course_title"] or "",
+                }
+                for r in rows
+            ]
+
+    async def list_chapter_options(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_chapter_options_sync)
+
+    def list_banks_sync(self, document_id: Optional[str] = None) -> list[dict[str, Any]]:
+        doc_filter = (document_id or "").strip()
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, name, source_file, question_count, ai_prompt, created_at, updated_at
-                FROM question_banks ORDER BY created_at DESC
-            """)
+            if doc_filter:
+                cursor.execute(
+                    """
+                    SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at
+                    FROM question_banks WHERE document_id = ? ORDER BY created_at DESC
+                    """,
+                    (doc_filter,),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at
+                    FROM question_banks ORDER BY created_at DESC
+                    """
+                )
             rows = [dict(r) for r in cursor.fetchall()]
+            chapter_map = self._chapter_info_map(conn, [r.get("document_id") or "" for r in rows])
+        for r in rows:
+            r["document_id"] = str(r.get("document_id") or "")
+            info = chapter_map.get(r["document_id"], {})
+            r["document_title"] = info.get("document_title", "")
+            r["course_title"] = info.get("course_title", "")
+            r["chapter_label"] = info.get("chapter_label", "")
         stats_map = self._compute_bank_stats_sync([r["id"] for r in rows])
         for r in rows:
             r["stats"] = stats_map.get(r["id"]) or {
@@ -1822,8 +1911,8 @@ class RelayDatabase:
             }
         return rows
 
-    async def list_banks(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self.list_banks_sync)
+    async def list_banks(self, document_id: Optional[str] = None) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_banks_sync, document_id)
 
     def get_bank_sync(self, bank_id: str) -> Optional[dict[str, Any]]:
         with self._get_connection() as conn:
@@ -1833,6 +1922,11 @@ class RelayDatabase:
             if not row:
                 return None
             d = dict(row)
+            d["document_id"] = str(d.get("document_id") or "")
+            info = self._chapter_info_map(conn, [d["document_id"]]).get(d["document_id"], {})
+            d["document_title"] = info.get("document_title", "")
+            d["course_title"] = info.get("course_title", "")
+            d["chapter_label"] = info.get("chapter_label", "")
         stats_map = self._compute_bank_stats_sync([bank_id])
         d["stats"] = stats_map.get(bank_id) or {
             "question_count": 0,
@@ -2311,7 +2405,7 @@ class RelayDatabase:
         def _dedup_key(q: dict) -> tuple:
             norm_title = " ".join((q.get("title") or "").split())
             norm_opts = ()
-            if q.get("qtype") != "judge" and q.get("options"):
+            if q.get("qtype") not in ("judge", "essay") and q.get("options"):
                 norm_opts = tuple(" ".join(str(o).split()) for o in q["options"] if str(o).strip())
             return (q.get("qtype"), norm_title, norm_opts, " ".join((q.get("answer") or "").split()))
 
@@ -2320,6 +2414,8 @@ class RelayDatabase:
                 q for q in all_questions
                 if latest.get(q["id"]) and (latest[q["id"]][0] == 0 or latest[q["id"]][1] == 1)
             ]
+        elif mode == "essay":
+            candidates = [q for q in all_questions if q.get("qtype") == "essay"]
         elif mode == "today_wrong":
             # 今日错题：最近一次未撤回作答发生在本地今天且失败 / 存疑（与桌面端口径一致）
             today_local = datetime.now().astimezone().date()
@@ -2398,6 +2494,7 @@ class RelayDatabase:
         passed: Optional[bool] = None,
         created_at: Optional[str] = None,
         force_local_result: bool = False,
+        self_passed: Optional[bool] = None,
     ) -> dict[str, Any]:
         """云端服务端独立判题与作答落库（issue 07：可携带统一 attempt_id / 本地权威结果）。"""
         # 先轻量定位 bank_id 以取锁（v0.5.8 体检 P2）：云端 bank 写路径此前无锁
@@ -2416,6 +2513,7 @@ class RelayDatabase:
                 passed=passed,
                 created_at=created_at,
                 force_local_result=force_local_result,
+                self_passed=self_passed,
             )
 
     def _submit_attempt_locked(
@@ -2427,6 +2525,7 @@ class RelayDatabase:
         passed: Optional[bool] = None,
         created_at: Optional[str] = None,
         force_local_result: bool = False,
+        self_passed: Optional[bool] = None,
     ) -> dict[str, Any]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -2483,6 +2582,75 @@ class RelayDatabase:
                         "deduplicated": True,
                     }
 
+            if qtype == "essay":
+                # 主观题：学员先看参考答案核对，再自评 pass/fail。
+                # self_passed（或云端备份的 force_local_result/passed）为 None 时仅返回参考答案不落库。
+                user_text = "\n".join(str(x) for x in content if x is not None).strip()
+                if not user_text:
+                    conn.rollback()
+                    raise ValueError("请填写你的作答后再提交")
+                if self_passed is None and not (force_local_result and passed is not None):
+                    conn.rollback()
+                    return {
+                        "attempt_id": (attempt_id or "").strip(),
+                        "passed": False,
+                        "is_doubtful": is_doubtful,
+                        "user_answer": user_text,
+                        "answer": answer,
+                        "correct_answer": format_correct_answer(qtype, answer),
+                        "answer_raw": q.get("answer_raw") or answer,
+                        "explanation": q.get("explanation") or "",
+                        "ai_explanation": q.get("ai_explanation") or "",
+                        "created_at": "",
+                        "grade_pending": True,
+                    }
+                if force_local_result and passed is not None:
+                    judged_passed = bool(passed)
+                else:
+                    judged_passed = bool(self_passed)
+                now_str = _now_iso()
+                created_ts = created_at or now_str
+                attempt_dict = {
+                    "id": aid,
+                    "bank_id": q["bank_id"],
+                    "question_id": q["id"],
+                    "content": user_text,
+                    "passed": judged_passed,
+                    "is_doubtful": is_doubtful,
+                    "is_revoked": False,
+                    "created_at": created_ts,
+                    "updated_at": now_str,
+                    "user_id": "local",
+                }
+                cursor.execute(
+                    """
+                    INSERT INTO bank_attempts (id, bank_id, question_id, user_answer, is_correct, is_doubtful, is_revoked, created_at, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        aid,
+                        q["bank_id"],
+                        q["id"],
+                        user_text,
+                        1 if judged_passed else 0,
+                        1 if is_doubtful else 0,
+                        created_ts,
+                        json.dumps(attempt_dict, ensure_ascii=False),
+                    ),
+                )
+                conn.commit()
+                return {
+                    "attempt_id": aid,
+                    "passed": judged_passed,
+                    "is_doubtful": is_doubtful,
+                    "user_answer": user_text,
+                    "answer": answer,
+                    "correct_answer": format_correct_answer(qtype, answer),
+                    "answer_raw": q.get("answer_raw") or answer,
+                    "explanation": q.get("explanation") or "",
+                    "ai_explanation": q.get("ai_explanation") or "",
+                    "created_at": created_ts,
+                }
             if force_local_result and passed is not None:
                 judged_passed = bool(passed)
             else:
@@ -2544,6 +2712,7 @@ class RelayDatabase:
         passed: Optional[bool] = None,
         created_at: Optional[str] = None,
         force_local_result: bool = False,
+        self_passed: Optional[bool] = None,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self.submit_bank_attempt_sync,
@@ -2554,6 +2723,7 @@ class RelayDatabase:
             passed,
             created_at,
             force_local_result,
+            self_passed,
         )
 
     def revoke_bank_attempt_sync(self, attempt_id: str) -> dict[str, Any]:
@@ -2707,7 +2877,7 @@ class RelayDatabase:
             )
 
             recalibrated_attempt = None
-            if content_changed:
+            if content_changed and q.get("qtype") != "essay":
                 # 全量重判该题全部作答（v0.5.8 体检 P2）：只重判最新一条会让
                 # 云端 accuracy（全量聚合）与题目当前答案口径脱钩（桌面端
                 # v0.5.3 已改全量重判，云端独立刷题路径此刻对齐）
@@ -2829,6 +2999,7 @@ class RelayDatabase:
         name: Optional[str] = None,
         ai_prompt: Optional[str] = None,
         question_count: Optional[int] = None,
+        document_id: Optional[str] = None,
     ) -> bool:
         """更新题库名称/提示词/题量等元数据并刷新版本号（issue 20）。
 
@@ -2866,17 +3037,21 @@ class RelayDatabase:
                 changes["ai_prompt"] = str(ai_prompt)
             if question_count is not None:
                 changes["question_count"] = int(question_count)
+            if document_id is not None:
+                changes["document_id"] = str(document_id).strip()[:32]
             raw_d.update(changes)
             raw_d["updated_at"] = now_str
             new_name_val = changes.get("name", row["name"])
             new_prompt_val = changes.get("ai_prompt", row["ai_prompt"] or "")
             new_count_val = changes.get("question_count", row["question_count"] or 0)
+            new_doc_val = changes.get("document_id", row["document_id"] or "")
             cursor.execute(
-                "UPDATE question_banks SET name = ?, ai_prompt = ?, question_count = ?, raw_json = ?, updated_at = ? WHERE id = ?",
+                "UPDATE question_banks SET name = ?, ai_prompt = ?, question_count = ?, document_id = ?, raw_json = ?, updated_at = ? WHERE id = ?",
                 (
                     new_name_val,
                     new_prompt_val,
                     new_count_val,
+                    new_doc_val,
                     json.dumps(raw_d, ensure_ascii=False),
                     now_str,
                     bank_id,
@@ -2891,9 +3066,15 @@ class RelayDatabase:
         name: Optional[str] = None,
         ai_prompt: Optional[str] = None,
         question_count: Optional[int] = None,
+        document_id: Optional[str] = None,
     ) -> bool:
         return await asyncio.to_thread(
-            self.update_bank_metadata_sync, bank_id, name, ai_prompt, question_count
+            self.update_bank_metadata_sync,
+            bank_id,
+            name,
+            ai_prompt,
+            question_count,
+            document_id,
         )
 
     def update_bank_prompt_sync(self, bank_id: str, ai_prompt: str) -> bool:

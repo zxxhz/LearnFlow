@@ -172,10 +172,23 @@ function PrintQuestion({ index, q }: { index: number; q: BankExportQuestion }) {
 
       <div className="mt-2 border-t border-dashed border-gray-400 pt-1.5 text-[12px]">
         <div className="font-semibold text-gray-900">
-          ✅ 正确答案：{answerLabel}
-          {q.answer && q.answer_raw && q.qtype !== "judge" ? (
-            <span className="ml-2 font-normal text-gray-600">（选项 {q.answer.replace(/,/g, "、")}）</span>
-          ) : null}
+          {q.qtype === "essay" ? "✅ 参考答案：" : "✅ 正确答案："}
+          {q.qtype === "essay" ? (
+            answerLabel && answerLabel !== "—" ? (
+              <div className="mt-0.5 whitespace-pre-wrap font-normal">
+                <MarkdownLite text={answerLabel} className="msg-md" />
+              </div>
+            ) : (
+              <span className="font-normal text-gray-500">（暂无参考答案）</span>
+            )
+          ) : (
+            <>
+              {answerLabel}
+              {q.answer && q.answer_raw && q.qtype !== "judge" ? (
+                <span className="ml-2 font-normal text-gray-600">（选项 {q.answer.replace(/,/g, "、")}）</span>
+              ) : null}
+            </>
+          )}
         </div>
         <div className="mt-1 text-gray-900">
           <span className="font-semibold">📖 解析：</span>

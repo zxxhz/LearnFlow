@@ -12,6 +12,7 @@ from app.models.base import Base, CreatedAt, UUIDPk, UserIdMixin, utcnow_iso
 QUESTION_SINGLE = "single"  # 单选
 QUESTION_MULTI = "multi"  # 多选
 QUESTION_JUDGE = "judge"  # 判断
+QUESTION_ESSAY = "essay"  # 简答/主观/不确定（参考答案自查，无选项）
 
 # 判断题复用字母作答：A=正确 / B=错误（对齐原刷题应用 JUDGE_KEY_MAP）
 JUDGE_OPTIONS = [("A", "正确"), ("B", "错误")]
@@ -24,7 +25,10 @@ class QuestionBank(UUIDPk, UserIdMixin, CreatedAt, Base):
     source_file: Mapped[str] = mapped_column(String(300), default="")
     question_count: Mapped[int] = mapped_column(Integer, default=0)
     ai_prompt: Mapped[str] = mapped_column(Text, default="")
-    # 题库元数据版本号（issue 20）：名称/题量/提示词变更必须刷新，同步新者胜比较
+    # 挂靠章节（普通字符串列，不建外键避免课程/章节删除与跨端同步 FK 冲突）：
+    # 非空 = 该题库属于某章节，课程详情/阅读页可直达「章节刷题」；空串 = 独立题库。
+    document_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    # 题库元数据版本号（issue 20）：名称/题量/提示词/挂靠章节变更必须刷新，同步新者胜比较
     # 与云端回传版本使用；空串视为最旧（存量行由 core/db.py 迁移回填）。
     updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso)
 
@@ -38,12 +42,13 @@ class BankQuestion(UUIDPk, UserIdMixin, CreatedAt, Base):
     seq: Mapped[int] = mapped_column(Integer)  # 题库内序号（1 起，稳定排序）
     qtype: Mapped[str] = mapped_column(String(10))
     title: Mapped[str] = mapped_column(Text)
-    # JSON 数组：选项文本按列位存 8 元素（含空串，字母=下标）；判断题为 "[]"
+    # JSON 数组：选项文本按列位存 8 元素（含空串，字母=下标）；判断题/主观题为 "[]"
     options: Mapped[str] = mapped_column(Text, default="[]")
-    # single: "A"；multi: 排序字母串 "A,C"；judge: "A"=正确 / "B"=错误
-    answer: Mapped[str] = mapped_column(String(20), default="")
-    # 展示用原文（"B,C,D" / "正确"）
-    answer_raw: Mapped[str] = mapped_column(String(60), default="")
+    # single: "A"；multi: 排序字母串 "A,C"；judge: "A"=正确 / "B"=错误；
+    # essay: 参考答案原文（可能较长，SQLite 动态类型不截断；新库用 Text）
+    answer: Mapped[str] = mapped_column(Text, default="")
+    # 展示用原文（"B,C,D" / "正确" / 主观题参考答案）
+    answer_raw: Mapped[str] = mapped_column(Text, default="")
     difficulty: Mapped[str] = mapped_column(String(20), default="")
     explanation: Mapped[str] = mapped_column(Text, default="")
     ai_explanation: Mapped[str] = mapped_column(Text, default="")
@@ -68,7 +73,8 @@ class BankAttempt(UUIDPk, UserIdMixin, CreatedAt, Base):
     question_id: Mapped[str] = mapped_column(
         String(32), ForeignKey("bank_questions.id"), index=True
     )
-    content: Mapped[str] = mapped_column(String(40), default="")  # 提交字母，多选 "A,C"
+    # 选择题为提交字母（多选 "A,C"）；主观题为学员作答原文（可能较长）
+    content: Mapped[str] = mapped_column(Text, default="")
     passed: Mapped[bool] = mapped_column(Boolean, default=False)
     is_doubtful: Mapped[bool] = mapped_column(Boolean, default=False)
     # 软撤回（误触撤回）：置 True 后统计口径整体排除。不物理删除：同步链路是

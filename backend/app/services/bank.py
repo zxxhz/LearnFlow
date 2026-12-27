@@ -22,6 +22,7 @@ from app.core.config import settings
 from app.models.base import utcnow_iso
 from app.models.bank import (
     JUDGE_OPTIONS,
+    QUESTION_ESSAY,
     QUESTION_JUDGE,
     QUESTION_MULTI,
     QUESTION_SINGLE,
@@ -64,6 +65,10 @@ TYPE_MAP = {
     "多选": QUESTION_MULTI,
     "判断题": QUESTION_JUDGE,
     "判断": QUESTION_JUDGE,
+    "简答题": QUESTION_ESSAY,
+    "简答": QUESTION_ESSAY,
+    "主观题": QUESTION_ESSAY,
+    "不确定": QUESTION_ESSAY,
 }
 
 _QTYPE_SYNONYMS = {
@@ -86,6 +91,15 @@ _QTYPE_SYNONYMS = {
     "boolean": QUESTION_JUDGE,
     "判断": QUESTION_JUDGE,
     "判断题": QUESTION_JUDGE,
+    "essay": QUESTION_ESSAY,
+    "short_answer": QUESTION_ESSAY,
+    "short-answer": QUESTION_ESSAY,
+    "subjective": QUESTION_ESSAY,
+    "concept": QUESTION_ESSAY,
+    "简答": QUESTION_ESSAY,
+    "简答题": QUESTION_ESSAY,
+    "主观题": QUESTION_ESSAY,
+    "不确定": QUESTION_ESSAY,
 }
 
 _JUDGE_TRUE = {"正确", "对", "√", "是", "A", "a", "T", "TRUE", "true"}
@@ -207,20 +221,39 @@ def _iter_rows(data: bytes, filename: str):
         raise BankParseError("不支持的题库文件格式，请使用 .xls/.xlsx/.csv/.json/.md/.txt/.pdf")
 
 
-def normalize_answer(qtype: str, raw: str, excel_row: int) -> str:
-    """答案归一化：single/judge → 单字母；multi → 排序去重大写字母串。
+def normalize_answer(
+    qtype: str, raw: str, excel_row: int, *, allow_empty: bool = False
+) -> str:
+    """答案归一化：single/judge → 单字母；multi → 排序去重大写字母串；essay → 原文。
 
-    兼容中文题库常见的全角逗号「，」、顿号「、」与尾点「A.」写法。
+    兼容中文题库常见的全角逗号「，」、顿号「、」与尾点「A.」写法，以及多选连写 "ABCD"。
+    allow_empty=True（题库 JSON 允许缺答案先入库，后续 AI 补全）时空答案返回空串。
     """
     raw = (raw or "").replace("，", ",").replace("、", ",").replace("．", ".")
+    if qtype == QUESTION_ESSAY:
+        if not raw.strip():
+            if allow_empty:
+                return ""
+            raise BankParseError(f"第 {excel_row} 行答案为空")
+        return raw.strip()
     if qtype == QUESTION_JUDGE:
         if raw.strip() in _JUDGE_TRUE:
             return JUDGE_OPTIONS[0][0]
         if raw.strip() in _JUDGE_FALSE:
             return JUDGE_OPTIONS[1][0]
+        if not raw.strip() and allow_empty:
+            return ""
         raise BankParseError(f"第 {excel_row} 行判断题答案无法识别：{raw!r}")
-    letters = sorted({x.strip().rstrip(".").upper() for x in raw.split(",") if x.strip()})
+    # 连写多选答案（如 "ABCD" / "AC"）拆成单字母；单字母保持不变
+    compact = re.sub(r"[\s,.;；/]+", "", raw.strip())
+    if re.fullmatch(r"[A-Ha-h]{2,8}", compact or ""):
+        letters_raw = list(compact.upper())
+    else:
+        letters_raw = [x.strip().rstrip(".").upper() for x in raw.split(",") if x.strip()]
+    letters = sorted(set(letters_raw))
     if not letters:
+        if allow_empty:
+            return ""
         raise BankParseError(f"第 {excel_row} 行答案为空")
     for ch in letters:
         if not ("A" <= ch <= "H"):
@@ -273,11 +306,11 @@ def _build_question(
         answer = ""
     else:
         try:
-            answer = normalize_answer(qtype, raw_answer, row)
+            answer = normalize_answer(qtype, raw_answer, row, allow_empty=True)
         except BankParseError as e:
             return None, str(e)
 
-    if qtype == QUESTION_JUDGE:
+    if qtype in (QUESTION_JUDGE, QUESTION_ESSAY):
         opts: list[str] = []
     else:
         raw_opts = [_clean(o) for o in (options or [])][:8]
@@ -286,6 +319,8 @@ def _build_question(
         answer_raw = ""
     elif qtype == QUESTION_JUDGE:
         answer_raw = "正确" if answer == "A" else "错误"
+    elif qtype == QUESTION_ESSAY:
+        answer_raw = answer
     else:
         answer_raw = answer.replace(",", "、")
     return {
@@ -444,7 +479,236 @@ def _parse_csv_bank(data: bytes, filename: str) -> tuple[list[dict], list[dict],
     return questions, skipped, None
 
 
-# ---------------- JSON（数组 / {name, questions}） ----------------
+# ---------------- JSON（数组 / {name, questions} / 多题库备份 JSON） ----------------
+
+_BACKUP_CATEGORY_ORDER = ("单选", "多选", "判断", "填空", "简答", "不确定")
+
+
+def _backup_content_text(parts: object) -> str:
+    """拼接备份 format 的 content 数组（text / break 片段），无则空串。"""
+    if isinstance(parts, str):
+        return _clean(parts)
+    if not isinstance(parts, list):
+        return ""
+    out: list[str] = []
+    for piece in parts:
+        if isinstance(piece, dict):
+            if piece.get("type") == "break":
+                out.append("\n")
+            else:
+                out.append(str(piece.get("text") or ""))
+        elif piece is not None:
+            out.append(str(piece))
+    return "".join(out).strip()
+
+
+def _backup_options_slots(raw: object) -> list[str] | None:
+    """备份 JSON 的 options（[{letter,text,content}] 或字符串数组）→ 8 列位选项数组。
+
+    返回 None 表示该题没有可用选项（供调用方决定是否从题干内嵌 A/B/C/D 再提取）。
+    """
+    if not isinstance(raw, list) or not raw:
+        return None
+    slots = [""] * 8
+    used: set[int] = set()
+    for item in raw:
+        if isinstance(item, dict):
+            letter = str(item.get("letter") or "").strip().upper()
+            text = _clean(item.get("text")) or _backup_content_text(item.get("content"))
+        else:
+            letter = ""
+            text = _clean(item)
+        if not text:
+            continue
+        idx: int | None = None
+        if len(letter) == 1 and "A" <= letter <= "H":
+            cand = ord(letter) - 65
+            if 0 <= cand < 8 and cand not in used:
+                idx = cand
+        if idx is None:
+            idx = next((i for i in range(8) if i not in used), None)
+        if idx is None:
+            break
+        used.add(idx)
+        slots[idx] = text
+    if not any(slots):
+        return None
+    return slots
+
+
+_INLINE_OPTION_LINE_RE = re.compile(r"^\s*([A-H])\s*[.．、:：)）]\s*(.*?)\s*$")
+
+
+def _extract_inline_options(stem: str) -> tuple[str, list[str] | None]:
+    """题干里内嵌「A. xxx / B. yyy」选项行时拆出（A 起连续且至少两项才拆）。"""
+    lines = stem.splitlines()
+    found: dict[str, str] = {}
+    kept: list[str] = []
+    for line in lines:
+        m = _INLINE_OPTION_LINE_RE.match(line)
+        if m and m.group(1) not in found:
+            found[m.group(1)] = m.group(2).strip()
+        else:
+            kept.append(line)
+    if "A" not in found or len(found) < 2:
+        return stem, None
+    expected = set("ABCDEFGH"[: len(found)])
+    if not set(found).issubset(expected):
+        return stem, None
+    slots = [""] * 8
+    for letter, text in found.items():
+        slots[ord(letter) - 65] = text
+    return "\n".join(kept).strip(), slots
+
+
+def _normalize_backup_answer_for_essay(raw: str) -> str:
+    """主观题答案保留原文（不折行、不做字母抽取）；空串允许（后续 AI 补全）。"""
+    return _clean(raw)
+
+
+def _parse_backup_question(
+    item: object,
+    *,
+    category: str,
+    row: int,
+) -> tuple[dict | None, str | None]:
+    """解析题库备份 JSON 的单题（按所属分组给默认题型）。
+
+    备份里个别「多选」题可能既无选项也无答案（只录了题干/解析），这类题无法作为
+    客观选择题判分，降级为主观题（参考答案自查）保留下来，不丢题。
+    """
+    if not isinstance(item, dict):
+        return None, "题目条目必须为 JSON 对象"
+    qtype = _resolve_qtype(category)
+    if qtype is None:
+        qtype = _resolve_qtype(_clean(item.get("qtype") or item.get("type")))
+    if qtype is None:
+        qtype = QUESTION_ESSAY
+    stem = _clean(item.get("stem"))
+    if not stem:
+        stem = _backup_content_text(item.get("stemContent"))
+    if not stem:
+        return None, "题干为空"
+    explanation = item.get("explanation")
+    if explanation is None:
+        explanation = item.get("analysis") or ""
+    raw_answer = _clean(item.get("correctAnswer"))
+    if not raw_answer:
+        raw_answer = _backup_content_text(item.get("correctAnswerContent"))
+    if qtype == QUESTION_JUDGE:
+        # 备份里判断题答案写作「对/错/正确/错误」，normalize_answer 兼容
+        options_slots: list[str] | None = None
+    elif qtype == QUESTION_ESSAY:
+        options_slots = None
+    else:
+        options_slots = _backup_options_slots(item.get("options"))
+        if options_slots is None:
+            stem, options_slots = _extract_inline_options(stem)
+        if options_slots is None:
+            # 备份中无选项的选择题：无法自动判分 → 降级为主观题保留
+            qtype = QUESTION_ESSAY
+    if qtype == QUESTION_ESSAY:
+        answer_text = _normalize_backup_answer_for_essay(raw_answer)
+        clean_options: list[str] = []
+        clean_answer = answer_text
+        clean_answer_raw = answer_text
+    else:
+        q, reason = _build_question(
+            row=row,
+            qtype_raw=category if _resolve_qtype(category) == qtype else qtype,
+            title=stem,
+            options=options_slots,
+            answer_input=raw_answer,
+            explanation=_clean(explanation),
+            difficulty=item.get("difficulty"),
+            default_difficulty="普通",
+            images=item.get("images"),
+        )
+        if reason:
+            return None, reason
+        assert q is not None
+        q["seq"] = 0
+        return q, None
+    return {
+        "qtype": QUESTION_ESSAY,
+        "title": stem,
+        "options": clean_options,
+        "answer": clean_answer,
+        "answer_raw": clean_answer_raw,
+        "difficulty": _clean(item.get("difficulty")) or "普通",
+        "explanation": _clean(explanation),
+        "images": [],
+        "seq": 0,
+    }, None
+
+
+def _parse_backup_bank(bank_obj: dict, idx: int, filename: str) -> dict | None:
+    results = bank_obj.get("results")
+    if not isinstance(results, dict):
+        return None
+    key = _clean(bank_obj.get("id")) or _clean(bank_obj.get("name")) or f"bank-{idx}"
+    base_name = filename.rsplit(".", 1)[0] if "." in filename else filename
+    name = _clean(bank_obj.get("name")) or f"{base_name} #{idx}"
+    type_order = bank_obj.get("typeOrder")
+    categories: list[str] = []
+    if isinstance(type_order, list):
+        categories.extend(str(x) for x in type_order if str(x) in results)
+    for cat in _BACKUP_CATEGORY_ORDER:
+        if cat in results and cat not in categories:
+            categories.append(cat)
+    for cat in results:
+        if cat not in categories:
+            categories.append(str(cat))
+    questions: list[dict] = []
+    skipped: list[dict] = []
+    row_no = 0
+    for cat in categories:
+        arr = results.get(cat)
+        if not isinstance(arr, list):
+            continue
+        for item in arr:
+            row_no += 1
+            q, reason = _parse_backup_question(item, category=cat, row=row_no)
+            if reason:
+                skipped.append({"row": row_no, "reason": f"{cat}：{reason}"})
+                continue
+            assert q is not None
+            q["seq"] = len(questions) + 1
+            questions.append(q)
+    if not questions:
+        return None
+    return {
+        "key": key,
+        "name": name,
+        "questions": questions,
+        "skipped": skipped,
+        "is_backup": True,
+    }
+
+
+def _looks_like_backup_json(obj: object) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if isinstance(obj.get("banks"), list) and (
+        "schemaVersion" in obj or "exportedAt" in obj or "activeBankId" in obj
+    ):
+        return True
+    return isinstance(obj.get("results"), dict)
+
+
+def _parse_backup_bundles(obj: dict, filename: str) -> list[dict]:
+    raw_banks = obj.get("banks")
+    banks = raw_banks if isinstance(raw_banks, list) else [obj]
+    bundles: list[dict] = []
+    for idx, bank_obj in enumerate(banks, start=1):
+        if not isinstance(bank_obj, dict):
+            continue
+        bundle = _parse_backup_bank(bank_obj, idx, filename)
+        if bundle is not None:
+            bundles.append(bundle)
+    if not bundles:
+        raise BankParseError("备份 JSON 中没有可导入的题目（所有题库为空或格式不符）")
+    return bundles
 
 
 def _parse_json_bank(data: bytes, filename: str) -> tuple[list[dict], list[dict], str | None]:
@@ -453,6 +717,12 @@ def _parse_json_bank(data: bytes, filename: str) -> tuple[list[dict], list[dict]
         obj = json.loads(text)
     except Exception as e:  # noqa: BLE001
         raise BankParseError(f"JSON 文件无法解析（{e}）") from e
+
+    # 备份格式（多题库 results 分组）兼容：返回首个非空题库（用于替换/追加等单库接口）
+    if _looks_like_backup_json(obj):
+        bundles = _parse_backup_bundles(obj, filename)
+        first = bundles[0]
+        return first["questions"], first["skipped"], first["name"]
 
     name_override: str | None = None
     if isinstance(obj, dict):
@@ -784,15 +1054,8 @@ def _no_questions_error(skipped: list[dict]) -> BankParseError:
     return BankParseError("未能从文件中解析出任何题目，请检查题库文件格式与内容")
 
 
-def parse_bank(data: bytes, filename: str) -> tuple[list[dict], dict]:
-    """解析题库文件 → (questions, report)。questions 为落库字典列表，report 供预览。
-
-    支持 .xls/.xlsx（15 列表格）、.csv（15 列或表头字段）、.json、.md/.markdown/.txt
-    （确定性正则）与文字层 .pdf。坏行计入 skipped，不中断整体导入。
-    """
-    if len(data) > MAX_BANK_BYTES:
-        raise BankParseError("题库文件过大（上限 20MB）")
-
+def _parse_single_bundle(data: bytes, filename: str) -> dict:
+    """解析单题库文件 → {name, questions, skipped}（xls/xlsx/csv/md/txt/pdf 路径）。"""
     low_name = (filename or "").lower()
     questions: list[dict] = []
     skipped: list[dict] = []
@@ -838,7 +1101,44 @@ def parse_bank(data: bytes, filename: str) -> tuple[list[dict], dict]:
 
     if not questions:
         raise _no_questions_error(skipped)
-    return questions, build_bank_report(questions, skipped, filename, name_override)
+    base = filename.rsplit(".", 1)[0] if "." in filename else filename
+    return {
+        "name": name_override or base,
+        "questions": questions,
+        "skipped": skipped,
+        "is_backup": False,
+    }
+
+
+def parse_bank_bundles(data: bytes, filename: str) -> list[dict]:
+    """解析题库文件为「若干题库包」：普通文件=1 个包；多题库备份 JSON=按 bank 拆分。
+
+    每个包：{name, questions, skipped, is_backup}。前端确认导入时可逐个建库。
+    """
+    if len(data) > MAX_BANK_BYTES:
+        raise BankParseError("题库文件过大（上限 20MB）")
+    low_name = (filename or "").lower()
+    if low_name.endswith(".json"):
+        text = _decode_text(data, filename)
+        try:
+            obj = json.loads(text)
+        except Exception as e:  # noqa: BLE001
+            raise BankParseError(f"JSON 文件无法解析（{e}）") from e
+        if _looks_like_backup_json(obj):
+            return _parse_backup_bundles(obj, filename)
+    return [_parse_single_bundle(data, filename)]
+
+
+def parse_bank(data: bytes, filename: str) -> tuple[list[dict], dict]:
+    """解析题库文件 → (questions, report)。questions 为落库字典列表，report 供预览。
+
+    支持 .xls/.xlsx（15 列表格）、.csv（15 列或表头字段）、.json、.md/.markdown/.txt
+    （确定性正则）与文字层 .pdf；JSON 兼容多题库备份格式（取首个非空题库）。
+    """
+    bundle = parse_bank_bundles(data, filename)[0]
+    return bundle["questions"], build_bank_report(
+        bundle["questions"], bundle["skipped"], filename, bundle["name"]
+    )
 
 
 def build_bank_report(
@@ -846,6 +1146,7 @@ def build_bank_report(
     skipped: list[dict],
     filename: str,
     name_override: str | None = None,
+    bundles: list[dict] | None = None,
 ) -> dict:
     """构造导入预览报告（parse_bank 与视觉转写路径共用）。"""
     return {
@@ -857,6 +1158,7 @@ def build_bank_report(
         "skipped_total": len(skipped),
         "by_type": _count_by(questions, "qtype"),
         "by_difficulty": _count_by(questions, "difficulty"),
+        "bundles": bundles,
     }
 
 
@@ -869,7 +1171,12 @@ def _count_by(questions: list[dict], key: str) -> dict:
 
 
 def judge_answer(qtype: str, answer: str, submitted: list[str]) -> bool:
-    """判分纯函数：提交字母集合与正确答案集合比对（single/judge/multi 统一）。"""
+    """判分纯函数：提交字母集合与正确答案集合比对（single/judge/multi 统一）。
+
+    主观题（essay）为参考答案自查，不走该自动判分；调用方应跳过重判/使用 self_passed。
+    """
+    if qtype == QUESTION_ESSAY:
+        return False
     picks = {s.strip().upper() for s in submitted if s and s.strip()}
     if not picks:
         return False
@@ -877,20 +1184,27 @@ def judge_answer(qtype: str, answer: str, submitted: list[str]) -> bool:
 
 
 def format_correct_answer(q: BankQuestion) -> str:
-    """提交结果里的「正确答案」展示串：判断题给 正确/错误，选择题给字母（多选顿号连接）。"""
+    """提交结果里的「正确答案」展示串：判断题给 正确/错误，选择题给字母（多选顿号连接），主观题给参考答案。"""
     if q.qtype == QUESTION_JUDGE:
         return "正确" if q.answer == "A" else "错误"
+    if q.qtype == QUESTION_ESSAY:
+        return q.answer_raw or q.answer or ""
     return q.answer.replace(",", "、")
 
 
 async def create_bank(
-    db: AsyncSession, questions: list[dict], report: dict, file_bytes: bytes
+    db: AsyncSession,
+    questions: list[dict],
+    report: dict,
+    file_bytes: bytes,
+    document_id: str = "",
 ) -> QuestionBank:
     """落库：题库 + 全部题目，原件归档到 data/banks/{bank_id}/original.{ext}。"""
     bank = QuestionBank(
         name=report["name"] or "导入题库",
         source_file=report["source_file"],
         question_count=len(questions),
+        document_id=(document_id or "").strip()[:32],
     )
     db.add(bank)
     await db.flush()
@@ -1040,6 +1354,14 @@ async def update_question(
                     content_changed = True
                 q.answer = ans_clean
                 q.answer_raw = "正确" if ans_clean == "A" else "错误"
+        elif q.qtype == QUESTION_ESSAY:
+            q.options = "[]"
+            if answer is not None:
+                ans_clean = answer.strip()
+                if ans_clean != q.answer:
+                    content_changed = True
+                q.answer = ans_clean
+                q.answer_raw = ans_clean
         else:
             if options is not None:
                 raw_opts = [opt.strip() for opt in options if opt.strip()]
@@ -1089,7 +1411,8 @@ async def update_question(
             q.ai_explanation = ""
 
         recalibrated_attempt = None
-        if recalibrate_attempts and content_changed:
+        # 主观题为参考答案自查：改答案不应把历史作答重新判成“错误”，跳过自动重判。
+        if recalibrate_attempts and content_changed and q.qtype != QUESTION_ESSAY:
             # 全量重判该题全部作答（v0.5.3 体检 P3）：只重判最近一次会让
             # bank_stats 的 accuracy（全量聚合）与题目当前答案口径脱钩
             attempts = (
@@ -1132,7 +1455,11 @@ def align_questions_for_replacement(
     for q in old_questions:
         norm_t = _normalize_title_for_match(q.title)
         raw_opts = json.loads(q.options) if q.options else []
-        norm_o = _normalize_options_for_match(raw_opts) if q.qtype != QUESTION_JUDGE else frozenset()
+        norm_o = (
+            _normalize_options_for_match(raw_opts)
+            if q.qtype not in (QUESTION_JUDGE, QUESTION_ESSAY)
+            else frozenset()
+        )
 
         k1 = (q.qtype, norm_t, norm_o)
         lvl1_pool.setdefault(k1, []).append(q)
@@ -1147,7 +1474,11 @@ def align_questions_for_replacement(
     # 第一轮：Level 1 严格匹配（题型 + 规范化题干 + 规范化选项集合完全一致）
     for nq in new_questions:
         norm_t = _normalize_title_for_match(nq["title"])
-        norm_o = _normalize_options_for_match(nq.get("options", [])) if nq["qtype"] != QUESTION_JUDGE else frozenset()
+        norm_o = (
+            _normalize_options_for_match(nq.get("options", []))
+            if nq["qtype"] not in (QUESTION_JUDGE, QUESTION_ESSAY)
+            else frozenset()
+        )
         k1 = (nq["qtype"], norm_t, norm_o)
 
         candidates = lvl1_pool.get(k1, [])
@@ -1177,15 +1508,15 @@ def align_questions_for_replacement(
             old_opts = json.loads(found_old.options) if found_old.options else []
             old_set = (
                 _normalize_options_for_match(old_opts)
-                if found_old.qtype != QUESTION_JUDGE
+                if found_old.qtype not in (QUESTION_JUDGE, QUESTION_ESSAY)
                 else frozenset()
             )
             new_set = (
                 _normalize_options_for_match(nq.get("options", []))
-                if nq["qtype"] != QUESTION_JUDGE
+                if nq["qtype"] not in (QUESTION_JUDGE, QUESTION_ESSAY)
                 else frozenset()
             )
-            if found_old.qtype == QUESTION_JUDGE:
+            if found_old.qtype in (QUESTION_JUDGE, QUESTION_ESSAY):
                 similar = True
             else:
                 union = old_set | new_set
@@ -1208,7 +1539,7 @@ def _replacement_content_changed(old_q: BankQuestion, new_q: dict) -> bool:
     v0.5.8 体检 P2：判断题跳过 options 比较——存量库有 8 空串格与 "[]" 两种落库形态，
     比较必然不等，编辑过的判断题会被无谓全量重判并清空 AI 解析。
     """
-    if old_q.qtype == QUESTION_JUDGE:
+    if old_q.qtype in (QUESTION_JUDGE, QUESTION_ESSAY):
         return old_q.answer != new_q["answer"]
     return old_q.answer != new_q["answer"] or json.dumps(new_q["options"], ensure_ascii=False) != old_q.options
 
@@ -1253,7 +1584,7 @@ async def analyze_bank_replacement(
                     "user_answer": None,
                     "recalibrated_passed": None,
                 }
-                if att:
+                if att and new_q["qtype"] != QUESTION_ESSAY:
                     submitted = [x.strip() for x in att.content.split(",") if x.strip()]
                     new_passed = judge_answer(new_q["qtype"], new_q["answer"], submitted)
                     sample_item["user_answer"] = att.content
@@ -1357,18 +1688,20 @@ async def _replace_bank_locked(
                 old_q.answer_raw = nq["answer_raw"]
                 old_q.ai_explanation = ""
 
-                # 全量重判该题全部作答（口径与 bank_stats 的全量 accuracy 一致，v0.5.3 体检 P3）
-                atts = (
-                    await db.scalars(
-                        select(BankAttempt).where(BankAttempt.question_id == old_q.id)
-                    )
-                ).all()
-                for att in atts:
-                    submitted = [x.strip() for x in att.content.split(",") if x.strip()]
-                    new_passed = judge_answer(old_q.qtype, old_q.answer, submitted)
-                    if att.passed != new_passed:
-                        att.passed = new_passed
-                        att.updated_at = utcnow_iso()
+                # 全量重判该题全部作答（口径与 bank_stats 的全量 accuracy 一致，v0.5.3 体检 P3）。
+                # 主观题为参考答案自查，历史作答的自评结果不因改参考答案而重判。
+                if old_q.qtype != QUESTION_ESSAY:
+                    atts = (
+                        await db.scalars(
+                            select(BankAttempt).where(BankAttempt.question_id == old_q.id)
+                        )
+                    ).all()
+                    for att in atts:
+                        submitted = [x.strip() for x in att.content.split(",") if x.strip()]
+                        new_passed = judge_answer(old_q.qtype, old_q.answer, submitted)
+                        if att.passed != new_passed:
+                            att.passed = new_passed
+                            att.updated_at = utcnow_iso()
         else:
             db.add(
                 BankQuestion(
@@ -1840,6 +2173,7 @@ async def draw_round(
     - "new": 做新题模式（仅包含从未作答过的新题）
     - "wrong": 错题重刷模式（仅包含当前错题池中的题目）
     - "today_wrong": 今日错题模式（错题池中最近一次未撤回作答发生在本地今天的题）
+    - "essay": 主观题模式（仅抽简答/主观题，参考答案自查）
     - "all" / "random": 做题模式（全量题库随机抽取，含新题与复习题）
 
     去重保障：
@@ -1891,6 +2225,9 @@ async def _draw_round_snapshot(
             if q.id not in attempted_ids and _question_dedup_key(q) not in attempted_keys
         ]
         unique_candidates = _dedup_question_list(new_candidates)
+    elif mode == "essay":
+        essay_candidates = [q for q in all_questions if q.qtype == QUESTION_ESSAY]
+        unique_candidates = _dedup_question_list(essay_candidates)
     else:  # "all" or "random" 做题模式
         unique_candidates = _dedup_question_list(all_questions)
 
@@ -1987,6 +2324,8 @@ def build_explain_messages(
     LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H"]
     if question.qtype == QUESTION_JUDGE:
         opts_formatted = "A. 正确\nB. 错误"
+    elif question.qtype == QUESTION_ESSAY:
+        opts_formatted = "（主观题，无选项）"
     else:
         opts_formatted = "\n".join(
             f"{LETTERS[i]}. {opt}" for i, opt in enumerate(options) if opt and opt.strip()
@@ -1997,6 +2336,7 @@ def build_explain_messages(
         QUESTION_SINGLE: "单选题",
         QUESTION_MULTI: "多选题",
         QUESTION_JUDGE: "判断题",
+        QUESTION_ESSAY: "简答/主观题",
     }.get(question.qtype, question.qtype)
 
     if question.qtype == QUESTION_JUDGE:
@@ -2004,6 +2344,8 @@ def build_explain_messages(
             "正确" if x.upper() == "A" else "错误" if x.upper() == "B" else x
             for x in picked_letters
         ) or "（未选）"
+    elif question.qtype == QUESTION_ESSAY:
+        student_display = "".join(picked_letters).strip() or "（未作答）"
     else:
         student_display = "、".join(sorted(x.upper() for x in picked_letters)) or "（未选）"
 
@@ -2044,8 +2386,8 @@ async def polish_prompt_with_llm(
 _AI_FILL_SYSTEM_PROMPT = (
     "你是严谨的题库编校助手。请根据题目内容给出正确答案与解析。\n"
     "要求：\n"
-    "1. answer 只填选项字母：单选题填单个大写字母；多选题填大写字母并以英文逗号分隔（如 A,C）；"
-    "判断题填「正确」或「错误」。\n"
+    "1. answer：单选题填单个大写字母；多选题填大写字母并以英文逗号分隔（如 A,C）；"
+    "判断题填「正确」或「错误」；简答/主观题填简洁的参考答案要点。\n"
     "2. explanation 使用中文；数学公式保留 LaTeX 原文。\n"
     "3. 只输出 JSON 对象：{\"answer\": \"...\", \"explanation\": \"...\"}，不要输出其他文字或代码块标记。"
 )
@@ -2057,8 +2399,12 @@ class _AiFillResult(BaseModel):
 
 
 def _normalize_ai_answer(qtype: str, raw: str, row: int) -> str:
-    """AI 返回答案归一化：兼容 AC / A、C / A.C 等写法。"""
+    """AI 返回答案归一化：兼容 AC / A、C / A.C 等写法；主观题保留原文。"""
     raw_clean = _clean(raw)
+    if qtype == QUESTION_ESSAY:
+        if not raw_clean:
+            raise BankParseError(f"第 {row} 行主观题参考答案为空")
+        return raw_clean
     if qtype != QUESTION_JUDGE:
         compact = re.sub(r"[\s,，、.．;；/]+", "", raw_clean)
         if re.fullmatch(r"[A-Ha-h]+", compact or "") and len(compact) > 1:
@@ -2067,12 +2413,14 @@ def _normalize_ai_answer(qtype: str, raw: str, row: int) -> str:
             letters = _extract_choice_letters(raw_clean)
             if letters:
                 raw_clean = ",".join(sorted(set(letters)))
-    return normalize_answer(qtype, raw_clean, row)
+    return normalize_answer(qtype, raw_clean, row, allow_empty=True)
 
 
 def _format_ai_fill_options(qtype: str, options_json: str) -> str:
     if qtype == QUESTION_JUDGE:
         return "A. 正确\nB. 错误"
+    if qtype == QUESTION_ESSAY:
+        return "（主观题，无选项）"
     try:
         opts = json.loads(options_json) if options_json else []
     except Exception:  # noqa: BLE001
@@ -2151,6 +2499,7 @@ async def ai_fill_bank(
         QUESTION_SINGLE: "单选题",
         QUESTION_MULTI: "多选题",
         QUESTION_JUDGE: "判断题",
+        QUESTION_ESSAY: "简答/主观题",
     }
     style_instruction = (
         "解析（explanation）必须精简为不超过 30 字的核心依据。"
@@ -2214,6 +2563,8 @@ async def ai_fill_bank(
                     fresh.answer_raw = (
                         ("正确" if new_answer == "A" else "错误")
                         if fresh.qtype == QUESTION_JUDGE
+                        else new_answer
+                        if fresh.qtype == QUESTION_ESSAY
                         else new_answer.replace(",", "、")
                     )
                     changed = True

@@ -18,6 +18,17 @@ class BankSkippedRow(BaseModel):
     reason: str
 
 
+class BankBundleAnalysisOut(BaseModel):
+    """多题库备份 JSON 的单个题库预览（不含答案）。"""
+
+    key: str
+    name: str
+    question_count: int
+    skipped_total: int
+    by_type: dict[str, int]
+    samples: list["BankQuestionOut"] = []
+
+
 class BankAnalysisOut(BaseModel):
     """导入预览：不含任何答案。"""
 
@@ -29,6 +40,14 @@ class BankAnalysisOut(BaseModel):
     by_type: dict[str, int]
     by_difficulty: dict[str, int]
     samples: list["BankQuestionOut"]
+    # 多题库备份 JSON（如 {schemaVersion, banks:[...]}）拆出的全部非空题库；普通文件为空
+    bundles: list[BankBundleAnalysisOut] = []
+
+
+class BankBundlesImportOut(BaseModel):
+    ok: bool = True
+    banks: list["BankOut"] = []
+    skipped_total: int = 0
 
 
 class BankQuestionOut(BaseModel):
@@ -52,6 +71,8 @@ class BankQuestionOut(BaseModel):
     answer: str = ""
     answer_raw: str = ""
     explanation: str = ""
+    # 最近一次未撤回作答内容（错题/分组面板展示主观题原始作答与重新自评用）
+    last_answer: str = ""
 
 
 class BankWrongQuestionOut(BankQuestionOut):
@@ -66,12 +87,14 @@ class BankAttemptResult(BaseModel):
     attempt_id: str
     passed: bool
     is_doubtful: bool = False
-    user_answer: str = ""  # 用户的作答内容（如 "C" / "A,C"），小结与复盘使用
-    answer: str  # 字母串（"A" / "A,C"），供前端高亮正确项
-    correct_answer: str  # 展示串（判断题 正确/错误，多选顿号连接）
+    user_answer: str = ""  # 用户的作答内容（如 "C" / "A,C" / 主观题原文），小结与复盘使用
+    answer: str  # 字母串（"A" / "A,C"），主观题为参考答案原文
+    correct_answer: str  # 展示串（判断题 正确/错误，多选顿号连接，主观题参考答案）
     answer_raw: str
     explanation: str
     ai_explanation: str = ""
+    # 主观题先核对参考答案、再由学员自评是否答对：该阶段尚未落库
+    grade_pending: bool = False
 
 
 class BankStatsOut(BaseModel):
@@ -150,6 +173,10 @@ class BankQuestionUpdateOut(BaseModel):
 class BankUpdateIn(BaseModel):
     name: str | None = None
     ai_prompt: str | None = None
+    # 挂靠章节：传空串解除挂靠；传章节 document_id 绑定（None 表示不修改）
+    document_id: str | None = None
+    # 题量修正（同步合并时题库题数与实际行数对齐用；None 不修改）
+    question_count: int | None = Field(default=None, ge=0)
 
     @field_validator("name")
     @classmethod
@@ -161,12 +188,19 @@ class BankUpdateIn(BaseModel):
             raise ValueError("题库名称不能为空")
         return v[:200]
 
+    @field_validator("document_id")
+    @classmethod
+    def _clean_document_id(cls, v):
+        if v is None:
+            return None
+        return v.strip()[:32]
+
 
 class ParsedTextQuestionItem(BaseModel):
-    qtype: str = "single"  # single | multi | judge
+    qtype: str = "single"  # single | multi | judge | essay
     title: Annotated[str, StringConstraints(max_length=MAX_TITLE_LENGTH)]
     options: list[Annotated[str, StringConstraints(max_length=MAX_OPTION_LENGTH)]] = []
-    answer: str = "A"
+    answer: Annotated[str, StringConstraints(max_length=MAX_TITLE_LENGTH)] = "A"
     difficulty: str = "普通"
     explanation: str = ""
 
@@ -183,6 +217,7 @@ class PasteParseResponse(BaseModel):
 class PasteImportRequest(BaseModel):
     name: str
     questions: list[ParsedTextQuestionItem]
+    document_id: str | None = None
 
 
 class BankAddQuestionsRequest(BaseModel):
@@ -216,6 +251,22 @@ class BankOut(BaseModel):
     ai_prompt: str = ""
     created_at: str
     stats: BankStatsOut
+    # 挂靠章节（空串 = 独立题库）；document_title/course_title 为展示用联表信息
+    document_id: str = ""
+    document_title: str = ""
+    course_title: str = ""
+    # 挂靠章节的课程/文档状态提示；仅用于展示
+    chapter_label: str = ""
+
+
+class BankChapterOptionOut(BaseModel):
+    """章节题库挂靠可选项：Document → Course，跳过孤儿。"""
+
+    document_id: str
+    document_title: str
+    chapter_index: int
+    course_id: str
+    course_title: str
 
 
 class BankQuestionMarkIn(BaseModel):
@@ -298,7 +349,7 @@ class BankAiLinkKnowledgePointsOut(BaseModel):
 class BankRoundRequest(BaseModel):
     mode: str = Field(
         default="all",
-        pattern="^(all|random|new|wrong|today_wrong|speed|recite|exam)$",
+        pattern="^(all|random|new|wrong|today_wrong|speed|recite|exam|essay)$",
     )
     size: int = Field(default=20, ge=1, le=500)
 
@@ -320,9 +371,11 @@ class BankRoundOut(BaseModel):
 
 class BankAttemptRequest(BaseModel):
     question_id: str
-    content: list[Annotated[str, StringConstraints(max_length=16)]] = Field(
-        default_factory=list, max_length=8
-    )  # 提交字母，多选 ["A","C"]
+    content: list[Annotated[str, StringConstraints(max_length=64_000)]] = Field(
+        default_factory=list, max_length=64
+    )  # 提交字母，多选 ["A","C"]；主观题 [作答原文]
     is_doubtful: bool = False
+    # 主观题自评：None=仅核对参考答案不落库（grade_pending）；True/False=按自评落库
+    self_passed: bool | None = None
     # issue 07：可选作答 ID（请求/重试/云端备份贯穿同一 ID）；缺省由服务端生成
     attempt_id: str | None = Field(default=None, max_length=64)

@@ -636,14 +636,14 @@ export interface InAppInstallSSEEvent {
 
 // ===== 题库刷题（独立模块） =====
 
-export type BankQuestionType = "single" | "multi" | "judge";
+export type BankQuestionType = "single" | "multi" | "judge" | "essay";
 
 export interface BankQuestion {
   id: string;
   seq: number;
   qtype: BankQuestionType;
   title: string;
-  /** 按列位的选项数组（含空串），字母 = A + 下标；判断题为 [] */
+  /** 按列位的选项数组（含空串），字母 = A + 下标；判断/主观题为 [] */
   options: string[];
   difficulty: string;
   /** v0.6.0 题干配图：data:image/...;base64 data URL 数组（最多 5 张） */
@@ -670,6 +670,8 @@ export interface BankWrongQuestion extends BankQuestion {
   is_key: boolean;
   is_slain: boolean;
   mastered: boolean;
+  /** 最近一次未撤回作答内容（主观题错题重新自评时作为作答原文） */
+  last_answer?: string;
 }
 
 export interface BankAttemptResult {
@@ -682,6 +684,8 @@ export interface BankAttemptResult {
   answer_raw: string;
   explanation: string;
   ai_explanation?: string;
+  /** 主观题先核对参考答案、再由学员自评：此阶段尚未落库 */
+  grade_pending?: boolean;
 }
 
 export interface BankStats {
@@ -707,6 +711,28 @@ export interface Bank {
   ai_prompt: string;
   created_at: string;
   stats: BankStats;
+  /** 挂靠章节（空串或缺失 = 独立题库） */
+  document_id?: string;
+  document_title?: string;
+  course_title?: string;
+  chapter_label?: string;
+}
+
+export interface BankBundleAnalysis {
+  key: string;
+  name: string;
+  question_count: number;
+  skipped_total: number;
+  by_type: Record<string, number>;
+  samples: BankQuestion[];
+}
+
+export interface BankChapterOption {
+  document_id: string;
+  document_title: string;
+  chapter_index: number;
+  course_id: string;
+  course_title: string;
 }
 
 export interface BankAnalysis {
@@ -718,6 +744,8 @@ export interface BankAnalysis {
   by_type: Record<string, number>;
   by_difficulty: Record<string, number>;
   samples: BankQuestion[];
+  /** 多题库备份 JSON 拆出的全部非空题库；普通文件为空/缺失 */
+  bundles?: BankBundleAnalysis[];
 }
 
 export type BankRoundMode =
@@ -728,7 +756,8 @@ export type BankRoundMode =
   | "today_wrong"
   | "speed"
   | "recite"
-  | "exam";
+  | "exam"
+  | "essay";
 
 export interface BankRound {
   bank_id: string;
@@ -827,7 +856,7 @@ export interface BankExportData {
 }
 
 export interface ParsedTextQuestionItem {
-  qtype: "single" | "multi" | "judge";
+  qtype: "single" | "multi" | "judge" | "essay";
   title: string;
   options: string[];
   answer: string;

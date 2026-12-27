@@ -14,6 +14,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.bank import (
+    QUESTION_ESSAY,
     QUESTION_JUDGE,
     QUESTION_MULTI,
     QUESTION_SINGLE,
@@ -77,6 +78,72 @@ async def list_knowledge_point_targets(db: AsyncSession) -> list[dict]:
         }
         for r in rows
     ]
+
+
+async def list_chapter_options(db: AsyncSession) -> list[dict]:
+    """所有可挂靠的章节（Document → Course 联表，跳过孤儿与 archived 课程）。"""
+    rows = (
+        await db.execute(
+            select(
+                Document.id.label("document_id"),
+                Document.title.label("document_title"),
+                Document.chapter_index,
+                Course.id.label("course_id"),
+                Course.title.label("course_title"),
+            )
+            .join(Course, Document.course_id == Course.id)
+            .where(Course.status != "archived")
+            .order_by(Course.title, Course.id, Document.chapter_index, Document.id)
+        )
+    ).all()
+    return [
+        {
+            "document_id": r.document_id,
+            "document_title": r.document_title,
+            "chapter_index": int(r.chapter_index or 0),
+            "course_id": r.course_id,
+            "course_title": r.course_title,
+        }
+        for r in rows
+    ]
+
+
+async def resolve_chapter_info(db: AsyncSession, document_ids: list[str]) -> dict[str, dict]:
+    """批量取挂靠章节的展示信息：{document_id: {document_title, course_title, chapter_label}}。"""
+    ids = [str(x) for x in document_ids if x]
+    if not ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(
+                Document.id,
+                Document.title,
+                Document.chapter_index,
+                Course.title.label("course_title"),
+            )
+            .join(Course, Document.course_id == Course.id)
+            .where(Document.id.in_(ids))
+        )
+    ).all()
+    out: dict[str, dict] = {}
+    for r in rows:
+        out[str(r.id)] = {
+            "document_title": r.title,
+            "course_title": r.course_title,
+            "chapter_label": f"第 {int(r.chapter_index or 0)} 章 · {r.title}",
+        }
+    return out
+
+
+async def normalize_document_id(db: AsyncSession, document_id: str) -> str:
+    """校验挂靠章节存在；空串表示解除挂靠；不存在抛 ValueError。"""
+    did = (document_id or "").strip()[:32]
+    if not did:
+        return ""
+    doc = await db.get(Document, did)
+    if doc is None:
+        raise ValueError("章节不存在或已被删除")
+    return did
 
 
 async def knowledge_report(db: AsyncSession, bank_id: str) -> list[dict]:
@@ -184,6 +251,7 @@ _TYPE_LABEL = {
     QUESTION_SINGLE: "单选题",
     QUESTION_MULTI: "多选题",
     QUESTION_JUDGE: "判断题",
+    QUESTION_ESSAY: "简答/主观题",
 }
 
 

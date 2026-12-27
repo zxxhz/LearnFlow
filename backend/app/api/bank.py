@@ -31,6 +31,9 @@ from app.schemas.bank import (
     BankAttemptResult,
     BankAddQuestionsOut,
     BankAddQuestionsRequest,
+    BankBundleAnalysisOut,
+    BankBundlesImportOut,
+    BankChapterOptionOut,
     BankKnowledgeReportOut,
     BankOut,
     BankPromptPolishIn,
@@ -58,8 +61,11 @@ from app.schemas.bank import (
 from app.services import bank as bank_service
 from app.services import bank_kp as bank_kp_service
 from app.services import exports as exports_service
-from app.services.bank import BankParseError, validate_question_images
-from app.services.bank_vision import parse_bank_with_vision_async
+from app.services.bank import BankParseError, QUESTION_ESSAY, validate_question_images
+from app.services.bank_vision import (
+    parse_bank_bundles_with_vision_async,
+    parse_bank_with_vision_async,
+)
 from app.services.images import compress_to_data_urls
 from app.services.llm import create_adapter_from_settings
 from app.services.prompt import render_prompt
@@ -81,6 +87,7 @@ def _question_out(
     include_explanation: bool = False,
     include_answer: bool = False,
     mastered: bool = False,
+    last_answer: str = "",
 ) -> BankQuestionOut:
     """题目出参脱敏：ai_explanation 仅在明确允许时下发（抽轮只给已答对的题）。
 
@@ -104,12 +111,13 @@ def _question_out(
         answer=(q.answer or "") if include_answer else "",
         answer_raw=(q.answer_raw or "") if include_answer else "",
         explanation=(q.explanation or "") if include_answer else "",
+        last_answer=last_answer or "",
     )
 
 
-def _wrong_out(q: BankQuestion, mastered: bool = False) -> BankWrongQuestionOut:
+def _wrong_out(q: BankQuestion, mastered: bool = False, last_answer: str = "") -> BankWrongQuestionOut:
     """错题/分组/更新响应形态：必须填满答案、解析、标记与掌握度。"""
-    base = _question_out(q, include_explanation=True, mastered=mastered)
+    base = _question_out(q, include_explanation=True, mastered=mastered, last_answer=last_answer)
     data = base.model_dump(exclude={"answer", "answer_raw", "explanation"})
     data.update(
         answer=q.answer or "",
@@ -117,6 +125,29 @@ def _wrong_out(q: BankQuestion, mastered: bool = False) -> BankWrongQuestionOut:
         explanation=q.explanation or "",
     )
     return BankWrongQuestionOut(**data)
+
+
+def _bank_out(bank, stats: dict, chapter_map: dict[str, dict] | None = None) -> BankOut:
+    info = (chapter_map or {}).get(bank.document_id or "", {})
+    return BankOut(
+        id=bank.id,
+        name=bank.name,
+        source_file=bank.source_file,
+        question_count=bank.question_count,
+        ai_prompt=bank.ai_prompt or "",
+        created_at=bank.created_at,
+        stats=BankStatsOut(**stats),
+        document_id=bank.document_id or "",
+        document_title=info.get("document_title", ""),
+        course_title=info.get("course_title", ""),
+        chapter_label=info.get("chapter_label", ""),
+    )
+
+
+async def _bank_out_one(db: AsyncSession, bank) -> BankOut:
+    stats = await bank_service.bank_stats(db, bank)
+    chapter_map = await bank_kp_service.resolve_chapter_info(db, [bank.document_id or ""])
+    return _bank_out(bank, stats, chapter_map)
 
 
 async def _bank_or_404(db: AsyncSession, bank_id: str) -> QuestionBank:
@@ -150,12 +181,49 @@ async def _read_upload(file: UploadFile) -> tuple[bytes, str]:
 
 @router.post("/import/analyze", response_model=BankAnalysisOut)
 async def import_analyze(file: UploadFile = File(...), db: AsyncSession = Depends(get_db)):
-    """上传题库 → 解析预览（题数/分布/样题），不下发答案。扫描版 PDF 走视觉转写。"""
+    """上传题库 → 解析预览（题数/分布/样题），不下发答案。扫描版 PDF 走视觉转写。
+
+    多题库备份 JSON（{schemaVersion, banks:[...]}）会把每个非空题库拆成一个 bundle 返回，
+    确认导入时逐个建库。
+    """
     data, name = await _read_upload(file)
     try:
-        questions, report = await parse_bank_with_vision_async(db, data, name)
+        bundles = await parse_bank_bundles_with_vision_async(db, data, name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+    if len(bundles) > 1 or (bundles and bundles[0].get("is_backup")):
+        bank_bundles = [
+            BankBundleAnalysisOut(
+                key=b["name"],
+                name=b["name"],
+                question_count=len(b["questions"]),
+                skipped_total=len(b["skipped"]),
+                by_type=bank_service._count_by(b["questions"], "qtype"),
+                samples=[_question_out_from_dict(q) for q in b["questions"][:3]],
+            )
+            for b in bundles
+        ]
+        first = bundles[0]
+        report = bank_service.build_bank_report(
+            first["questions"], first["skipped"], name, first["name"]
+        )
+        return BankAnalysisOut(
+            name=first["name"],
+            source_file=report["source_file"],
+            question_count=report["question_count"],
+            skipped_total=report["skipped_total"],
+            skipped=[BankSkippedRow(**s) for s in report["skipped"]],
+            by_type=report["by_type"],
+            by_difficulty=report["by_difficulty"],
+            samples=[_question_out_from_dict(q) for q in first["questions"][:5]],
+            bundles=bank_bundles,
+        )
+
+    bundle = bundles[0]
+    report = bank_service.build_bank_report(
+        bundle["questions"], bundle["skipped"], name, bundle["name"]
+    )
     return BankAnalysisOut(
         name=report["name"],
         source_file=report["source_file"],
@@ -164,7 +232,7 @@ async def import_analyze(file: UploadFile = File(...), db: AsyncSession = Depend
         skipped=[BankSkippedRow(**s) for s in report["skipped"]],
         by_type=report["by_type"],
         by_difficulty=report["by_difficulty"],
-        samples=[_question_out_from_dict(q) for q in questions[:5]],
+        samples=[_question_out_from_dict(q) for q in bundle["questions"][:5]],
     )
 
 
@@ -230,27 +298,90 @@ async def knowledge_point_targets(db: AsyncSession = Depends(get_db)):
 async def import_confirm(
     file: UploadFile = File(...),
     name: str = Form(""),
+    document_id: str = Form(""),
     db: AsyncSession = Depends(get_db),
 ):
-    """确认导入：重新解析上传文件并落库（analyze/confirm 无状态，文件传两次）。"""
+    """确认导入：重新解析上传文件并落库（analyze/confirm 无状态，文件传两次）。
+
+    多题库备份 JSON：未指定 name 时批量建库并返回首个题库（其余题库随列表刷新可见）；
+    指定 name 时仅取首个非空题库并以此命名。
+    """
     data, file_name = await _read_upload(file)
     try:
-        questions, report = await parse_bank_with_vision_async(db, data, file_name)
+        doc_id = await bank_kp_service.normalize_document_id(db, document_id)
+        bundles = await parse_bank_bundles_with_vision_async(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    if len(bundles) > 1 and not name.strip():
+        created = []
+        for b in bundles:
+            report = bank_service.build_bank_report(
+                b["questions"], b["skipped"], file_name, b["name"]
+            )
+            created.append(
+                await bank_service.create_bank(db, b["questions"], report, data, document_id=doc_id)
+            )
+        chapter_map = await bank_kp_service.resolve_chapter_info(db, [doc_id])
+        stats = await bank_service.bank_stats(db, created[0])
+        return _bank_out(created[0], stats, chapter_map)
+
+    bundle = bundles[0]
+    report = bank_service.build_bank_report(
+        bundle["questions"], bundle["skipped"], file_name, bundle["name"]
+    )
     if name.strip():
         report["name"] = name.strip()
-    bank = await bank_service.create_bank(db, questions, report, data)
-    stats = await bank_service.bank_stats(db, bank)
-    return BankOut(
-        id=bank.id,
-        name=bank.name,
-        source_file=bank.source_file,
-        question_count=bank.question_count,
-        ai_prompt=bank.ai_prompt or "",
-        created_at=bank.created_at,
-        stats=BankStatsOut(**stats),
+    bank = await bank_service.create_bank(
+        db, bundle["questions"], report, data, document_id=doc_id
     )
+    return await _bank_out_one(db, bank)
+
+
+@router.post("/import-bundles", response_model=BankBundlesImportOut)
+async def import_bundles(
+    file: UploadFile = File(...),
+    document_id: str = Form(""),
+    db: AsyncSession = Depends(get_db),
+):
+    """确认导入多题库备份 JSON：每个非空题库各建一个库（可统一挂靠章节）。"""
+    data, file_name = await _read_upload(file)
+    try:
+        doc_id = await bank_kp_service.normalize_document_id(db, document_id)
+        bundles = await parse_bank_bundles_with_vision_async(db, data, file_name)
+    except BankParseError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    created: list[QuestionBank] = []
+    skipped_total = 0
+    for b in bundles:
+        report = bank_service.build_bank_report(
+            b["questions"], b["skipped"], file_name, b["name"]
+        )
+        skipped_total += len(b["skipped"])
+        created.append(
+            await bank_service.create_bank(
+                db, b["questions"], report, data, document_id=doc_id
+            )
+        )
+    chapter_map = await bank_kp_service.resolve_chapter_info(db, [doc_id])
+    stats_map = await bank_service.bulk_bank_stats(db, [b.id for b in created])
+    return BankBundlesImportOut(
+        ok=True,
+        banks=[_bank_out(b, stats_map.get(b.id, {}), chapter_map) for b in created],
+        skipped_total=skipped_total,
+    )
+
+
+@router.get("/chapter-options", response_model=list[BankChapterOptionOut])
+async def bank_chapter_options(db: AsyncSession = Depends(get_db)):
+    """章节题库挂靠下拉选项：全部章节（Document → Course 联表）。"""
+    items = await bank_kp_service.list_chapter_options(db)
+    return [BankChapterOptionOut(**it) for it in items]
 
 
 @router.post("/paste-parse", response_model=PasteParseResponse)
@@ -288,12 +419,16 @@ def _format_parsed_questions(questions: list[ParsedTextQuestionItem]) -> list[di
             raise HTTPException(status_code=400, detail=f"第 {i} 题题干不能为空")
 
         raw_qtype = (q.qtype or "").strip().lower()
-        qtype = raw_qtype if raw_qtype in ("single", "multi", "judge") else "single"
+        qtype = raw_qtype if raw_qtype in ("single", "multi", "judge", "essay") else "single"
 
         if qtype == "judge":
             opts: list[str] = []
             ans = "A" if q.answer.strip().upper() in ("A", "TRUE", "T", "对", "正确", "1", "YES", "√", "是") else "B"
             ans_raw = "正确" if ans == "A" else "错误"
+        elif qtype == "essay":
+            opts = []
+            ans = q.answer.strip()
+            ans_raw = ans
         else:
             raw_opts = [opt.strip() for opt in q.options if opt.strip()]
             if len(raw_opts) < 2:
@@ -302,10 +437,10 @@ def _format_parsed_questions(questions: list[ParsedTextQuestionItem]) -> list[di
             # 与文件导入同口径归一化：LLM 切题可能输出 "AC"、"A."、"B，C" 等非规范答案，
             # 不归一会导致 judge_answer 永远判错
             try:
-                ans = bank_service.normalize_answer(qtype, q.answer.strip(), i)
+                ans = bank_service.normalize_answer(qtype, q.answer.strip(), i, allow_empty=True)
             except BankParseError as e:
                 raise HTTPException(status_code=400, detail=f"第 {i} 题：{e}") from e
-            ans_raw = ans
+            ans_raw = ans.replace(",", "、") if ans else ""
 
         formatted.append({
             "seq": i,
@@ -333,17 +468,12 @@ async def paste_import(body: PasteImportRequest, db: AsyncSession = Depends(get_
         "source_file": "clipboard_paste.txt",
     }
     file_bytes = json.dumps([q.model_dump() for q in body.questions], ensure_ascii=False, indent=2).encode("utf-8")
-    bank = await bank_service.create_bank(db, formatted_questions, report, file_bytes)
-    stats = await bank_service.bank_stats(db, bank)
-    return BankOut(
-        id=bank.id,
-        name=bank.name,
-        source_file=bank.source_file,
-        question_count=bank.question_count,
-        ai_prompt=bank.ai_prompt or "",
-        created_at=bank.created_at,
-        stats=BankStatsOut(**stats),
-    )
+    try:
+        doc_id = await bank_kp_service.normalize_document_id(db, body.document_id or "")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    bank = await bank_service.create_bank(db, formatted_questions, report, file_bytes, document_id=doc_id)
+    return await _bank_out_one(db, bank)
 
 
 @router.post("/{bank_id}/questions", response_model=BankAddQuestionsOut)
@@ -432,38 +562,28 @@ async def replace_bank_confirm(
         db, bank, questions, file_name, data
     )
     stats = await bank_service.bank_stats(db, updated_bank)
-    return BankOut(
-        id=updated_bank.id,
-        name=updated_bank.name,
-        source_file=updated_bank.source_file,
-        question_count=updated_bank.question_count,
-        ai_prompt=updated_bank.ai_prompt or "",
-        created_at=updated_bank.created_at,
-        stats=BankStatsOut(**stats),
-    )
+    return await _bank_out_one(db, updated_bank)
 
 
 @router.get("", response_model=list[BankOut])
-async def list_banks(db: AsyncSession = Depends(get_db)):
-    banks = (
-        await db.scalars(select(QuestionBank).order_by(QuestionBank.created_at.desc()))
-    ).all()
+async def list_banks(
+    document_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """题库列表；?document_id= 过滤挂靠该章节的题库（章节刷题入口用）。"""
+    stmt = select(QuestionBank).order_by(QuestionBank.created_at.desc())
+    if document_id is not None:
+        stmt = stmt.where(QuestionBank.document_id == document_id.strip())
+    banks = (await db.scalars(stmt)).all()
     # 批量统计（3 条聚合查询 + 内存组装），消除逐库 bank_stats 的 N+1
     stats_map = await bank_service.bulk_bank_stats(db, [b.id for b in banks])
-    out = []
-    for b in banks:
-        out.append(
-            BankOut(
-                id=b.id,
-                name=b.name,
-                source_file=b.source_file,
-                question_count=b.question_count,
-                ai_prompt=b.ai_prompt or "",
-                created_at=b.created_at,
-                stats=BankStatsOut(**stats_map.get(b.id, {})),
-            )
-        )
-    return out
+    chapter_map = await bank_kp_service.resolve_chapter_info(
+        db, [b.document_id or "" for b in banks]
+    )
+    return [
+        _bank_out(b, stats_map.get(b.id, {}), chapter_map)
+        for b in banks
+    ]
 
 
 @router.get("/{bank_id}/stats", response_model=BankStatsOut)
@@ -485,6 +605,8 @@ async def draw_round(
             detail = "今日错题为空，去刷题或重刷历史错题吧"
         elif body.mode == "new":
             detail = f"新题已全部刷完（题库共 {bank.question_count} 题均已作答过，可选择【做题模式】综合复习）"
+        elif body.mode == "essay":
+            detail = "该题库暂无简答/主观题"
         else:
             detail = "题库为空"
         raise HTTPException(status_code=400, detail=detail)
@@ -545,6 +667,53 @@ async def submit_attempt(
                     explanation=q.explanation,
                     ai_explanation=q.ai_explanation or "",
                 )
+        if q.qtype == QUESTION_ESSAY:
+            # 主观题：先返回参考答案自查；self_passed 为 None 时尚未落库（grade_pending），
+            # 学员核对参考答案后自评 True/False 再带自评结果提交落库。
+            user_ans = "\n".join(x for x in body.content if x is not None).strip()
+            if not user_ans:
+                raise HTTPException(status_code=400, detail="请填写你的作答后再提交")
+            if body.self_passed is None:
+                return BankAttemptResult(
+                    attempt_id=requested_id or "",
+                    passed=False,
+                    is_doubtful=body.is_doubtful,
+                    user_answer=user_ans,
+                    answer=q.answer,
+                    correct_answer=bank_service.format_correct_answer(q),
+                    answer_raw=q.answer_raw,
+                    explanation=q.explanation,
+                    ai_explanation=q.ai_explanation or "",
+                    grade_pending=True,
+                )
+            passed = bool(body.self_passed)
+            attempt = BankAttempt(
+                **({"id": requested_id} if requested_id else {}),
+                bank_id=q.bank_id,
+                question_id=q.id,
+                content=user_ans,
+                passed=passed,
+                is_doubtful=body.is_doubtful,
+            )
+            db.add(attempt)
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                raise HTTPException(status_code=404, detail="题目已被更新或删除")
+            if passed and not body.is_doubtful:
+                trigger_misconception_auto_resolve(MISCONCEPTION_SOURCE_BANK_QUESTION, q.id)
+            return BankAttemptResult(
+                attempt_id=attempt.id,
+                passed=passed,
+                is_doubtful=body.is_doubtful,
+                user_answer=user_ans,
+                answer=q.answer,
+                correct_answer=bank_service.format_correct_answer(q),
+                answer_raw=q.answer_raw,
+                explanation=q.explanation,
+                ai_explanation=q.ai_explanation or "",
+            )
         passed = bank_service.judge_answer(q.qtype, q.answer, body.content)
         user_ans = ",".join(x.strip().upper() for x in body.content if x and x.strip())
         attempt = BankAttempt(
@@ -640,6 +809,7 @@ async def wrong_book(
         )
     ).all()
     mastered_ids = await bank_service.mastered_question_ids(db, bank.id)
+    latest_atts = await bank_service.latest_attempts(db, bank.id)
 
     if group == "unmastered":
         wrong_ids = set(await bank_service.wrong_question_ids(db, bank.id))
@@ -658,7 +828,14 @@ async def wrong_book(
     else:
         picked = list(questions)
 
-    return [_wrong_out(q, q.id in mastered_ids) for q in picked]
+    return [
+        _wrong_out(
+            q,
+            q.id in mastered_ids,
+            last_answer=(latest_atts[q.id].content if q.id in latest_atts else ""),
+        )
+        for q in picked
+    ]
 
 
 @router.patch("/questions/{question_id}/mark", response_model=BankQuestionMarkOut)
@@ -991,7 +1168,7 @@ async def update_bank_question(
 async def update_bank(
     bank_id: str, body: BankUpdateIn, db: AsyncSession = Depends(get_db)
 ):
-    """更新题库（名称与 AI 自定义答疑提示词）。
+    """更新题库（名称、AI 自定义答疑提示词、挂靠章节）。
 
     v0.5.8 体检 P1：补持 _bank_lock——此前全程无锁，与 pull 合并读 bank→写回的
     窗口交错构成真实的丢失更新。
@@ -1002,21 +1179,26 @@ async def update_bank(
             bank.name = body.name
         if body.ai_prompt is not None:
             bank.ai_prompt = body.ai_prompt
-        if body.name is not None or body.ai_prompt is not None:
+        if body.document_id is not None:
+            try:
+                bank.document_id = await bank_kp_service.normalize_document_id(
+                    db, body.document_id
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        if body.question_count is not None:
+            bank.question_count = max(0, int(body.question_count))
+        if (
+            body.name is not None
+            or body.ai_prompt is not None
+            or body.document_id is not None
+            or body.question_count is not None
+        ):
             # issue 20：元数据变更刷新版本号，同步新者胜与云端回传同版本
             bank.updated_at = utcnow_iso()
         await db.commit()
         await db.refresh(bank)
-        stats = await bank_service.bank_stats(db, bank)
-    return BankOut(
-        id=bank.id,
-        name=bank.name,
-        source_file=bank.source_file,
-        question_count=bank.question_count,
-        ai_prompt=bank.ai_prompt or "",
-        created_at=bank.created_at,
-        stats=BankStatsOut(**stats),
-    )
+    return await _bank_out_one(db, bank)
 
 
 @router.delete("/{bank_id}")

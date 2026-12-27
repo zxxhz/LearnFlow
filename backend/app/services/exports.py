@@ -143,7 +143,7 @@ async def course_html(db: AsyncSession, course: Course) -> str:
 
 # ---------------- 题库导出（v0.6.0：JSON / 独立可打印 HTML） ----------------
 
-_BANK_QTYPE_LABELS = {"single": "单选题", "multi": "多选题", "judge": "判断题"}
+_BANK_QTYPE_LABELS = {"single": "单选题", "multi": "多选题", "judge": "判断题", "essay": "简答题"}
 
 
 def _bank_question_option_list(options_json: str) -> list[str]:
@@ -200,7 +200,7 @@ def render_bank_export_html(bank, questions) -> str:
         type_label = _BANK_QTYPE_LABELS.get(q.qtype, q.qtype)
         options = _bank_question_option_list(q.options)
         opts_html = ""
-        if q.qtype != "judge":
+        if q.qtype not in ("judge", "essay"):
             opt_lines = [
                 f'<div class="opt"><span class="opt-letter">{chr(65 + i)}.</span> {esc(str(opt))}</div>'
                 for i, opt in enumerate(options[:8])
@@ -237,6 +237,12 @@ def render_bank_export_html(bank, questions) -> str:
             if q.qtype == "judge"
             else ""
         )
+        answer_html = (
+            f'<div class="answer"><span class="label">参考答案：</span>'
+            f'<span class="answer-text">{esc(answer_text).replace(chr(10), "<br>")}</span></div>'
+            if q.qtype == "essay"
+            else f'<div class="answer"><span class="label">答案：</span>{esc(answer_text)}{ans_extra}</div>'
+        )
         parts.append(
             '<section class="question">'
             f'<div class="q-head"><span class="q-no">第 {idx} 题</span>'
@@ -244,7 +250,7 @@ def render_bank_export_html(bank, questions) -> str:
             f'<div class="title">{title_html}</div>'
             f"{images_html}"
             f"{opts_html}"
-            f'<div class="answer"><span class="label">答案：</span>{esc(answer_text)}{ans_extra}</div>'
+            f"{answer_html}"
             f'<div class="exp-label">解析</div>{explanation_html}'
             "</section>"
         )

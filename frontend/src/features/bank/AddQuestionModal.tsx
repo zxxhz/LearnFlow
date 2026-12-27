@@ -36,6 +36,7 @@ const TYPE_NAME: Record<string, string> = {
   single: "单选题",
   multi: "多选题",
   judge: "判断题",
+  essay: "简答题",
 };
 
 export default function AddQuestionModal({ open, bankId, bankName, onClose, onSuccess }: Props) {
@@ -48,10 +49,10 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
   const [isAnalyzing, setIsAnalyzing] = useState(false);
 
   // 手动录入表单状态
-  const [qtype, setQtype] = useState<"single" | "multi" | "judge">("single");
+  const [qtype, setQtype] = useState<"single" | "multi" | "judge" | "essay">("single");
   const [title, setTitle] = useState("");
   const [options, setOptions] = useState<string[]>(["", "", "", ""]);
-  const [answer, setAnswer] = useState<string>("A"); // single: "A", multi: "A,B", judge: "A"
+  const [answer, setAnswer] = useState<string>("A"); // single: "A", multi: "A,B", judge: "A", essay: 参考答案原文
   const [explanation, setExplanation] = useState("");
   const [difficulty, setDifficulty] = useState("普通");
 
@@ -122,7 +123,7 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
   };
 
   // --- 手动录入逻辑 ---
-  const handleTypeChange = (newType: "single" | "multi" | "judge") => {
+  const handleTypeChange = (newType: "single" | "multi" | "judge" | "essay") => {
     setQtype(newType);
     setErrorMsg("");
     if (newType === "judge") {
@@ -130,6 +131,8 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
     } else if (newType === "single") {
       const firstAns = answer.split(",")[0] || "A";
       setAnswer(firstAns);
+    } else if (newType === "essay") {
+      setAnswer("");
     } else {
       if (!answer) setAnswer("A");
     }
@@ -194,6 +197,8 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
         setErrorMsg("请选择判断题正确答案（正确或错误）");
         return;
       }
+    } else if (qtype === "essay") {
+      finalOptions = [];
     } else {
       const cleanOpts = options.map((o) => o.trim());
       if (cleanOpts.filter((o) => o).length < 2) {
@@ -452,7 +457,7 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
             <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-50 dark:bg-gray-800/40 p-2.5 rounded-lg border border-gray-200 dark:border-gray-700">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-gray-600 dark:text-gray-300">题型：</span>
-                {(["single", "multi", "judge"] as const).map((t) => (
+                {(["single", "multi", "judge", "essay"] as const).map((t) => (
                   <button
                     key={t}
                     type="button"
@@ -497,7 +502,20 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
               />
             </div>
 
-            {qtype === "judge" ? (
+            {qtype === "essay" ? (
+              <div>
+                <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">
+                  参考答案 <span className="text-[11px] font-normal text-gray-400">（选填，自查用；可留空后续用 AI 补全）</span>
+                </label>
+                <Textarea
+                  rows={4}
+                  value={answer}
+                  onChange={(e) => setAnswer(e.target.value)}
+                  placeholder="简答/主观题的参考答案或评分要点…"
+                  className="text-xs"
+                />
+              </div>
+            ) : qtype === "judge" ? (
               <div>
                 <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5">
                   正确答案 <span className="text-red-500">*</span>（点击选择）
@@ -728,7 +746,7 @@ B. 选项2
 
                       <p className="font-medium text-gray-800 dark:text-gray-200">{q.title}</p>
 
-                      {q.qtype !== "judge" && q.options && q.options.length > 0 && (
+                      {q.qtype !== "judge" && q.qtype !== "essay" && q.options && q.options.length > 0 && (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 pl-2">
                           {q.options.map((opt, optIdx) => {
                             const letter = String.fromCharCode(65 + optIdx);

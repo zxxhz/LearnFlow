@@ -422,6 +422,8 @@ function WrongGroupItem({
   const opts = orderedOptions(q, bankId, shuffle);
   const correctLetters = answerLetters(q.answer);
   const [kpError, setKpError] = useState("");
+  const [selfGrading, setSelfGrading] = useState(false);
+  const qc = useQueryClient();
   const setKp = useMutation({
     mutationFn: (kpId: string) => api.banks.setKnowledgePoint(q.id, kpId),
     onSuccess: () => {
@@ -430,6 +432,20 @@ function WrongGroupItem({
     },
     onError: (e) => setKpError((e as Error).message || "关联知识点失败"),
   });
+  // 主观题（参考答案自查）在错题/分组面板直接重新自评：自评对即移出未掌握错题池
+  const regradeEssay = async (selfPassed: boolean) => {
+    if (selfGrading) return;
+    setSelfGrading(true);
+    setKpError("");
+    try {
+      await api.banks.attempt(q.id, [q.last_answer || "（重新自评）"], false, undefined, selfPassed);
+      onKnowledgeChanged();
+    } catch (e) {
+      setKpError((e as Error).message || "自评失败");
+    } finally {
+      setSelfGrading(false);
+    }
+  };
   const currentKpId = q.knowledge_point_id ?? "";
   const currentKpTitle = currentKpId
     ? targetMap.get(currentKpId)?.title ?? "（知识点已删除）"
@@ -516,8 +532,21 @@ function WrongGroupItem({
       </div>
 
       <div className="mt-2.5 rounded-lg border border-gray-200 bg-white p-2.5 text-xs dark:border-gray-700 dark:bg-gray-900">
+        {q.qtype === "essay" && q.last_answer && (
+          <div className="mb-1.5 whitespace-pre-wrap text-gray-700 dark:text-gray-300">
+            <span className="font-semibold">你的作答：</span>
+            {q.last_answer}
+          </div>
+        )}
         <div className="font-semibold text-green-700 dark:text-green-400">
-          ✅ 正确答案：{correctAnswerLabel(q.qtype, q.answer, q.answer_raw)}
+          {q.qtype === "essay" ? "✅ 参考答案：" : "✅ 正确答案："}
+          {q.qtype === "essay" ? (
+            <span className="font-normal whitespace-pre-wrap text-gray-700 dark:text-gray-300">
+              {correctAnswerLabel(q.qtype, q.answer, q.answer_raw)}
+            </span>
+          ) : (
+            correctAnswerLabel(q.qtype, q.answer, q.answer_raw)
+          )}
         </div>
         <div className="mt-1 text-gray-700 dark:text-gray-300">
           <span className="font-semibold">📖 解析：</span>
@@ -533,6 +562,31 @@ function WrongGroupItem({
           )}
         </div>
       </div>
+
+      {q.qtype === "essay" && (
+        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/50 px-2.5 py-2 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/20">
+          <span className="text-gray-600 dark:text-gray-400">
+            ✍️ 自评题：核对参考答案后按你的实际作答重新自评
+          </span>
+          <Button
+            variant="secondary"
+            className="!py-0.5 !px-2 text-[11px]"
+            disabled={selfGrading}
+            onClick={() => void regradeEssay(true)}
+          >
+            ✓ 我答对了
+          </Button>
+          <Button
+            variant="secondary"
+            className="!py-0.5 !px-2 text-[11px]"
+            disabled={selfGrading}
+            onClick={() => void regradeEssay(false)}
+          >
+            ✗ 我答错了
+          </Button>
+          {selfGrading && <Spinner className="h-3 w-3" />}
+        </div>
+      )}
     </div>
   );
 }

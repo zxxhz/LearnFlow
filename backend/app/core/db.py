@@ -272,6 +272,9 @@ async def init_db() -> None:
             "ALTER TABLE llm_usages ADD COLUMN cache_hit_tokens INTEGER DEFAULT 0",
             # v0.6.1 画像演进乐观锁版本号（后台旧任务不得覆盖人工编辑/重置）
             "ALTER TABLE learner_profiles ADD COLUMN revision INTEGER DEFAULT 0",
+            # v0.6.2 章节刷题：题库挂靠章节（普通字符串列，不建外键）
+            "ALTER TABLE question_banks ADD COLUMN document_id VARCHAR(32) DEFAULT ''",
+            "CREATE INDEX IF NOT EXISTS ix_question_banks_document_id ON question_banks(document_id)",
         ]
         for ddl in migrations:
             try:
@@ -299,6 +302,10 @@ async def init_db() -> None:
                 ),
                 {"ts": _ts()},
             )
+        # v0.6.2 章节挂靠：存量题库 document_id 空串（幂等 UPDATE）
+        await conn.execute(
+            text("UPDATE question_banks SET document_id = '' WHERE document_id IS NULL")
+        )
 
         # v0.5.8 全量体检 P2-9/P3-5/P3-7：唯一索引兜底（进程内锁在多进程/并发窗口
         # 下失效时的 DB 层防线）。存量重复行先就地修复，再建索引；索引创建失败仅

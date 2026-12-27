@@ -1616,6 +1616,176 @@ def main() -> None:
     s, body = call(base, f"/api/banks/{bank_id}", "DELETE")
     check("删除题库", s == 200)
 
+    # 12.2 章节挂靠 + 多题库备份 JSON + 主观题（essay）自评
+    s, body = call(base, "/api/banks/chapter-options")
+    check(
+        "章节挂靠选项含测试章节",
+        s == 200 and any(o["document_id"] == document_id and o["course_id"] == course_id for o in body),
+        str(body)[:150],
+    )
+    backup_payload = {
+        "schemaVersion": 1,
+        "exportedAt": "2026-12-12T14:23:11.139Z",
+        "activeBankId": "bank-a",
+        "banks": [
+            {
+                "id": "bank-empty",
+                "name": "空题库",
+                "results": {"单选": [], "多选": [], "判断": [], "简答": [], "不确定": []},
+            },
+            {
+                "id": "bank-a",
+                "name": "第八章章节作业",
+                "typeOrder": ["单选", "多选", "判断", "简答", "不确定"],
+                "results": {
+                    "单选": [
+                        {
+                            "stem": "sqrt 应包含哪个头文件?\nA. <std>\nB. <cmath>\nC. <string>\nD. <vector>",
+                            "stemContent": [{"type": "text", "text": "sqrt 应包含哪个头文件?"}],
+                            "options": [],
+                            "correctAnswer": "B",
+                            "explanation": "cmath",
+                            "myAnswer": "",
+                            "isWrong": False,
+                        }
+                    ],
+                    "多选": [
+                        {
+                            "stem": "多选连写答案",
+                            "options": [
+                                {"letter": "A", "text": "甲", "content": [{"type": "text", "text": "甲"}]},
+                                {"letter": "B", "text": "乙", "content": [{"type": "text", "text": "乙"}]},
+                                {"letter": "C", "text": "丙", "content": [{"type": "text", "text": "丙"}]},
+                            ],
+                            "correctAnswer": "ABC",
+                            "explanation": "",
+                        }
+                    ],
+                    "判断": [
+                        {
+                            "stem": "虚函数支持动态绑定。",
+                            "options": [{"letter": "F", "text": "错"}],
+                            "correctAnswer": "对",
+                            "explanation": "",
+                        }
+                    ],
+                    "简答": [
+                        {
+                            "stem": "解释封装。",
+                            "stemContent": [{"type": "text", "text": "解释封装。"}],
+                            "options": [],
+                            "correctAnswer": "封装是隐藏内部细节并仅暴露有限接口。",
+                            "explanation": "",
+                        }
+                    ],
+                    "不确定": [
+                        {
+                            "stem": "模板类 Box<T> 使用示例",
+                            "stemContent": [
+                                {"type": "text", "text": "模板类"},
+                                {"type": "break"},
+                                {"type": "text", "text": "Box<T>"},
+                            ],
+                            "options": [],
+                            "correctAnswer": "",
+                            "explanation": "",
+                        }
+                    ],
+                },
+            },
+        ],
+    }
+    backup_bytes = json.dumps(backup_payload, ensure_ascii=False).encode("utf-8")
+    s, body = call_multipart(
+        base,
+        "/api/banks/import/analyze",
+        {},
+        [("file", "备份.json", backup_bytes)],
+    )
+    check(
+        "备份 JSON analyze 拆出 1 个非空题库（5 题 + 1 主观空答案）",
+        s == 200 and len(body.get("bundles") or []) == 1 and body["bundles"][0]["question_count"] == 5
+        and body["bundles"][0]["by_type"].get("essay") == 2,
+        json.dumps(body, ensure_ascii=False)[:220],
+    )
+    s, body = call_multipart(
+        base,
+        "/api/banks/import-bundles",
+        {"document_id": document_id},
+        [("file", "备份.json", backup_bytes)],
+    )
+    check(
+        "备份 JSON 导入并挂靠章节",
+        s == 200 and len(body.get("banks") or []) == 1
+        and body["banks"][0]["document_id"] == document_id
+        and body["banks"][0]["question_count"] == 5
+        and bool(body["banks"][0].get("chapter_label")),
+        json.dumps(body, ensure_ascii=False)[:200],
+    )
+    ch_bank_id = body["banks"][0]["id"] if s == 200 else ""
+    s, body = call(base, f"/api/banks?document_id={document_id}")
+    check(
+        "题库列表按章节过滤只含挂靠题库",
+        s == 200 and len(body) == 1 and body[0]["id"] == ch_bank_id,
+        str(body)[:150],
+    )
+    # 主观题（简答/不确定）模式 + 两段式自评
+    s, body = call(base, f"/api/banks/{ch_bank_id}/round", "POST", {"mode": "essay", "size": 10})
+    check(
+        "简答题模式只抽 essay 且不泄参考答案",
+        s == 200 and len(body["questions"]) == 2
+        and all(q["qtype"] == "essay" and not q.get("answer") for q in body["questions"]),
+        str(body)[:150],
+    )
+    # 抽轮不泄参考答案：按题干找到带参考答案的那道（另一道「不确定」题备份里本就无答案）
+    essay_q = next(
+        (q for q in (body.get("questions") or []) if "封装" in q.get("title", "")),
+        (body.get("questions") or [None])[0] if s == 200 else None,
+    )
+    if essay_q:
+        s, body = call(base, "/api/banks/attempts", "POST", {
+            "question_id": essay_q["id"], "content": ["我的作答"], "self_passed": None,
+        })
+        check(
+            "主观题先核对参考答案不落库（grade_pending）",
+            s == 200 and body.get("grade_pending") is True and "封装" in str(body.get("correct_answer")),
+            str(body)[:150],
+        )
+        s, body = call(base, f"/api/banks/{ch_bank_id}/stats")
+        check("主观题未自评不计入已答", s == 200 and body["answered"] == 0, str(body)[:120])
+        s, body = call(base, "/api/banks/attempts", "POST", {
+            "question_id": essay_q["id"], "content": ["我的作答"], "self_passed": False,
+        })
+        check(
+            "主观题自评答错落库进入错题池",
+            s == 200 and body["passed"] is False and not body.get("grade_pending"),
+            str(body)[:150],
+        )
+        s, body = call(base, f"/api/banks/{ch_bank_id}/wrong")
+        check("主观题自评答错出现在错题池", s == 200 and len(body) == 1 and body[0]["id"] == essay_q["id"], str(body)[:120])
+        s, body = call(base, "/api/banks/attempts", "POST", {
+            "question_id": essay_q["id"], "content": ["我的作答"], "self_passed": True,
+        })
+        s, body = call(base, f"/api/banks/{ch_bank_id}/wrong")
+        check("主观题自评答对移出错题池", s == 200 and body == [], str(body)[:120])
+        s, body = call(base, "/api/banks/attempts", "POST", {"question_id": essay_q["id"], "content": []})
+        check("主观题空作答 → 400", s == 400, str(body)[:120])
+    s, body = call(base, f"/api/banks/{ch_bank_id}/export?format=json")
+    essay_export = next((q for q in body.get("questions", []) if q.get("qtype") == "essay"), {})
+    check(
+        "导出 JSON 保留主观题参考答案",
+        s == 200 and "封装" in str(essay_export.get("answer") or ""),
+        str(essay_export)[:150],
+    )
+    check("章节挂靠题库名含备份题库名称", body.get("name") == "第八章章节作业", str(body.get("name")))
+    s, body = call(base, f"/api/banks/{ch_bank_id}", "PATCH", {"document_id": ""})
+    check("解除章节挂靠", s == 200 and body.get("document_id") == "", str(body)[:120])
+    s, body = call(base, f"/api/banks/{ch_bank_id}", "PATCH", {"document_id": "nope"})
+    check("挂靠不存在章节 → 400", s == 400, str(body)[:120])
+    s, body = call(base, f"/api/banks/{ch_bank_id}", "DELETE")
+    check("删除章节挂靠测试题库", s == 200, str(body)[:120])
+
+
     async def _bank_left():
         from sqlalchemy import func, select
 

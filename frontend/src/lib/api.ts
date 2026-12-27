@@ -46,6 +46,7 @@ import type {
   BankAiLinkOut,
   BankAnalysis,
   BankAttemptResult,
+  BankChapterOption,
   BankExplainSSEEvent,
   BankExportData,
   BankHeatmapOut,
@@ -723,16 +724,30 @@ export const api = {
       fd.append("file", file);
       return request<BankAnalysis>("/banks/import/analyze", { method: "POST", body: fd });
     },
-    import: (file: File, name?: string) => {
+    import: (file: File, name?: string, documentId?: string) => {
       const fd = new FormData();
       fd.append("file", file);
       if (name) fd.append("name", name);
+      if (documentId) fd.append("document_id", documentId);
       return request<Bank>("/banks/import", { method: "POST", body: fd });
     },
+    importBundles: (file: File, documentId?: string) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      if (documentId) fd.append("document_id", documentId);
+      return request<{ ok: boolean; banks: Bank[]; skipped_total: number }>("/banks/import-bundles", {
+        method: "POST",
+        body: fd,
+      });
+    },
+    chapterOptions: () => request<BankChapterOption[]>("/banks/chapter-options"),
     pasteParse: (text: string) =>
       request<PasteParseResponse>("/banks/paste-parse", { method: "POST", ...jsonBody({ text }) }),
-    pasteImport: (name: string, questions: ParsedTextQuestionItem[]) =>
-      request<Bank>("/banks/paste-import", { method: "POST", ...jsonBody({ name, questions }) }),
+    pasteImport: (name: string, questions: ParsedTextQuestionItem[], documentId?: string) =>
+      request<Bank>("/banks/paste-import", {
+        method: "POST",
+        ...jsonBody({ name, questions, ...(documentId ? { document_id: documentId } : {}) }),
+      }),
     addQuestions: (bankId: string, questions: ParsedTextQuestionItem[]) =>
       request<{ ok: boolean; added: number; question_count: number }>(
         `/banks/${bankId}/questions`,
@@ -768,21 +783,29 @@ export const api = {
         body: fd,
       });
     },
-    list: () => request<Bank[]>("/banks"),
+    list: (documentId?: string) =>
+      request<Bank[]>(documentId ? `/banks?document_id=${encodeURIComponent(documentId)}` : "/banks"),
     stats: (id: string) => request<BankStats>(`/banks/${id}/stats`),
     round: (id: string, mode: BankRoundMode, size: number) =>
       request<BankRound>(`/banks/${id}/round`, {
         method: "POST",
         ...jsonBody({ mode, size }),
       }),
-    attempt: (questionId: string, content: string[], is_doubtful?: boolean, attemptId?: string) =>
+    attempt: (
+      questionId: string,
+      content: string[],
+      isDoubtful?: boolean,
+      attemptId?: string,
+      selfPassed?: boolean,
+    ) =>
       request<BankAttemptResult>("/banks/attempts", {
         method: "POST",
         ...jsonBody({
           question_id: questionId,
           content,
-          is_doubtful: is_doubtful ?? false,
+          is_doubtful: isDoubtful ?? false,
           ...(attemptId ? { attempt_id: attemptId } : {}),
+          ...(selfPassed !== undefined ? { self_passed: selfPassed } : {}),
         }),
       }),
     revokeAttempt: (attemptId: string) =>
@@ -833,7 +856,7 @@ export const api = {
         method: "PATCH",
         ...jsonBody({ name }),
       }),
-    update: (id: string, body: { name?: string; ai_prompt?: string }) =>
+    update: (id: string, body: { name?: string; ai_prompt?: string; document_id?: string }) =>
       request<Bank>(`/banks/${id}`, {
         method: "PATCH",
         ...jsonBody(body),

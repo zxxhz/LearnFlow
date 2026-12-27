@@ -22,7 +22,10 @@ function sanitizeQuestion(q: Partial<BankQuestion>): BankQuestion {
   return {
     id: String(q.id ?? ""),
     seq: Number(q.seq ?? 0),
-    qtype: q.qtype === "multi" || q.qtype === "judge" ? q.qtype : "single",
+    qtype:
+      q.qtype === "multi" || q.qtype === "judge" || q.qtype === "essay"
+        ? q.qtype
+        : "single",
     title: String(q.title ?? ""),
     options: Array.isArray(q.options) ? q.options.map((x) => String(x ?? "")) : [],
     difficulty: String(q.difficulty ?? ""),
@@ -114,13 +117,15 @@ export function normalizeExamDraft(raw: unknown, bankId: string): ExamDraft | nu
     : 0;
 
   const validIds = new Set(cleanRound.questions.map((q) => q.id));
+  const qtypeById = new Map(cleanRound.questions.map((q) => [q.id, q.qtype]));
   const answers: Record<string, string[]> = {};
   if (d.answers && typeof d.answers === "object") {
     for (const [qid, val] of Object.entries(d.answers as Record<string, unknown>)) {
       if (!validIds.has(qid) || !Array.isArray(val)) continue;
+      const isEssay = qtypeById.get(qid) === "essay";
       const letters = val
         .filter((x): x is string => typeof x === "string")
-        .map((x) => x.trim().toUpperCase())
+        .map((x) => (isEssay ? x.trim() : x.trim().toUpperCase()))
         .filter(Boolean);
       if (letters.length > 0) answers[qid] = letters;
     }

@@ -36,7 +36,12 @@ from app.models import (
     StudyDay,
     SyncTombstone,
 )
-from app.services.bank import _record_tombstones, bank_lock, get_mastery_threshold, judge_answer
+from app.services.bank import (
+    _record_tombstones,
+    bank_lock,
+    get_mastery_threshold,
+    judge_answer,
+)
 from app.services.mindmap import _mm_lock, normalize_node, sanitize_settings
 from app.models.base import utcnow_iso
 from app.services.relay.config import (
@@ -864,6 +869,9 @@ async def pull_cloud_data_to_local(
                             existing_bank.source_file = b.get("source_file", existing_bank.source_file)
                             existing_bank.question_count = b.get("question_count", existing_bank.question_count)
                             existing_bank.ai_prompt = b.get("ai_prompt", existing_bank.ai_prompt)
+                            # 章节挂靠：云端旧快照缺键时保留本地挂靠，显式给出（含空串）才覆盖
+                            if "document_id" in b:
+                                existing_bank.document_id = str(b.get("document_id") or "")[:32]
                             if cloud_b:
                                 existing_bank.updated_at = cloud_b
                     else:
@@ -873,6 +881,7 @@ async def pull_cloud_data_to_local(
                             source_file=b.get("source_file", ""),
                             question_count=b.get("question_count", 0),
                             ai_prompt=b.get("ai_prompt", ""),
+                            document_id=str(b.get("document_id") or "")[:32],
                             created_at=b.get("created_at") or utcnow_iso(),
                             updated_at=str(b.get("updated_at") or "") or utcnow_iso(),
                             user_id=b.get("user_id", "local"),
@@ -953,8 +962,12 @@ async def pull_cloud_data_to_local(
                             existing_q.updated_at = cloud_updated or existing_q.updated_at
                             # 内容变化 → 与 replace/update_question 同口径全量重判该题全部
                             # 作答（v0.5.8 体检 P2）：否则统计正确率与当前答案口径脱钩，
-                            # 并与 push 形成「双端互相写回陈旧 passed」的乒乓
-                            if existing_q.answer != old_answer or existing_q.options != old_options:
+                            # 并与 push 形成「双端互相写回陈旧 passed」的乒乓。
+                            # 主观题（essay）为参考答案自查，自评结果不因改参考答案而重判。
+                            if (
+                                existing_q.qtype != "essay"
+                                and (existing_q.answer != old_answer or existing_q.options != old_options)
+                            ):
                                 atts = (
                                     await db.scalars(
                                         select(BankAttempt).where(BankAttempt.question_id == str(qid))
