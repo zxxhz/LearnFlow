@@ -181,6 +181,8 @@ def test_auth_and_api():
         assert 'class="lf-card"' in r_home.text
         assert "rotate3d(" in r_home.text and "Math.exp(" in r_home.text
         assert "requestAnimationFrame" in r_home.text
+        assert "event.pointerType && event.pointerType !== 'mouse'" in r_home.text
+        assert "'PointerEvent' in window" in r_home.text and "mousemove" in r_home.text
         assert "nonce-" in r_home.headers.get("content-security-policy", "")
 
         # 未携带 key 访问受保护 API -> 401 JSON

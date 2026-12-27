@@ -1179,8 +1179,8 @@ async def proxy_api_catch_all(request: Request, full_path: str):
 # ----------------------------------------------------
 _HOME_PAGE_SCRIPT = """(function () {
     var frame = document.querySelector('.lf-stage');
+    if (!frame) return;
     var card = frame.firstElementChild;
-    var motion = window.matchMedia('(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)');
     var buffer = 84, limit = 8;
     var x = 0, y = 0, tx = 0, ty = 0, id = 0, last = 0;
     var bounds, radius;
@@ -1216,7 +1216,8 @@ _HOME_PAGE_SCRIPT = """(function () {
     }
 
     function follow(event) {
-        if (!motion.matches || event.pointerType !== 'mouse') return;
+        if (event.pointerType && event.pointerType !== 'mouse') return;
+        if (event.sourceCapabilities && event.sourceCapabilities.firesTouchEvents) return;
         // 始终以静止外框为基准，沿圆角轮廓计算缓冲带距离；鼠标在卡片哪侧，卡片就朝相反方向倾斜躲开
         var w = bounds.width / 2, h = bounds.height / 2;
         var dx = event.clientX - bounds.left - w;
@@ -1248,12 +1249,12 @@ _HOME_PAGE_SCRIPT = """(function () {
         if (event.pointerType === 'touch') reset();
     }, { passive: true });
     window.addEventListener('resize', measure);
-    window.addEventListener('pointermove', follow, { passive: true });
-    document.documentElement.addEventListener('pointerleave', center);
+    var pointers = 'PointerEvent' in window;
+    window.addEventListener(pointers ? 'pointermove' : 'mousemove', follow, { passive: true });
+    document.documentElement.addEventListener(pointers ? 'pointerleave' : 'mouseleave', center);
     window.addEventListener('pointercancel', center);
     window.addEventListener('blur', center);
     document.addEventListener('visibilitychange', reset);
-    motion.addEventListener('change', reset);
 })();"""
 
 
@@ -1323,7 +1324,10 @@ def _render_blank_homepage(nonce: str = "") -> str:
         .lf-stage::after {{
             content: "";
             position: absolute;
-            inset: 4% 3% 1%;
+            inset: 10% 5% 2%;
+            background: rgba(37, 78, 140, .12);
+            filter: blur(14px);
+            pointer-events: none;
             border-radius: inherit;
             z-index: -1;
             box-shadow: 0 12px 24px #20497d17, 0 24px 48px #2854a321,
@@ -1349,7 +1353,8 @@ def _render_blank_homepage(nonce: str = "") -> str:
             background: linear-gradient(145deg, #fff 12%, #f9fbff 56%, #edf5ff);
             transform-origin: 50% 50%;
             box-shadow: inset 0 2px 2px white, inset 0 -3px 5px #b6cced30;
-            font: 800 13cqw/1.2 "Segoe UI", system-ui, sans-serif;
+            font: 800 min(62px, 11vw, 17vh)/1.2 "Segoe UI", system-ui, sans-serif;
+            font-size: 13cqw;
             letter-spacing: -.055em;
         }}
         .lf-title {{

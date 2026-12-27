@@ -470,7 +470,11 @@ def test_homepage_filing_settings_and_app_routes():
         assert "nonce-" in r_home.headers.get("content-security-policy", "")
         assert "rotate3d(" in home and "Math.exp(" in home and "requestAnimationFrame" in home
         assert "buffer = 84" in home and "limit = 8" in home
-        assert "(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)" in home
+        assert "event.pointerType && event.pointerType !== 'mouse'" in home
+        assert "firesTouchEvents" in home
+        assert "'PointerEvent' in window" in home and "mousemove" in home
+        assert "blur(14px)" in home and "13cqw" in home
+        assert "prefers-reduced-motion" not in home
         assert '<footer class="filing">' not in home  # 未配置备案号时不渲染 footer
         assert not (settings.data_dir / "admin_setup_token.txt").exists()
 
