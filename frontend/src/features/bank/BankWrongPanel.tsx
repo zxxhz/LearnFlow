@@ -21,6 +21,7 @@ import {
   TYPE_LABEL,
   answerLetters,
   correctAnswerLabel,
+  getAttemptConflictInfo,
   orderedOptions,
 } from "./bankUtils";
 
@@ -466,7 +467,9 @@ function WrongGroupItem({
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         try {
-          const persisted = await api.banks.getAttempt(attemptId, q.id);
+          const conflictInfo = getAttemptConflictInfo(e);
+          const persisted =
+            conflictInfo?.attempt ?? (await api.banks.getAttempt(attemptId, q.id));
           if (persisted.passed === selfPassed) {
             clearAttemptId(regradeAttemptIdsRef.current, q.id);
             onKnowledgeChanged();

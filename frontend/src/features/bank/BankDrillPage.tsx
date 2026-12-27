@@ -29,6 +29,7 @@ import {
 } from "./bankExamDraft";
 import {
   clockText,
+  getAttemptConflictInfo,
   getExamMinutes,
   getExamSize,
   getShuffleEnabled,
@@ -1587,7 +1588,9 @@ function WrongQuestionItem({
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         try {
-          const persisted = await api.banks.getAttempt(attemptId, curQuestion.id);
+          const conflictInfo = getAttemptConflictInfo(e);
+          const persisted =
+            conflictInfo?.attempt ?? (await api.banks.getAttempt(attemptId, curQuestion.id));
           if (persisted.passed === selfPassed) {
             clearAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
             onRegraded?.(curQuestion.id, persisted);

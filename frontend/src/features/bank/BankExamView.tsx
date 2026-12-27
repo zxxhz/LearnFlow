@@ -31,9 +31,11 @@ import {
   answerLetters,
   clockText,
   correctAnswerLabel,
+  exportQuestionFor,
   formatDuration,
   orderedOptions,
 } from "./bankUtils";
+import { loadExamMedia, saveExamMedia } from "./bankExamMedia";
 
 interface AnswerInfo {
   answer: string;
@@ -112,6 +114,13 @@ export default function BankExamView({
   const [usedSeconds, setUsedSeconds] = useState(0);
   const [retrying, setRetrying] = useState(false);
   const [submitFatalError, setSubmitFatalError] = useState("");
+  // 自动交卷保存失败后冻结 0 秒作答：只允许重试当时快照，不再接受改答案
+  const [frozen, setFrozen] = useState<{
+    answers: Record<string, string[]>;
+    auto: boolean;
+  } | null>(null);
+  // 配图恢复完成标志：避免恢复前把空配图写回缓存覆盖 IndexedDB 里的旧配图
+  const [mediaHydrated, setMediaHydrated] = useState(false);
   const submittingRef = useRef(false);
   // 每道题本次考试提交的 attempt_id（按 question id 记录）：失败重试复用，整卷完成/退出清理；
   // 从草稿恢复时沿用草稿中保存的 ID（提交中断恢复后同 ID 幂等，不重复落库）
@@ -129,24 +138,93 @@ export default function BankExamView({
   const current = questions[idx];
   const answeredCount = Object.values(answers).filter((a) => a && a.length > 0).length;
 
-  // 整卷倒计时（仅作答阶段走表）
+  // 整卷倒计时（仅作答阶段走表；自动交卷冻结后停止走表）
   useEffect(() => {
-    if (phase !== "taking") return;
+    if (phase !== "taking" || frozen) return;
     const t = setInterval(() => {
       elapsedRef.current += 1;
       setElapsed(elapsedRef.current);
       setRemaining((r) => Math.max(0, r - 1));
     }, 1000);
     return () => clearInterval(t);
-  }, [phase]);
+  }, [phase, frozen]);
+
+  // 题目配图 data URL 单独存 IndexedDB（不占 localStorage 草稿配额）
+  useEffect(() => {
+    if (!mediaHydrated) return;
+    const media: Record<string, string[]> = {};
+    for (const q of questions) {
+      if (Array.isArray(q.images) && q.images.length > 0) media[q.id] = q.images;
+    }
+    if (Object.keys(media).length === 0) return;
+    void saveExamMedia(bank.id, media);
+  }, [bank.id, questions, mediaHydrated]);
+
+  // 草稿恢复时配图不在 localStorage：优先从 IndexedDB 取回，失败再按题库导出数据重取
+  useEffect(() => {
+    const missing = questions.filter((q) => !q.images || q.images.length === 0);
+    if (missing.length === 0) {
+      setMediaHydrated(true);
+      return;
+    }
+    let cancelled = false;
+    const applyMedia = (media: Record<string, string[]>) => {
+      setQuestions((prev) =>
+        prev.map((q) => {
+          if (q.images && q.images.length > 0) return q;
+          const imgs = Array.isArray(media[q.id])
+            ? media[q.id].filter(
+                (s): s is string => typeof s === "string" && s.startsWith("data:image/"),
+              )
+            : [];
+          return imgs.length > 0 ? { ...q, images: imgs } : q;
+        }),
+      );
+    };
+    void (async () => {
+      try {
+        const cached = await loadExamMedia(bank.id);
+        if (cancelled) return;
+        if (cached) {
+          applyMedia(cached);
+          const stillMissing = missing.filter((q) => !(cached[q.id]?.length > 0));
+          if (stillMissing.length === 0) return;
+        }
+        try {
+          const exp = await api.banks.getExportData(bank.id);
+          if (cancelled) return;
+          const fallback: Record<string, string[]> = {};
+          for (const q of missing) {
+            if (cached?.[q.id]?.length) continue;
+            const matched = exportQuestionFor(exp, q);
+            const imgs = Array.isArray(matched?.images)
+              ? matched.images.filter(
+                  (s): s is string => typeof s === "string" && s.startsWith("data:image/"),
+                )
+              : [];
+            if (imgs.length > 0) fallback[q.id] = imgs;
+          }
+          if (Object.keys(fallback).length > 0) applyMedia(fallback);
+        } catch {
+          /* 配图恢复失败不影响作答 */
+        }
+      } finally {
+        if (!cancelled) setMediaHydrated(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bank.id, questions.length]);
 
   // 时间到自动交卷
   useEffect(() => {
-    if (phase === "taking" && remaining <= 0 && !submittingRef.current && !submitFatalError) {
+    if (phase === "taking" && remaining <= 0 && !submittingRef.current && !frozen) {
       void submitExam(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [remaining, phase, submitFatalError]);
+  }, [remaining, phase, frozen]);
 
   // 提交中刷新恢复：继续提交剩余题目（已成功题目跳过，失败题复用原 attempt_id 幂等重试）
   useEffect(() => {
@@ -196,12 +274,12 @@ export default function BankExamView({
     );
   }
 
-  // 首次进入即保存草稿；每题选择 / 切题时立即落盘
+  // 首次进入即保存草稿；每题选择 / 切题时立即落盘（自动交卷冻结后不再改写快照）
   useEffect(() => {
-    if (phase !== "taking") return;
+    if (phase !== "taking" || frozen) return;
     persistTakingDraft();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, answers, idx]);
+  }, [phase, answers, idx, frozen]);
 
   // 提交阶段随时落盘已成功结果与失败 attempt_id，防止「提交中断 → 草稿恢复」丢失结果、
   // 换新 ID 重复计分；全部成功并进入报告时再统一清理草稿与 attempt_id
@@ -218,9 +296,9 @@ export default function BankExamView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, submitErrors, results, autoSubmitted]);
 
-  // 倒计时/用时按 5 秒节流落盘，同时页面隐藏/关闭前冲刷
+  // 倒计时/用时按 5 秒节流落盘，同时页面隐藏/关闭前冲刷（冻结后不再覆盖快照）
   useEffect(() => {
-    if (phase !== "taking") return;
+    if (phase !== "taking" || frozen) return;
     const t = setInterval(() => persistTakingDraft(), 5000);
     const flush = () => persistTakingDraft();
     window.addEventListener("beforeunload", flush);
@@ -231,7 +309,7 @@ export default function BankExamView({
       document.removeEventListener("visibilitychange", flush);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase]);
+  }, [phase, frozen]);
 
   const handleReportExit = () => {
     attemptIdsRef.current = {};
@@ -243,10 +321,11 @@ export default function BankExamView({
   async function submitQuestionAttempt(
     q: BankQuestion,
     attemptId: string,
+    sourceAnswers: Record<string, string[]>,
   ): Promise<BankAttemptResult> {
     const r = await api.banks.attempt(
       q.id,
-      answers[q.id],
+      sourceAnswers[q.id],
       false,
       attemptId,
       q.qtype === "essay" ? false : undefined,
@@ -262,11 +341,14 @@ export default function BankExamView({
     submittingRef.current = true;
     setConfirmSubmitOpen(false);
     setSubmitFatalError("");
+    // 自动交卷冻结后只重试冻结时的快照，不接受 0 秒后继续修改的答案
+    const effectiveAnswers = frozen?.answers ?? answers;
+    const effectiveAuto = frozen?.auto ?? auto;
     // 发送前一次性生成全部已答题目的 attempt_id：即使含长解析的完整草稿超出
     // localStorage 配额，恢复提交中断时仍能复用原 ID 幂等续交，不会换新 ID 重复计分。
     const candidateAttemptIds: Record<string, string> = { ...attemptIdsRef.current };
     for (const q of questions) {
-      const answered = (answers[q.id]?.length ?? 0) > 0;
+      const answered = (effectiveAnswers[q.id]?.length ?? 0) > 0;
       if (!answered) continue;
       if (resultsRef.current[q.id]?.attempt_id) {
         candidateAttemptIds[q.id] = resultsRef.current[q.id].attempt_id;
@@ -282,7 +364,7 @@ export default function BankExamView({
         bank.id,
         buildExamDraft({
           round: { ...round, questions },
-          answers,
+          answers: effectiveAnswers,
           idx,
           remaining,
           elapsed: elapsedRef.current,
@@ -291,15 +373,23 @@ export default function BankExamView({
           attemptIds: candidateAttemptIds,
           results: resultsRef.current,
           submitErrors: submitErrorsRef.current,
-          autoSubmit: auto,
+          autoSubmit: effectiveAuto,
         }),
-        { attemptIds: { ...candidateAttemptIds }, autoSubmit: auto },
+        { attemptIds: { ...candidateAttemptIds }, autoSubmit: effectiveAuto },
       );
       if (!draftSaved) {
         submittingRef.current = false;
-        setSubmitFatalError(
-          "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，请清理浏览器存储后重试。",
-        );
+        if (effectiveAuto) {
+          // 时间到自动交卷也保存失败：冻结当前快照，停表并禁止继续编辑
+          setFrozen({ answers: { ...effectiveAnswers }, auto: true });
+          setSubmitFatalError(
+            "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。考试时间已到，作答已冻结；请清理浏览器存储后点击「重试交卷」。",
+          );
+        } else {
+          setSubmitFatalError(
+            "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，请清理浏览器存储后重试。",
+          );
+        }
         return;
       }
     } else {
@@ -307,7 +397,7 @@ export default function BankExamView({
       // 失败保持提交页并展示错误与重试入口，不能停在加载态。
       const submitStateSaved = saveExamSubmitState(bank.id, {
         attemptIds: { ...candidateAttemptIds },
-        autoSubmit: auto,
+        autoSubmit: effectiveAuto,
       });
       if (!submitStateSaved) {
         submittingRef.current = false;
@@ -318,19 +408,24 @@ export default function BankExamView({
       }
     }
     attemptIdsRef.current = candidateAttemptIds;
-    setAutoSubmitted(auto);
+    if (frozen) {
+      setAnswers(frozen.answers);
+    }
+    setAutoSubmitted(effectiveAuto);
     setPhase("submitting");
 
     // 顺序提交已答题（未答题不提交），逐题收集结果与失败信息
     const nextResults: Record<string, BankAttemptResult> = { ...results };
     const nextErrors: Record<string, string> = {};
-    const toSubmit = questions.filter((q) => (answers[q.id]?.length ?? 0) > 0 && !nextResults[q.id]);
+    const toSubmit = questions.filter(
+      (q) => (effectiveAnswers[q.id]?.length ?? 0) > 0 && !nextResults[q.id],
+    );
     for (const q of toSubmit) {
       try {
         const attemptId = getOrCreateAttemptId(attemptIdsRef.current, q.id);
         // 请求发出前尽力落盘已提交进度；轻量 submit state 已先行保存全部 ID，兜底防重复
-        persistTakingDraft({ results: nextResults, submitErrors: nextErrors, autoSubmit: auto });
-        const r = await submitQuestionAttempt(q, attemptId);
+        persistTakingDraft({ results: nextResults, submitErrors: nextErrors, autoSubmit: effectiveAuto });
+        const r = await submitQuestionAttempt(q, attemptId, effectiveAnswers);
         // 不逐题清除 attempt_id：整卷提交完成后再统一清理，防止提交中刷新丢失结果后换新 ID 重复计分
         nextResults[q.id] = r;
         setResults({ ...nextResults });
@@ -411,7 +506,7 @@ export default function BankExamView({
       try {
         // 复用首次提交失败时保存的 attempt_id：同 ID 幂等，不产生重复作答记录
         const attemptId = getOrCreateAttemptId(attemptIdsRef.current, q.id);
-        const r = await submitQuestionAttempt(q, attemptId);
+        const r = await submitQuestionAttempt(q, attemptId, frozen?.answers ?? answers);
         nextResults[q.id] = r;
         delete nextErrors[q.id];
         setResults({ ...nextResults });
@@ -442,7 +537,7 @@ export default function BankExamView({
   }
 
   function toggleOption(letter: string) {
-    if (phase !== "taking" || !current) return;
+    if (phase !== "taking" || !current || frozen) return;
     setAnswers((prev) => {
       const cur = prev[current.id] ?? [];
       if (current.qtype === "multi") {
@@ -784,13 +879,23 @@ export default function BankExamView({
           className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300"
         >
           <span>⚠️ {submitFatalError}</span>
-          <Button
-            variant="secondary"
-            className="!py-1 text-xs"
-            onClick={() => setSubmitFatalError("")}
-          >
-            我知道了
-          </Button>
+          {frozen ? (
+            <Button
+              variant="secondary"
+              className="!py-1 text-xs"
+              onClick={() => void submitExam(true)}
+            >
+              ↻ 重试交卷
+            </Button>
+          ) : (
+            <Button
+              variant="secondary"
+              className="!py-1 text-xs"
+              onClick={() => setSubmitFatalError("")}
+            >
+              我知道了
+            </Button>
+          )}
         </div>
       )}
       <div className="mb-4 h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
@@ -829,6 +934,7 @@ export default function BankExamView({
                 <textarea
                   rows={4}
                   value={picked.join("\n")}
+                  disabled={!!frozen}
                   onChange={(e) =>
                     setAnswers((prev) => ({
                       ...prev,
@@ -836,7 +942,7 @@ export default function BankExamView({
                     }))
                   }
                   placeholder="在这里写下你的思路或完整答案…"
-                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500 disabled:bg-gray-50 disabled:text-gray-600 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100 dark:disabled:bg-gray-800/60 dark:disabled:text-gray-400"
                 />
               </div>
             ) : (
@@ -848,7 +954,8 @@ export default function BankExamView({
                       key={opt.letter}
                       type="button"
                       onClick={() => toggleOption(opt.letter)}
-                      className={`drill-option-btn flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
+                      disabled={!!frozen}
+                      className={`drill-option-btn flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition disabled:cursor-not-allowed ${
                         isPicked
                           ? "border-brand-500 bg-brand-50 font-medium text-brand-800 dark:border-brand-400 dark:bg-brand-900/30 dark:text-brand-300"
                           : "border-gray-200 bg-white text-gray-700 hover:border-gray-300 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:border-gray-600"
@@ -871,7 +978,9 @@ export default function BankExamView({
             )}
 
             <p className="mt-2 text-[11px] text-gray-400 dark:text-gray-500">
-              {isEssay
+              {frozen
+                ? "考试时间已到，作答已冻结；请清理浏览器存储后点击「重试交卷」。"
+                : isEssay
                 ? "简答题：交卷后展示参考答案，主观题按自评为未通过暂存错题池，可在错题本中重新自评。"
                 : current.qtype === "multi"
                 ? "多选题：可选择多个选项，点击已选项可取消；交卷前可随时修改。"
@@ -943,6 +1052,7 @@ export default function BankExamView({
           <Button
             variant="danger"
             className="mt-3 w-full"
+            disabled={!!frozen}
             onClick={() => setConfirmSubmitOpen(true)}
           >
             📤 交卷

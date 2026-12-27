@@ -46,9 +46,8 @@ function sanitizeQuestion(q: Partial<BankQuestion>): BankQuestion {
     title: String(q.title ?? ""),
     options: Array.isArray(q.options) ? q.options.map((x) => String(x ?? "")) : [],
     difficulty: String(q.difficulty ?? ""),
-    images: Array.isArray(q.images)
-      ? q.images.filter((s): s is string => typeof s === "string" && s.startsWith("data:image/"))
-      : [],
+    // 配图 data URL 体积极大，不写入 localStorage 草稿；恢复草稿时按题库导出数据重新取图
+    images: [],
     is_favorite: !!q.is_favorite,
     is_key: !!q.is_key,
     is_slain: !!q.is_slain,

@@ -10,7 +10,7 @@ import re
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -635,6 +635,30 @@ async def draw_round(
 async def submit_attempt(
     body: BankAttemptRequest, db: AsyncSession = Depends(get_db)
 ):
+    def _attempt_result(att: BankAttempt, q: BankQuestion) -> BankAttemptResult:
+        return BankAttemptResult(
+            attempt_id=att.id,
+            passed=bool(att.passed),
+            is_doubtful=bool(att.is_doubtful),
+            user_answer=att.content,
+            answer=q.answer,
+            correct_answer=bank_service.format_correct_answer(q),
+            answer_raw=q.answer_raw,
+            explanation=q.explanation,
+            ai_explanation=q.ai_explanation or "",
+        )
+
+    def _conflict_response(att: BankAttempt, q: BankQuestion) -> JSONResponse:
+        """409 携带判冲突端（本地）原记录，客户端无需再查云端/本地即可确认。"""
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "该作答已按原自评结果落库，如需改评请重新提交",
+                "conflict_source": "local",
+                "conflict": _attempt_result(att, q).model_dump(),
+            },
+        )
+
     # issue 07：请求可携带 attempt_id（网页端/重试/云端备份贯穿同一 ID）；限安全字符集
     requested_id = (body.attempt_id or "").strip()
     if requested_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", requested_id):
@@ -663,21 +687,8 @@ async def submit_attempt(
                     and body.self_passed is not None
                     and bool(existing_att.passed) != bool(body.self_passed)
                 ):
-                    raise HTTPException(
-                        status_code=409,
-                        detail="该作答已按原自评结果落库，如需改评请重新提交",
-                    )
-                return BankAttemptResult(
-                    attempt_id=existing_att.id,
-                    passed=bool(existing_att.passed),
-                    is_doubtful=bool(existing_att.is_doubtful),
-                    user_answer=existing_att.content,
-                    answer=q.answer,
-                    correct_answer=bank_service.format_correct_answer(q),
-                    answer_raw=q.answer_raw,
-                    explanation=q.explanation,
-                    ai_explanation=q.ai_explanation or "",
-                )
+                    return _conflict_response(existing_att, q)
+                return _attempt_result(existing_att, q)
         if q.qtype == QUESTION_ESSAY:
             # 主观题：先返回参考答案自查；self_passed 为 None 时尚未落库（grade_pending），
             # 学员核对参考答案后自评 True/False 再带自评结果提交落库。

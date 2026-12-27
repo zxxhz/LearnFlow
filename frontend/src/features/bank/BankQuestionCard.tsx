@@ -7,7 +7,7 @@ import MarkdownLite from "../../components/MarkdownLite";
 import EditQuestionModal from "./EditQuestionModal";
 import BankMarkButtons from "./BankMarkButtons";
 import BankQuestionImages from "./BankQuestionImages";
-import { orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
+import { getAttemptConflictInfo, orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
 import { ApiError, api } from "../../lib/api";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
@@ -260,9 +260,11 @@ export default function BankQuestionCard({
       onAnswered(r, []);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
-        // 同 ID 已按原自评落库：查回持久化结果，请用户确认后再改评（不能直接返回旧评分误导）
+        // 同 ID 已按原自评落库：409 携带判冲突端记录时直接使用；旧版本无 payload 再回查。
         try {
-          const persisted = await api.banks.getAttempt(attemptId, question.id);
+          const conflictInfo = getAttemptConflictInfo(e);
+          const persisted =
+            conflictInfo?.attempt ?? (await api.banks.getAttempt(attemptId, question.id));
           if (persisted.passed === selfPassed) {
             clearAttemptId(attemptIdsRef.current, attemptKey);
             setEssayText(persisted.user_answer || "");

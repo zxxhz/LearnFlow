@@ -274,10 +274,42 @@ async function requestText(path: string): Promise<string> {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, public status: number) {
+  constructor(
+    message: string,
+    public status: number,
+    public data?: unknown,
+  ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+/** 解析 409 冲突响应中服务端携带的判冲突端记录，避免改查本地记录时掩盖云端冲突。 */
+export function getAttemptConflictInfo(
+  err: unknown,
+): { attempt: BankAttemptResult; source?: string } | null {
+  if (!(err instanceof ApiError) || err.status !== 409) return null;
+  const data = err.data;
+  if (!data || typeof data !== "object") return null;
+  const raw = (data as Record<string, unknown>).conflict;
+  if (!raw || typeof raw !== "object") return null;
+  const c = raw as Partial<BankAttemptResult>;
+  if (typeof c.attempt_id !== "string" || typeof c.passed !== "boolean") return null;
+  const source = (data as Record<string, unknown>).conflict_source;
+  return {
+    attempt: {
+      attempt_id: c.attempt_id,
+      passed: c.passed,
+      is_doubtful: !!c.is_doubtful,
+      user_answer: typeof c.user_answer === "string" ? c.user_answer : undefined,
+      answer: typeof c.answer === "string" ? c.answer : "",
+      correct_answer: typeof c.correct_answer === "string" ? c.correct_answer : "",
+      answer_raw: typeof c.answer_raw === "string" ? c.answer_raw : "",
+      explanation: typeof c.explanation === "string" ? c.explanation : "",
+      ai_explanation: typeof c.ai_explanation === "string" ? c.ai_explanation : undefined,
+    },
+    source: typeof source === "string" ? source : undefined,
+  };
 }
 
 function isHttpStatus(err: unknown, code: number): boolean {
@@ -301,8 +333,10 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   });
   if (!res.ok) {
     let detail = `请求失败（HTTP ${res.status}）`;
+    let payload: unknown = undefined;
     try {
       const j = await res.json();
+      payload = j;
       if (j?.detail) {
         detail =
           typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
@@ -314,7 +348,7 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
       // 令牌失效（如局域网令牌被轮换）：清缓存并广播，AuthGate 引导用户粘贴新令牌
       notifyAuthExpired();
     }
-    throw new ApiError(detail, res.status);
+    throw new ApiError(detail, res.status, payload);
   }
   if (res.status === 204) return undefined as T;
   const data = (await res.json()) as T;

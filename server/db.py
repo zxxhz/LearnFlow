@@ -879,6 +879,9 @@ class RelayDatabase:
                         (_did, now_str),
                     )
                 _tomb_ids |= _filtered_doc_ids
+                # 已存云端题库若挂靠在被过滤的已删课程章节上，必须同事务解绑并推进版本，
+                # 不能只写章节墓碑等后续更新；否则已有题库继续引用已删章节。
+                _unbind_banks_from_documents(sorted(_filtered_doc_ids), now_str)
             _existing_doc_ts = _fetch_existing_ts(
                 "documents", [str(d["id"]) for d in documents if d.get("id")]
             )

@@ -434,13 +434,27 @@ async def polish_bank_prompt(request: Request):
 @app.post("/api/banks/attempts")
 async def submit_bank_attempt(body: BankAttemptRequest):
     """提交作答并即时判分（服务端独立运行直接判题落库，离线与多端同步全闭环）。"""
+    def _conflict_response(
+        conflict: Optional[dict[str, Any]],
+        source: str,
+        detail: str = "该作答已按原自评结果落库，如需改评请重新提交",
+    ) -> JSONResponse:
+        """409 显式携带判冲突端记录及来源，避免客户端改查另一端时掩盖双端评分差异。"""
+        content: dict[str, Any] = {
+            "detail": detail,
+            "conflict_source": source,
+        }
+        if isinstance(conflict, dict) and conflict:
+            content["conflict"] = conflict
+        return JSONResponse(status_code=409, content=content)
+
     # 转发本地前先查云端同 attempt_id 记录：跨端同 ID 已按相反自评落库时直接报 409，
     # 避免本地按新结果写入后才在备份阶段被云端静默保留旧结果。
     if body.attempt_id and body.self_passed is not None:
         try:
             existing = await relay_db.get_bank_attempt(body.attempt_id.strip(), body.question_id)
         except AttemptConflictError as e:
-            raise HTTPException(status_code=409, detail=str(e)) from e
+            return _conflict_response(None, "cloud", str(e))
         except LookupError:
             existing = None
         if existing is not None:
@@ -450,10 +464,7 @@ async def submit_bank_attempt(body: BankAttemptRequest):
                 and str(q.get("qtype") or "") == "essay"
                 and bool(existing.get("passed")) != bool(body.self_passed)
             ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="该作答已按原自评结果落库，如需改评请重新提交",
-                )
+                return _conflict_response(existing, "cloud")
 
     # 云端原生（本地节点离线）：按同一 attempt_id 幂等落库；判分以云端结果为准
     def _submit_cloud() -> dict[str, Any]:
@@ -477,7 +488,14 @@ async def submit_bank_attempt(body: BankAttemptRequest):
                     # issue 07：贯穿同一作答 ID，并保存本地权威判分结果（不重新判分）
                     await _backup_attempt_to_cloud(body, resp_body, status_code)
                 except AttemptConflictError as e:
-                    raise HTTPException(status_code=409, detail=str(e)) from e
+                    conflict = None
+                    try:
+                        conflict = await relay_db.get_bank_attempt(
+                            str(body.attempt_id or "").strip(), body.question_id
+                        )
+                    except Exception:
+                        pass
+                    return _conflict_response(conflict, "cloud", str(e))
                 except Exception as e:
                     logger.warning("作答云端备份落库失败（不影响本地结果）: %s", e)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
@@ -490,7 +508,14 @@ async def submit_bank_attempt(body: BankAttemptRequest):
         result = await _submit_cloud()
         return result
     except AttemptConflictError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        conflict = None
+        try:
+            conflict = await relay_db.get_bank_attempt(
+                str(body.attempt_id or "").strip(), body.question_id
+            )
+        except Exception:
+            pass
+        return _conflict_response(conflict, "cloud", str(e))
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:

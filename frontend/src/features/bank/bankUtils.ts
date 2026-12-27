@@ -1,5 +1,6 @@
 // 题库前端共用工具：题型文案、选项展示层乱序（按题库持久化）、答案格式化、时间格式化
-import type { BankQuestion, BankQuestionType } from "../../lib/types";
+import type { BankExportData, BankQuestion, BankQuestionType } from "../../lib/types";
+export { getAttemptConflictInfo } from "../../lib/api";
 
 export const TYPE_LABEL: Record<string, string> = {
   single: "单选",
@@ -205,4 +206,11 @@ export function clockText(totalSeconds: number): string {
   const mm = String(m).padStart(2, "0");
   const ss = String(sec).padStart(2, "0");
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** 从题库导出数据按原序号/题干题型匹配题目，用于草稿恢复时补回被剥离的题干配图 */
+export function exportQuestionFor(exp: BankExportData, q: BankQuestion) {
+  const bySeq = exp.questions[q.seq - 1];
+  if (bySeq && bySeq.title === q.title && bySeq.qtype === q.qtype) return bySeq;
+  return exp.questions.find((x) => x.title === q.title && x.qtype === q.qtype) ?? null;
 }
