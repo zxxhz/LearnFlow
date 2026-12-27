@@ -41,7 +41,7 @@ from server.auth import (
     render_token_entry_html,
 )
 from server.config import settings
-from server.db import question_content_digest, relay_db
+from server.db import AttemptConflictError, question_content_digest, relay_db
 from server.llm import dispatch_ai_request, server_llm_service
 from server.prompt import DEFAULT_BANK_AI_PROMPT, build_server_explain_messages, judge_answer
 from server.tenancy import (
@@ -464,10 +464,34 @@ async def submit_bank_attempt(body: BankAttemptRequest):
     try:
         result = await _submit_cloud()
         return result
+    except AttemptConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/banks/attempts/{attempt_id}")
+async def get_bank_attempt(attempt_id: str, request: Request):
+    """按 attempt_id 查询已落库作答（供客户端在改评前确认原结果）；不存在 404。"""
+    question_id = (request.query_params.get("question_id") or "").strip()
+    if tunnel_manager.is_worker_online():
+        try:
+            qs = f"?question_id={urllib.parse.quote(question_id)}" if question_id else ""
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/banks/attempts/{attempt_id}{qs}"
+            )
+            if status_code != 404 or question_id:
+                return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("查询作答隧道转发本地失败，回退云端: %s", e)
+    try:
+        return await relay_db.get_bank_attempt(attempt_id, question_id=question_id or None)
+    except AttemptConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 async def _backup_attempt_to_cloud(body: BankAttemptRequest, resp_body: bytes, status_code: int) -> None:

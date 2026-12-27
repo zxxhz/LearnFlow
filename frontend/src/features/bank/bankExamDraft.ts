@@ -22,9 +22,18 @@ export interface ExamDraft {
   savedAt?: number;
 }
 
+/** 交卷进度的轻量持久化结构：只保存 attempt_id 与自动交卷标记，避免被长解析结果挤爆配额 */
+export interface ExamSubmitState {
+  attemptIds: Record<string, string>;
+  autoSubmit?: boolean;
+  savedAt?: number;
+}
+
 const EXAM_DRAFT_PREFIX = "learnflow.bank-exam-draft.";
+const EXAM_SUBMIT_PREFIX = "learnflow.bank-exam-submit.";
 
 export const examDraftKey = (bankId: string) => `${EXAM_DRAFT_PREFIX}${bankId}`;
+export const examSubmitKey = (bankId: string) => `${EXAM_SUBMIT_PREFIX}${bankId}`;
 
 function sanitizeQuestion(q: Partial<BankQuestion>): BankQuestion {
   return {
@@ -219,22 +228,96 @@ export function loadExamDraft(bankId: string): ExamDraft | null {
   try {
     const raw = localStorage.getItem(examDraftKey(bankId));
     if (!raw) return null;
-    return normalizeExamDraft(JSON.parse(raw), bankId);
+    const draft = normalizeExamDraft(JSON.parse(raw), bankId);
+    if (!draft) return null;
+    const submitState = loadExamSubmitState(bankId);
+    if (submitState) {
+      return {
+        ...draft,
+        ...(Object.keys(attemptIdsOf(draft.attemptIds, submitState.attemptIds)).length > 0
+          ? { attemptIds: attemptIdsOf(draft.attemptIds, submitState.attemptIds) }
+          : {}),
+        ...(submitState.autoSubmit ? { autoSubmit: true } : {}),
+      };
+    }
+    return draft;
   } catch {
     // JSON 解析失败 / localStorage 不可用：静默忽略
     return null;
   }
 }
 
-export function saveExamDraft(bankId: string, draft: ExamDraft | null): void {
+function attemptIdsOf(
+  a: Record<string, string> | undefined,
+  b: Record<string, string> | undefined,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const source of [a, b]) {
+    if (!source || typeof source !== "object") continue;
+    for (const [qid, aid] of Object.entries(source)) {
+      if (typeof aid === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(aid)) merged[qid] = aid;
+    }
+  }
+  return merged;
+}
+
+/** 保存模考草稿；返回是否成功（配额满/隐私模式失败时调用方需感知） */
+export function saveExamDraft(bankId: string, draft: ExamDraft | null): boolean {
   try {
     if (!draft) localStorage.removeItem(examDraftKey(bankId));
     else localStorage.setItem(examDraftKey(bankId), JSON.stringify(draft));
+    return true;
   } catch {
-    // 隐私模式 / 配额满：静默忽略，不影响答题
+    // 隐私模式 / 配额满：返回失败由调用方决定是否继续
+    return false;
   }
 }
 
 export function clearExamDraft(bankId: string): void {
   saveExamDraft(bankId, null);
+  clearExamSubmitState(bankId);
+}
+
+export function loadExamSubmitState(bankId: string): ExamSubmitState | null {
+  try {
+    const raw = localStorage.getItem(examSubmitKey(bankId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ExamSubmitState> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const attemptIds = attemptIdsOf(parsed.attemptIds, undefined);
+    if (Object.keys(attemptIds).length === 0 && !parsed.autoSubmit) return null;
+    return {
+      attemptIds,
+      ...(parsed.autoSubmit ? { autoSubmit: true } : {}),
+      savedAt:
+        typeof parsed.savedAt === "number" && Number.isFinite(parsed.savedAt)
+          ? parsed.savedAt
+          : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 保存轻量交卷进度（全部待提交 attempt_id）；返回是否成功，失败时调用方不得发请求 */
+export function saveExamSubmitState(bankId: string, state: ExamSubmitState): boolean {
+  try {
+    const payload: ExamSubmitState = {
+      attemptIds: { ...state.attemptIds },
+      ...(state.autoSubmit ? { autoSubmit: true } : {}),
+      savedAt: Date.now(),
+    };
+    localStorage.setItem(examSubmitKey(bankId), JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearExamSubmitState(bankId: string): void {
+  try {
+    localStorage.removeItem(examSubmitKey(bankId));
+  } catch {
+    /* ignore */
+  }
 }

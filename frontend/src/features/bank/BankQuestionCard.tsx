@@ -8,7 +8,7 @@ import EditQuestionModal from "./EditQuestionModal";
 import BankMarkButtons from "./BankMarkButtons";
 import BankQuestionImages from "./BankQuestionImages";
 import { orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
 import type { BankAttemptResult, BankQuestion, BankQuestionUpdateOut } from "../../lib/types";
@@ -81,6 +81,11 @@ export default function BankQuestionCard({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [selfGrading, setSelfGrading] = useState(false);
+  // 改评冲突：同一 attempt_id 已按原自评落库，用户改选相反结果前先确认原结果
+  const [regradeConflict, setRegradeConflict] = useState<{
+    requested: boolean;
+    persisted: BankAttemptResult;
+  } | null>(null);
   // 本题当前待确认的 attempt_id：网络失败重试复用；切换选项/存疑状态/成功/撤回后清理
   const attemptIdsRef = useRef<Record<string, string>>({});
   const attemptKey = curQuestion.id;
@@ -220,16 +225,23 @@ export default function BankQuestionCard({
   }
 
   /** 主观题学员自评：核对参考答案后点「我答对了 / 我答错了」落库 */
-  async function submitSelfGrade(selfPassed: boolean) {
+  async function submitSelfGrade(selfPassed: boolean, options?: { freshAttemptId?: boolean }) {
     if (selfGrading) return;
+    if (options?.freshAttemptId) {
+      // 用户已确认改评：放弃旧 attempt_id，以新 ID 落库相反自评结果
+      clearAttemptId(attemptIdsRef.current, attemptKey);
+      setRegradeConflict(null);
+    }
     setSelfGrading(true);
     setError("");
+    // 提交期间锁定作答文本，忽略期间可能到达的旧响应覆盖新文本
+    const submittedText = essayText;
+    // 复用提交/上次自评已生成的 attempt_id：断网重试同 ID 幂等，不重复计数
+    const attemptId = getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
     try {
-      // 复用提交/上次自评已生成的 attempt_id：断网重试同 ID 幂等，不重复计数
-      const attemptId = getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
       const r = await api.banks.attempt(
         question.id,
-        [essayText],
+        [submittedText],
         isDoubtful,
         attemptId,
         selfPassed,
@@ -239,6 +251,7 @@ export default function BankQuestionCard({
         return;
       }
       clearAttemptId(attemptIdsRef.current, attemptKey);
+      setRegradeConflict(null);
       setResult(r);
       if (r.ai_explanation && !aiText) {
         setAiText(r.ai_explanation);
@@ -246,10 +259,35 @@ export default function BankQuestionCard({
       }
       onAnswered(r, []);
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        // 同 ID 已按原自评落库：查回持久化结果，请用户确认后再改评（不能直接返回旧评分误导）
+        try {
+          const persisted = await api.banks.getAttempt(attemptId, question.id);
+          if (persisted.passed === selfPassed) {
+            clearAttemptId(attemptIdsRef.current, attemptKey);
+            setResult(persisted);
+            onAnswered(persisted, []);
+          } else {
+            setRegradeConflict({ requested: selfPassed, persisted });
+          }
+        } catch (inner) {
+          setError((inner as Error).message || "无法确认上次自评结果");
+        }
+        return;
+      }
       setError((e as Error).message);
     } finally {
       setSelfGrading(false);
     }
+  }
+
+  /** 改评冲突保持原结果：回填服务端已落库结果并同步父级 */
+  function keepPersistedSelfGrade() {
+    if (!regradeConflict) return;
+    clearAttemptId(attemptIdsRef.current, attemptKey);
+    setResult(regradeConflict.persisted);
+    onAnswered(regradeConflict.persisted, []);
+    setRegradeConflict(null);
   }
 
   // 误触撤回：撤销本题最近一次作答（软删，不计入统计），卡片回到未作答态可重新提交
@@ -332,6 +370,32 @@ export default function BankQuestionCard({
 
   return (
     <div ref={cardRef} className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4 transition-all">
+      {regradeConflict && result?.grade_pending && (
+        <div
+          role="alert"
+          className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-300"
+        >
+          <span>
+            该作答已按「{regradeConflict.persisted.passed ? "答对" : "答错"}」落库，确认改为「
+            {regradeConflict.requested ? "答对" : "答错"}」吗？
+          </span>
+          <Button
+            className="!py-1 text-xs"
+            disabled={selfGrading}
+            onClick={() => void submitSelfGrade(regradeConflict.requested, { freshAttemptId: true })}
+          >
+            确认改为{regradeConflict.requested ? "答对" : "答错"}
+          </Button>
+          <Button
+            variant="secondary"
+            className="!py-1 text-xs"
+            disabled={selfGrading}
+            onClick={keepPersistedSelfGrade}
+          >
+            保持原结果
+          </Button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400 dark:text-gray-500">
         <Badge color={multi ? "amber" : curQuestion.qtype === "judge" ? "blue" : "gray"}>
           {TYPE_LABEL[curQuestion.qtype] ?? curQuestion.qtype}
@@ -390,7 +454,7 @@ export default function BankQuestionCard({
           <textarea
             rows={4}
             value={essayText}
-            disabled={!!result && !result.grade_pending}
+            disabled={pending || selfGrading || revoking || (!!result && !result.grade_pending)}
             onChange={(e) => {
               // 修改作答内容：旧 attempt_id 不再代表当前答案，需重新生成
               clearAttemptId(attemptIdsRef.current, attemptKey);
@@ -449,24 +513,26 @@ export default function BankQuestionCard({
             </p>
           )}
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <Button disabled={selfGrading} onClick={() => submitSelfGrade(true)}>
-              ✓ 我答对了
-            </Button>
-            <Button variant="secondary" disabled={selfGrading} onClick={() => submitSelfGrade(false)}>
-              ✗ 我答错了
-            </Button>
-            <button
-              type="button"
-              onClick={() => {
-                // 返回修改作答：旧 attempt_id 不再代表新作答
-                clearAttemptId(attemptIdsRef.current, attemptKey);
-                setResult(null);
-              }}
-              className="ml-auto text-[11px] text-gray-400 hover:text-brand-600 dark:hover:text-brand-400 px-1"
-              title="返回修改作答"
-            >
-              ← 修改作答
-            </button>
+                <Button disabled={selfGrading} onClick={() => submitSelfGrade(true)}>
+                  ✓ 我答对了
+                </Button>
+                <Button variant="secondary" disabled={selfGrading} onClick={() => submitSelfGrade(false)}>
+                  ✗ 我答错了
+                </Button>
+                <button
+                  type="button"
+                  disabled={selfGrading}
+                  onClick={() => {
+                    // 返回修改作答：旧 attempt_id 不再代表新作答
+                    clearAttemptId(attemptIdsRef.current, attemptKey);
+                    setRegradeConflict(null);
+                    setResult(null);
+                  }}
+                  className="ml-auto text-[11px] text-gray-400 hover:text-brand-600 dark:hover:text-brand-400 px-1 disabled:opacity-50 disabled:pointer-events-none"
+                  title="返回修改作答"
+                >
+                  ← 修改作答
+                </button>
           </div>
         </div>
       ) : result ? (

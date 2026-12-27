@@ -808,6 +808,12 @@ export const api = {
           ...(selfPassed !== undefined ? { self_passed: selfPassed } : {}),
         }),
       }),
+    getAttempt: (attemptId: string, questionId?: string) =>
+      request<BankAttemptResult>(
+        `/banks/attempts/${encodeURIComponent(attemptId)}${
+          questionId ? `?question_id=${encodeURIComponent(questionId)}` : ""
+        }`,
+      ),
     revokeAttempt: (attemptId: string) =>
       request<{ ok: boolean; question_id: string }>(`/banks/attempts/${attemptId}/revoke`, {
         method: "POST",

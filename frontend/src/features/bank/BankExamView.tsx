@@ -21,6 +21,8 @@ import {
   buildExamDraft,
   clearExamDraft,
   saveExamDraft,
+  saveExamSubmitState,
+  clearExamSubmitState,
   type ExamDraft,
 } from "./bankExamDraft";
 import {
@@ -108,6 +110,7 @@ export default function BankExamView({
   const [autoSubmitted, setAutoSubmitted] = useState(!!initialDraft?.autoSubmit);
   const [usedSeconds, setUsedSeconds] = useState(0);
   const [retrying, setRetrying] = useState(false);
+  const [submitFatalError, setSubmitFatalError] = useState("");
   const submittingRef = useRef(false);
   // 每道题本次考试提交的 attempt_id（按 question id 记录）：失败重试复用，整卷完成/退出清理；
   // 从草稿恢复时沿用草稿中保存的 ID（提交中断恢复后同 ID 幂等，不重复落库）
@@ -138,11 +141,11 @@ export default function BankExamView({
 
   // 时间到自动交卷
   useEffect(() => {
-    if (phase === "taking" && remaining <= 0 && !submittingRef.current) {
+    if (phase === "taking" && remaining <= 0 && !submittingRef.current && !submitFatalError) {
       void submitExam(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [remaining, phase]);
+  }, [remaining, phase, submitFatalError]);
 
   // 提交中刷新恢复：继续提交剩余题目（已成功题目跳过，失败题复用原 attempt_id 幂等重试）
   useEffect(() => {
@@ -253,11 +256,33 @@ export default function BankExamView({
     }
     return r;
   }
-
   async function submitExam(auto: boolean) {
     if (submittingRef.current) return;
     submittingRef.current = true;
     setConfirmSubmitOpen(false);
+    setSubmitFatalError("");
+    // 发送前一次性生成并轻量持久化全部已答题目的 attempt_id：即使含长解析的完整草稿超出
+    // localStorage 配额，恢复提交中断时仍能复用原 ID 幂等续交，不会换新 ID 重复计分。
+    for (const q of questions) {
+      const answered = (answers[q.id]?.length ?? 0) > 0;
+      if (!answered) continue;
+      if (resultsRef.current[q.id]?.attempt_id) {
+        attemptIdsRef.current[q.id] = resultsRef.current[q.id].attempt_id;
+      } else {
+        getOrCreateAttemptId(attemptIdsRef.current, q.id);
+      }
+    }
+    const submitStateSaved = saveExamSubmitState(bank.id, {
+      attemptIds: { ...attemptIdsRef.current },
+      autoSubmit: auto,
+    });
+    if (!submitStateSaved) {
+      submittingRef.current = false;
+      setSubmitFatalError(
+        "无法保存交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，避免刷新后重复计分；请清理浏览器存储后重试。",
+      );
+      return;
+    }
     setAutoSubmitted(auto);
     setPhase("submitting");
 
@@ -268,7 +293,7 @@ export default function BankExamView({
     for (const q of toSubmit) {
       try {
         const attemptId = getOrCreateAttemptId(attemptIdsRef.current, q.id);
-        // 请求发出前先落盘 ID 与已提交进度：若提交中关闭页面/网络中断，恢复后可用同一 ID 幂等续交
+        // 请求发出前尽力落盘已提交进度；轻量 submit state 已先行保存全部 ID，兜底防重复
         persistTakingDraft({ results: nextResults, submitErrors: nextErrors, autoSubmit: auto });
         const r = await submitQuestionAttempt(q, attemptId);
         // 不逐题清除 attempt_id：整卷提交完成后再统一清理，防止提交中刷新丢失结果后换新 ID 重复计分
@@ -327,7 +352,10 @@ export default function BankExamView({
     }
     setAnswerLookup(lookup);
     setUsedSeconds(auto ? durationSec : elapsedRef.current);
-    // 进入报告阶段才清理草稿；提交中关闭页面时草稿仍保留未提交状态，可恢复重试
+    // 进入报告前用本轮最终错误表覆盖状态，清除自动续交恢复带来的陈旧 submitErrors
+    setSubmitErrors({ ...nextErrors });
+    setSubmitFatalError("");
+    // 进入报告阶段才清理草稿（含轻量交卷进度）；提交中关闭页面时草稿仍保留未提交状态，可恢复重试
     clearExamDraft(bank.id);
     setPhase("report");
     submittingRef.current = false;
@@ -360,6 +388,18 @@ export default function BankExamView({
     }
     for (const q of failedQs) {
       if (nextResults[q.id]) clearAttemptId(attemptIdsRef.current, q.id);
+    }
+    // 同步轻量交卷进度：仍有失败题则保留其 ID，全部成功则清理
+    const remainingAttemptIds: Record<string, string> = {};
+    for (const q of failedQs) {
+      if (!nextResults[q.id] && attemptIdsRef.current[q.id]) {
+        remainingAttemptIds[q.id] = attemptIdsRef.current[q.id];
+      }
+    }
+    if (Object.keys(remainingAttemptIds).length > 0) {
+      saveExamSubmitState(bank.id, { attemptIds: remainingAttemptIds, autoSubmit: autoSubmitted });
+    } else {
+      clearExamSubmitState(bank.id);
     }
     setRetrying(false);
     qc.invalidateQueries({ queryKey: ["banks"] });
@@ -685,6 +725,21 @@ export default function BankExamView({
           已答 {answeredCount} / {total}
         </span>
       </div>
+      {submitFatalError && (
+        <div
+          role="alert"
+          className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300"
+        >
+          <span>⚠️ {submitFatalError}</span>
+          <Button
+            variant="secondary"
+            className="!py-1 text-xs"
+            onClick={() => setSubmitFatalError("")}
+          >
+            我知道了
+          </Button>
+        </div>
+      )}
       <div className="mb-4 h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
         <div
           className="h-full rounded-full bg-brand-500 transition-all"

@@ -3,11 +3,12 @@ import { useState, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, ErrorText, Select, Spinner } from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
 import type {
   Bank,
   BankAiLinkOut,
+  BankAttemptResult,
   BankWrongGroup,
   BankWrongQuestion,
   KnowledgePointTarget,
@@ -426,6 +427,11 @@ function WrongGroupItem({
   const [selfGrading, setSelfGrading] = useState(false);
   // 自评重试复用同一 attempt_id：断网/失败重试幂等，不重复计数
   const regradeAttemptIdsRef = useRef<Record<string, string>>({});
+  const [regradeConflict, setRegradeConflict] = useState<{
+    requested: boolean;
+    persisted: BankAttemptResult;
+  } | null>(null);
+  const [regradeError, setRegradeError] = useState("");
   const qc = useQueryClient();
   const setKp = useMutation({
     mutationFn: (kpId: string) => api.banks.setKnowledgePoint(q.id, kpId),
@@ -436,12 +442,17 @@ function WrongGroupItem({
     onError: (e) => setKpError((e as Error).message || "关联知识点失败"),
   });
   // 主观题（参考答案自查）在错题/分组面板直接重新自评：自评对即移出未掌握错题池
-  const regradeEssay = async (selfPassed: boolean) => {
+  const regradeEssay = async (selfPassed: boolean, options?: { freshAttemptId?: boolean }) => {
     if (selfGrading) return;
+    if (options?.freshAttemptId) {
+      clearAttemptId(regradeAttemptIdsRef.current, q.id);
+      setRegradeConflict(null);
+    }
     setSelfGrading(true);
     setKpError("");
+    setRegradeError("");
+    const attemptId = getOrCreateAttemptId(regradeAttemptIdsRef.current, q.id);
     try {
-      const attemptId = getOrCreateAttemptId(regradeAttemptIdsRef.current, q.id);
       await api.banks.attempt(
         q.id,
         [q.last_answer || "（重新自评）"],
@@ -450,9 +461,24 @@ function WrongGroupItem({
         selfPassed,
       );
       clearAttemptId(regradeAttemptIdsRef.current, q.id);
+      setRegradeConflict(null);
       onKnowledgeChanged();
     } catch (e) {
-      setKpError((e as Error).message || "自评失败");
+      if (e instanceof ApiError && e.status === 409) {
+        try {
+          const persisted = await api.banks.getAttempt(attemptId, q.id);
+          if (persisted.passed === selfPassed) {
+            clearAttemptId(regradeAttemptIdsRef.current, q.id);
+            onKnowledgeChanged();
+          } else {
+            setRegradeConflict({ requested: selfPassed, persisted });
+          }
+        } catch (inner) {
+          setRegradeError((inner as Error).message || "无法确认上次自评结果");
+        }
+        return;
+      }
+      setRegradeError((e as Error).message || "自评失败");
     } finally {
       setSelfGrading(false);
     }
@@ -596,6 +622,33 @@ function WrongGroupItem({
             ✗ 我答错了
           </Button>
           {selfGrading && <Spinner className="h-3 w-3" />}
+          {regradeConflict && (
+            <span className="flex w-full flex-wrap items-center gap-2 text-amber-800 dark:text-amber-300">
+              已按「{regradeConflict.persisted.passed ? "答对" : "答错"}」落库，确认改为「
+              {regradeConflict.requested ? "答对" : "答错"}」？
+              <Button
+                variant="secondary"
+                className="!py-0.5 !px-2 text-[11px]"
+                disabled={selfGrading}
+                onClick={() => void regradeEssay(regradeConflict.requested, { freshAttemptId: true })}
+              >
+                确认改评
+              </Button>
+              <Button
+                variant="secondary"
+                className="!py-0.5 !px-2 text-[11px]"
+                disabled={selfGrading}
+                onClick={() => {
+                  clearAttemptId(regradeAttemptIdsRef.current, q.id);
+                  setRegradeConflict(null);
+                  onKnowledgeChanged();
+                }}
+              >
+                保持原结果
+              </Button>
+            </span>
+          )}
+          {regradeError && <ErrorText>{regradeError}</ErrorText>}
         </div>
       )}
     </div>

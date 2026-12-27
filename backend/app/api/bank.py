@@ -656,6 +656,17 @@ async def submit_attempt(
             if existing_att is not None:
                 if existing_att.question_id != q.id:
                     raise HTTPException(status_code=409, detail="attempt_id 已用于其他题目")
+                # 主观题：同 ID 已按某个自评结果落库后，不能用同 ID 改选相反自评（否则返回旧评分误导）；
+                # 需要改变自评结果时应以新的 attempt_id 重新提交。
+                if (
+                    q.qtype == QUESTION_ESSAY
+                    and body.self_passed is not None
+                    and bool(existing_att.passed) != bool(body.self_passed)
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该作答已按原自评结果落库，如需改评请重新提交",
+                    )
                 return BankAttemptResult(
                     attempt_id=existing_att.id,
                     passed=bool(existing_att.passed),
@@ -740,6 +751,34 @@ async def submit_attempt(
         passed=passed,
         is_doubtful=body.is_doubtful,
         user_answer=user_ans,
+        answer=q.answer,
+        correct_answer=bank_service.format_correct_answer(q),
+        answer_raw=q.answer_raw,
+        explanation=q.explanation,
+        ai_explanation=q.ai_explanation or "",
+    )
+
+
+@router.get("/attempts/{attempt_id}", response_model=BankAttemptResult)
+async def get_attempt(
+    attempt_id: str,
+    question_id: str = Query("", description="所属题目 id，传入时校验归属"),
+    db: AsyncSession = Depends(get_db),
+):
+    """按 attempt_id 查询已落库的作答结果；不存在返回 404（供客户端在改评前确认原结果）。"""
+    att = await db.get(BankAttempt, attempt_id, populate_existing=True)
+    if att is None:
+        raise HTTPException(status_code=404, detail="作答记录不存在")
+    if question_id and att.question_id != question_id:
+        raise HTTPException(status_code=409, detail="attempt_id 已用于其他题目")
+    q = await db.get(BankQuestion, att.question_id)
+    if q is None:
+        raise HTTPException(status_code=404, detail="题目不存在或已被移除")
+    return BankAttemptResult(
+        attempt_id=att.id,
+        passed=bool(att.passed),
+        is_doubtful=bool(att.is_doubtful),
+        user_answer=att.content,
         answer=q.answer,
         correct_answer=bank_service.format_correct_answer(q),
         answer_raw=q.answer_raw,

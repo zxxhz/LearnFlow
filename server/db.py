@@ -29,6 +29,21 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class AttemptConflictError(ValueError):
+    """attempt_id 冲突：主观题同 ID 已按相反自评结果落库，需新 ID 重新提交改评。"""
+
+
+def _bump_iso_version(prev: str, now: str) -> str:
+    """生成严格大于旧版本的更新时间，保证解绑/修复等云端改写能经 pull 回传。"""
+    if not prev or now > prev:
+        return now
+    try:
+        prev_dt = datetime.fromisoformat(prev.replace("Z", "+00:00"))
+        return (prev_dt + timedelta(microseconds=1)).isoformat()
+    except Exception:
+        return prev + "~"
+
+
 def _images_to_column(raw: Any) -> str:
     """题目 images 字段 → SQLite TEXT 列（JSON 数组字符串）。"""
     if raw is None:
@@ -702,14 +717,7 @@ class RelayDatabase:
                 return bool(existing_ts) and incoming_ts < existing_ts
 
             def _bump_version(prev: str, now: str) -> str:
-                """生成严格大于旧版本的更新时间，保证解绑等云端改写能经 pull 回传。"""
-                if not prev or now > prev:
-                    return now
-                try:
-                    prev_dt = datetime.fromisoformat(prev.replace("Z", "+00:00"))
-                    return (prev_dt + timedelta(microseconds=1)).isoformat()
-                except Exception:
-                    return prev + "~"
+                return _bump_iso_version(prev, now)
 
             def _unbind_banks_from_documents(doc_ids: list[str], now: str) -> None:
                 """章节/课程删除后解除题库挂靠，并同步刷新 version 与 raw_json。"""
@@ -724,8 +732,12 @@ class RelayDatabase:
                         ch,
                     )
                     for row in cursor.fetchall():
-                        new_ts = _bump_version(str(row["updated_at"] or ""), now)
                         raw_b = _parse_json_obj(row["raw_json"])
+                        prev_ts = max(
+                            str(row["updated_at"] or ""),
+                            str(raw_b.get("updated_at") or ""),
+                        )
+                        new_ts = _bump_version(prev_ts, now)
                         if not raw_b:
                             # 历史行 raw_json 缺失时用列值兜底，避免 pull 产出残缺题库对象
                             raw_b = {
@@ -781,6 +793,22 @@ class RelayDatabase:
                 for t in (payload.get("tombstones") or [])
                 if isinstance(t, dict) and t.get("object_id")
             } | {str(r[0]) for r in cursor.fetchall() if r[0]}
+            # 同一次 push 同时携带「课程删除墓碑」与新版本题库快照时，课程下属文档即将被删除，
+            # 先把这些文档 id 视为已删除，防止题库重新挂靠到同包内将删的章节。
+            _payload_course_tombs = [
+                str(t.get("object_id"))
+                for t in (payload.get("tombstones") or [])
+                if isinstance(t, dict)
+                and t.get("kind") == "course"
+                and t.get("object_id")
+            ]
+            for _i in range(0, len(_payload_course_tombs), 500):
+                _ch = _payload_course_tombs[_i : _i + 500]
+                _ph = ",".join("?" * len(_ch))
+                cursor.execute(
+                    f"SELECT id FROM documents WHERE course_id IN ({_ph})", _ch
+                )
+                _tomb_ids |= {str(r[0]) for r in cursor.fetchall() if r[0]}
 
             # 1. Courses
             courses = [
@@ -911,6 +939,18 @@ class RelayDatabase:
                     effective_doc_id = str(doc_row[0] or "")[:32] if doc_row else ""
                 else:
                     effective_doc_id = ""
+                # 离线旧设备可能携带已删除章节的 document_id 且版本较新、未带墓碑：
+                # 写入前核对已有章节/课程删除记录（墓碑），命中则强制解绑，避免重新挂靠已删章节。
+                # 仅当存在删除记录才解绑：章节尚未上传云端的正常挂靠不应被误清。
+                if effective_doc_id:
+                    if str(effective_doc_id) in _tomb_ids:
+                        effective_doc_id = ""
+                    else:
+                        course_row = cursor.execute(
+                            "SELECT course_id FROM documents WHERE id = ?", (effective_doc_id,)
+                        ).fetchone()
+                        if course_row and str(course_row[0] or "") in _tomb_ids:
+                            effective_doc_id = ""
                 raw_b = dict(b)
                 raw_b["updated_at"] = effective_b_ts
                 raw_b["document_id"] = effective_doc_id
@@ -1086,6 +1126,16 @@ class RelayDatabase:
                 # 章节删除（含课程整删）后解除题库挂靠：同步刷新 raw_json 与版本号，
                 # 否则拉取仍从旧 raw_json 读到 document_id，列表与同步结果不一致
                 _unbind_banks_from_documents(course_doc_ids, now_str)
+                # 课程删除同时为下属文档补记墓碑：后续离线设备带旧 document_id 推送时
+                # 能识别该章节已删除，不会重新挂靠
+                for _di in range(0, len(course_doc_ids), 500):
+                    _dch = course_doc_ids[_di : _di + 500]
+                    _dph = ",".join("?" * len(_dch))
+                    cursor.execute(
+                        f"INSERT OR IGNORE INTO sync_tombstones (object_id, kind, deleted_at) "
+                        f"SELECT id, 'document', ? FROM documents WHERE id IN ({_dph})",
+                        [now_str] + _dch,
+                    )
                 cursor.execute(f"DELETE FROM documents WHERE course_id IN ({ph})", chunk)
                 cursor.execute(f"DELETE FROM courses WHERE id IN ({ph})", chunk)
             for chunk in _tomb_chunks(d_tombs):
@@ -1461,14 +1511,43 @@ class RelayDatabase:
             # banks（issue 20：回传云端版本号；raw_json 可能缺少 updated_at 列值）
             cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
             banks = []
+            pull_now = _now_iso()
             for r in cursor.fetchall():
-                if not r["raw_json"]:
-                    continue
-                b_dict = json.loads(r["raw_json"])
-                if not b_dict.get("updated_at") and r["updated_at"]:
+                col_doc = str(r["document_id"] or "")
+                if r["raw_json"]:
+                    try:
+                        b_dict = json.loads(r["raw_json"])
+                    except Exception:
+                        b_dict = {}
+                    if not isinstance(b_dict, dict):
+                        b_dict = {}
+                else:
+                    b_dict = {}
+                if not b_dict:
+                    b_dict = {
+                        "id": r["id"],
+                        "name": r["name"] or "未命名题库",
+                        "source_file": r["source_file"] or "",
+                        "question_count": int(r["question_count"] or 0),
+                        "ai_prompt": r["ai_prompt"] or "",
+                        "created_at": r["created_at"] or pull_now,
+                    }
+                prev_ts = max(
+                    str(r["updated_at"] or ""),
+                    str(b_dict.get("updated_at") or ""),
+                )
+                # 列是权威来源：历史数据 column 已清空但 raw_json 残留旧 document_id，
+                # 拉取以列为准并修复 raw_json + 递增版本，保证客户端也能收到一致解绑。
+                if b_dict.get("document_id") != col_doc:
+                    new_ts = _bump_iso_version(prev_ts, pull_now)
+                    b_dict["document_id"] = col_doc
+                    b_dict["updated_at"] = new_ts
+                    cursor.execute(
+                        "UPDATE question_banks SET updated_at = ?, raw_json = ? WHERE id = ?",
+                        (new_ts, json.dumps(b_dict, ensure_ascii=False), r["id"]),
+                    )
+                elif not b_dict.get("updated_at") and r["updated_at"]:
                     b_dict["updated_at"] = r["updated_at"]
-                if "document_id" not in b_dict:
-                    b_dict["document_id"] = r["document_id"] or ""
                 banks.append(b_dict)
 
             # bank_questions
@@ -2622,6 +2701,14 @@ class RelayDatabase:
                     if str(existing_d.get("question_id") or "") != q["id"]:
                         conn.rollback()
                         raise LookupError("attempt_id 已用于其他题目")
+                    # 主观题同 ID 已落库后不允许用同 ID 改选相反自评，需以新 attempt_id 改评
+                    if (
+                        qtype == "essay"
+                        and self_passed is not None
+                        and bool(existing_d.get("is_correct")) != bool(self_passed)
+                    ):
+                        conn.rollback()
+                        raise AttemptConflictError("该作答已按原自评结果落库，如需改评请重新提交")
                     conn.rollback()
                     return {
                         "attempt_id": aid,
@@ -2780,6 +2867,54 @@ class RelayDatabase:
             force_local_result,
             self_passed,
         )
+
+    def get_bank_attempt_sync(
+        self, attempt_id: str, question_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        """按 attempt_id 查询已落库作答（供客户端改评前确认原结果）。"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM bank_attempts WHERE id = ?", (attempt_id,))
+            row = cursor.fetchone()
+            if not row:
+                raise LookupError("作答记录不存在")
+            d = dict(row)
+            if question_id and str(d.get("question_id") or "") != str(question_id):
+                raise AttemptConflictError("attempt_id 已用于其他题目")
+            cursor.execute("SELECT * FROM bank_questions WHERE id = ?", (d.get("question_id") or "",))
+            qrow = cursor.fetchone()
+            if not qrow:
+                raise LookupError("题目不存在或已被移除")
+        q = dict(qrow)
+        if q.get("raw_json"):
+            try:
+                raw_d = json.loads(q["raw_json"])
+                for k in ("answer_raw", "explanation", "ai_explanation"):
+                    if k in raw_d and not q.get(k):
+                        q[k] = raw_d[k]
+            except Exception:
+                pass
+        if not q.get("explanation") and q.get("analysis"):
+            q["explanation"] = q["analysis"]
+        answer = q.get("answer", "")
+        qtype = q.get("qtype", "single")
+        return {
+            "attempt_id": attempt_id,
+            "passed": bool(d.get("is_correct")),
+            "is_doubtful": bool(d.get("is_doubtful")),
+            "user_answer": d.get("user_answer") or "",
+            "answer": answer,
+            "correct_answer": format_correct_answer(qtype, answer),
+            "answer_raw": q.get("answer_raw") or answer,
+            "explanation": q.get("explanation") or "",
+            "ai_explanation": q.get("ai_explanation") or "",
+            "created_at": d.get("created_at") or "",
+        }
+
+    async def get_bank_attempt(
+        self, attempt_id: str, question_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_bank_attempt_sync, attempt_id, question_id)
 
     def revoke_bank_attempt_sync(self, attempt_id: str) -> dict[str, Any]:
         """issue 07：云端撤回作答（与桌面端/Web 共用同一 attempt_id 与撤回口径）。

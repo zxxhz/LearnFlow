@@ -5,7 +5,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import MarkdownIt from "markdown-it";
 import renderMathInElement from "katex/contrib/auto-render";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import { Badge, Button, ErrorText, Input, Modal, Select, Spinner, Toast } from "../../components/ui";
 import { FontSizeControl } from "../../components/FontSizeControl";
 import { useFontSize } from "../../lib/fontSize";
@@ -1498,6 +1498,12 @@ function WrongQuestionItem({
   const [selfGrading, setSelfGrading] = useState(false);
   // 自评重试复用同一 attempt_id：断网/失败重试幂等，不重复计数
   const regradeAttemptIdsRef = useRef<Record<string, string>>({});
+  // 改评冲突：同一 attempt_id 已按原自评落库时，先确认原结果再允许新开记录改评
+  const [regradeConflict, setRegradeConflict] = useState<{
+    requested: boolean;
+    persisted: BankAttemptResult;
+  } | null>(null);
+  const [regradeError, setRegradeError] = useState("");
   useEffect(() => {
     setCurQuestion(question);
   }, [question]);
@@ -1555,12 +1561,17 @@ function WrongQuestionItem({
     return ans.split(/[,、]/).map((x) => x.trim()).filter(Boolean);
   }, [result, curQuestion.qtype]);
 
-  // 主观题：核对参考答案后重新自评落库（复用 attempt_id 防断网重试重复计数）
-  async function regradeEssay(selfPassed: boolean) {
+  // 主观题：核对参考答案后重新自评落库（复用 attempt_id 防断网重试重复计数；改评需先确认）
+  async function regradeEssay(selfPassed: boolean, options?: { freshAttemptId?: boolean }) {
     if (selfGrading || !result?.user_answer) return;
+    if (options?.freshAttemptId) {
+      clearAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
+      setRegradeConflict(null);
+    }
     setSelfGrading(true);
+    setRegradeError("");
+    const attemptId = getOrCreateAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
     try {
-      const attemptId = getOrCreateAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
       const r = await api.banks.attempt(
         curQuestion.id,
         [result.user_answer],
@@ -1569,9 +1580,26 @@ function WrongQuestionItem({
         selfPassed,
       );
       clearAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
+      setRegradeConflict(null);
       onRegraded?.(curQuestion.id, r);
       qc.invalidateQueries({ queryKey: ["banks"] });
       qc.invalidateQueries({ queryKey: ["bank-wrong", bankId] });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        try {
+          const persisted = await api.banks.getAttempt(attemptId, curQuestion.id);
+          if (persisted.passed === selfPassed) {
+            clearAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
+            onRegraded?.(curQuestion.id, persisted);
+          } else {
+            setRegradeConflict({ requested: selfPassed, persisted });
+          }
+        } catch (inner) {
+          setRegradeError((inner as Error).message || "无法确认上次自评结果");
+        }
+        return;
+      }
+      setRegradeError((e as Error).message || "自评失败");
     } finally {
       setSelfGrading(false);
     }
@@ -1740,23 +1768,57 @@ function WrongQuestionItem({
               )}
             </span>
             {curQuestion.qtype === "essay" && (
-              <span className="inline-flex items-center gap-1.5 font-normal">
-                <Button
-                  variant="secondary"
-                  className="!py-0.5 !px-2 text-[11px]"
-                  disabled={selfGrading}
-                  onClick={() => void regradeEssay(true)}
-                >
-                  ✓ 我答对了
-                </Button>
-                <Button
-                  variant="secondary"
-                  className="!py-0.5 !px-2 text-[11px]"
-                  disabled={selfGrading}
-                  onClick={() => void regradeEssay(false)}
-                >
-                  ✗ 我答错了
-                </Button>
+              <span className="inline-flex flex-wrap items-center gap-1.5 font-normal">
+                {regradeConflict ? (
+                  <>
+                    <span className="text-xs text-amber-800 dark:text-amber-300">
+                      已按「{regradeConflict.persisted.passed ? "答对" : "答错"}」落库，确认改为「
+                      {regradeConflict.requested ? "答对" : "答错"}」？
+                    </span>
+                    <Button
+                      variant="secondary"
+                      className="!py-0.5 !px-2 text-[11px]"
+                      disabled={selfGrading}
+                      onClick={() =>
+                        void regradeEssay(regradeConflict.requested, { freshAttemptId: true })
+                      }
+                    >
+                      确认改评
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      className="!py-0.5 !px-2 text-[11px]"
+                      disabled={selfGrading}
+                      onClick={() => {
+                        clearAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
+                        onRegraded?.(curQuestion.id, regradeConflict.persisted);
+                        setRegradeConflict(null);
+                      }}
+                    >
+                      保持原结果
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="secondary"
+                      className="!py-0.5 !px-2 text-[11px]"
+                      disabled={selfGrading}
+                      onClick={() => void regradeEssay(true)}
+                    >
+                      ✓ 我答对了
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      className="!py-0.5 !px-2 text-[11px]"
+                      disabled={selfGrading}
+                      onClick={() => void regradeEssay(false)}
+                    >
+                      ✗ 我答错了
+                    </Button>
+                  </>
+                )}
+                {regradeError && <ErrorText>{regradeError}</ErrorText>}
               </span>
             )}
             <button
