@@ -1,9 +1,10 @@
 // 题库错题区五分组：未掌握 / 已掌握 / 重点 / 收藏 / 斩题墙；标记切换、答案解析、掌握阈值 1–5
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, ErrorText, Select, Spinner } from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
 import { api } from "../../lib/api";
+import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
 import type {
   Bank,
   BankAiLinkOut,
@@ -423,6 +424,8 @@ function WrongGroupItem({
   const correctLetters = answerLetters(q.answer);
   const [kpError, setKpError] = useState("");
   const [selfGrading, setSelfGrading] = useState(false);
+  // 自评重试复用同一 attempt_id：断网/失败重试幂等，不重复计数
+  const regradeAttemptIdsRef = useRef<Record<string, string>>({});
   const qc = useQueryClient();
   const setKp = useMutation({
     mutationFn: (kpId: string) => api.banks.setKnowledgePoint(q.id, kpId),
@@ -438,7 +441,15 @@ function WrongGroupItem({
     setSelfGrading(true);
     setKpError("");
     try {
-      await api.banks.attempt(q.id, [q.last_answer || "（重新自评）"], false, undefined, selfPassed);
+      const attemptId = getOrCreateAttemptId(regradeAttemptIdsRef.current, q.id);
+      await api.banks.attempt(
+        q.id,
+        [q.last_answer || "（重新自评）"],
+        false,
+        attemptId,
+        selfPassed,
+      );
+      clearAttemptId(regradeAttemptIdsRef.current, q.id);
       onKnowledgeChanged();
     } catch (e) {
       setKpError((e as Error).message || "自评失败");

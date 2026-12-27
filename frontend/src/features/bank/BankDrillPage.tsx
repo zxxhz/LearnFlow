@@ -43,6 +43,7 @@ import MarkdownLite from "../../components/MarkdownLite";
 import AssistantPanel from "../../components/AssistantPanel";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 import { markPageAssistantOpen } from "../../lib/pageAssistant";
+import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
 import type {
   AssistantSceneContext,
   Bank,
@@ -1495,6 +1496,8 @@ function WrongQuestionItem({
   const [curQuestion, setCurQuestion] = useState(question);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [selfGrading, setSelfGrading] = useState(false);
+  // 自评重试复用同一 attempt_id：断网/失败重试幂等，不重复计数
+  const regradeAttemptIdsRef = useRef<Record<string, string>>({});
   useEffect(() => {
     setCurQuestion(question);
   }, [question]);
@@ -1552,12 +1555,20 @@ function WrongQuestionItem({
     return ans.split(/[,、]/).map((x) => x.trim()).filter(Boolean);
   }, [result, curQuestion.qtype]);
 
-  // 主观题：核对参考答案后重新自评落库
+  // 主观题：核对参考答案后重新自评落库（复用 attempt_id 防断网重试重复计数）
   async function regradeEssay(selfPassed: boolean) {
     if (selfGrading || !result?.user_answer) return;
     setSelfGrading(true);
     try {
-      const r = await api.banks.attempt(curQuestion.id, [result.user_answer], false, undefined, selfPassed);
+      const attemptId = getOrCreateAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
+      const r = await api.banks.attempt(
+        curQuestion.id,
+        [result.user_answer],
+        false,
+        attemptId,
+        selfPassed,
+      );
+      clearAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
       onRegraded?.(curQuestion.id, r);
       qc.invalidateQueries({ queryKey: ["banks"] });
       qc.invalidateQueries({ queryKey: ["bank-wrong", bankId] });

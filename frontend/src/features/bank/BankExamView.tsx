@@ -79,7 +79,15 @@ export default function BankExamView({
   const [answers, setAnswers] = useState<Record<string, string[]>>(() =>
     initialDraft?.answers ? { ...initialDraft.answers } : {},
   );
-  const [phase, setPhase] = useState<"taking" | "submitting" | "report">("taking");
+  // 草稿带有已成功结果或未完成 attempt_id：说明上次在交卷过程中中断，恢复后直接继续交卷，
+  // 不允许重新编辑已提交题目，避免换新 ID 重复计分
+  const hasSubmitProgress =
+    !!initialDraft &&
+    (Object.keys(initialDraft.results ?? {}).length > 0 ||
+      Object.keys(initialDraft.attemptIds ?? {}).length > 0);
+  const [phase, setPhase] = useState<"taking" | "submitting" | "report">(
+    hasSubmitProgress ? "submitting" : "taking",
+  );
   const [remaining, setRemaining] = useState(() => {
     const r = Number(initialDraft?.remaining ?? durationSec);
     return Number.isFinite(r) ? Math.max(0, Math.floor(r)) : durationSec;
@@ -90,18 +98,28 @@ export default function BankExamView({
   const elapsedRef = useRef(Math.max(0, Math.floor(Number(initialDraft?.elapsed ?? 0)) || 0));
   const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
-  const [results, setResults] = useState<Record<string, BankAttemptResult>>({});
-  const [submitErrors, setSubmitErrors] = useState<Record<string, string>>({});
+  const [results, setResults] = useState<Record<string, BankAttemptResult>>(() =>
+    initialDraft?.results ? { ...initialDraft.results } : {},
+  );
+  const [submitErrors, setSubmitErrors] = useState<Record<string, string>>(() =>
+    initialDraft?.submitErrors ? { ...initialDraft.submitErrors } : {},
+  );
   const [answerLookup, setAnswerLookup] = useState<Record<string, AnswerInfo>>({});
-  const [autoSubmitted, setAutoSubmitted] = useState(false);
+  const [autoSubmitted, setAutoSubmitted] = useState(!!initialDraft?.autoSubmit);
   const [usedSeconds, setUsedSeconds] = useState(0);
   const [retrying, setRetrying] = useState(false);
   const submittingRef = useRef(false);
-  // 每道题本次考试提交的 attempt_id（按 question id 记录）：失败重试复用，成功/退出/重新开考清理；
+  // 每道题本次考试提交的 attempt_id（按 question id 记录）：失败重试复用，整卷完成/退出清理；
   // 从草稿恢复时沿用草稿中保存的 ID（提交中断恢复后同 ID 幂等，不重复落库）
   const attemptIdsRef = useRef<Record<string, string>>(
     initialDraft?.attemptIds ? { ...initialDraft.attemptIds } : {},
   );
+  const resultsRef = useRef(results);
+  const submitErrorsRef = useRef(submitErrors);
+  useEffect(() => {
+    resultsRef.current = results;
+    submitErrorsRef.current = submitErrors;
+  }, [results, submitErrors]);
 
   const total = questions.length;
   const current = questions[idx];
@@ -126,6 +144,14 @@ export default function BankExamView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [remaining, phase]);
 
+  // 提交中刷新恢复：继续提交剩余题目（已成功题目跳过，失败题复用原 attempt_id 幂等重试）
+  useEffect(() => {
+    if (hasSubmitProgress && !submittingRef.current) {
+      void submitExam(!!initialDraft?.autoSubmit);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // ---------- 模考草稿持久化（独立 key；仅 taking 阶段写盘，submitting 保留草稿以便恢复重试） ----------
   const phaseRef = useRef(phase);
   const questionsRef = useRef(questions);
@@ -141,8 +167,11 @@ export default function BankExamView({
     idx: number;
     remaining: number;
     elapsed: number;
+    results: Record<string, BankAttemptResult>;
+    submitErrors: Record<string, string>;
+    autoSubmit: boolean;
   }>) {
-    // taking 及 submitting（提交中断后可恢复同 ID 重试）都落盘；report 阶段不写
+    // taking 及 submitting（提交中断后可恢复同一批结果与 ID 继续提交）都落盘；report 阶段不写
     if (phaseRef.current !== "taking" && phaseRef.current !== "submitting") return;
     const s = draftStateRef.current;
     saveExamDraft(
@@ -156,6 +185,9 @@ export default function BankExamView({
         durationSec,
         shuffle: effectiveShuffle,
         attemptIds: attemptIdsRef.current,
+        results: overrides?.results ?? resultsRef.current,
+        submitErrors: overrides?.submitErrors ?? submitErrorsRef.current,
+        autoSubmit: overrides?.autoSubmit ?? autoSubmitted,
       }),
     );
   }
@@ -167,14 +199,20 @@ export default function BankExamView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, answers, idx]);
 
-  // 提交阶段失败产生的 attempt_id 随时落盘，防止「提交中断 → 草稿恢复 → 重试」换新 ID；
-  // 全部成功（attempt_id 清空）后不再写回草稿，避免覆盖提交完成时的 clearExamDraft
+  // 提交阶段随时落盘已成功结果与失败 attempt_id，防止「提交中断 → 草稿恢复」丢失结果、
+  // 换新 ID 重复计分；全部成功并进入报告时再统一清理草稿与 attempt_id
   useEffect(() => {
     if (phase !== "submitting") return;
-    if (Object.keys(attemptIdsRef.current).length === 0) return;
+    if (
+      Object.keys(attemptIdsRef.current).length === 0 &&
+      Object.keys(results).length === 0 &&
+      Object.keys(submitErrors).length === 0
+    ) {
+      return;
+    }
     persistTakingDraft();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, submitErrors, results]);
+  }, [phase, submitErrors, results, autoSubmitted]);
 
   // 倒计时/用时按 5 秒节流落盘，同时页面隐藏/关闭前冲刷
   useEffect(() => {
@@ -197,6 +235,25 @@ export default function BankExamView({
     onExit();
   };
 
+  // 统一模考提交参数：主观题交卷默认「自评未通过」落库，重试与首次提交保持一致
+  async function submitQuestionAttempt(
+    q: BankQuestion,
+    attemptId: string,
+  ): Promise<BankAttemptResult> {
+    const r = await api.banks.attempt(
+      q.id,
+      answers[q.id],
+      false,
+      attemptId,
+      q.qtype === "essay" ? false : undefined,
+    );
+    // 防御：若后端返回待自评（未写库），必须按失败处理，不能当作提交成功
+    if (r.grade_pending) {
+      throw new Error("主观题尚未完成自评，未写入作答记录");
+    }
+    return r;
+  }
+
   async function submitExam(auto: boolean) {
     if (submittingRef.current) return;
     submittingRef.current = true;
@@ -211,23 +268,22 @@ export default function BankExamView({
     for (const q of toSubmit) {
       try {
         const attemptId = getOrCreateAttemptId(attemptIdsRef.current, q.id);
-        // 请求发出前先落盘 ID：若提交中关闭页面/网络中断，恢复草稿后仍能用同一 ID 幂等重试
-        persistTakingDraft();
-        // 主观题：交卷时默认按「自评未通过」落库（题干/参考答案在报告中展示，学员可再自评）
-        const r = await api.banks.attempt(
-          q.id,
-          answers[q.id],
-          false,
-          attemptId,
-          q.qtype === "essay" ? false : undefined,
-        );
-        clearAttemptId(attemptIdsRef.current, q.id);
+        // 请求发出前先落盘 ID 与已提交进度：若提交中关闭页面/网络中断，恢复后可用同一 ID 幂等续交
+        persistTakingDraft({ results: nextResults, submitErrors: nextErrors, autoSubmit: auto });
+        const r = await submitQuestionAttempt(q, attemptId);
+        // 不逐题清除 attempt_id：整卷提交完成后再统一清理，防止提交中刷新丢失结果后换新 ID 重复计分
         nextResults[q.id] = r;
         setResults({ ...nextResults });
+        persistTakingDraft({ results: nextResults, submitErrors: nextErrors, autoSubmit: auto });
       } catch (e) {
         nextErrors[q.id] = (e as Error).message || "提交失败";
         setSubmitErrors({ ...nextErrors });
+        persistTakingDraft({ results: nextResults, submitErrors: nextErrors, autoSubmit: auto });
       }
+    }
+    // 整卷提交完成后再清理已成功题目的 attempt_id；失败题保留 ID 供报告页幂等重试
+    for (const q of questions) {
+      if (nextResults[q.id]) clearAttemptId(attemptIdsRef.current, q.id);
     }
 
     // 为未答/提交失败题目补全答案与解析（优先 group=all，缺失时回退导出 JSON 按原序号匹配）
@@ -292,9 +348,7 @@ export default function BankExamView({
       try {
         // 复用首次提交失败时保存的 attempt_id：同 ID 幂等，不产生重复作答记录
         const attemptId = getOrCreateAttemptId(attemptIdsRef.current, q.id);
-        persistTakingDraft();
-        const r = await api.banks.attempt(q.id, answers[q.id], false, attemptId);
-        clearAttemptId(attemptIdsRef.current, q.id);
+        const r = await submitQuestionAttempt(q, attemptId);
         nextResults[q.id] = r;
         delete nextErrors[q.id];
         setResults({ ...nextResults });
@@ -303,6 +357,9 @@ export default function BankExamView({
         nextErrors[q.id] = (e as Error).message || "提交失败";
         setSubmitErrors({ ...nextErrors });
       }
+    }
+    for (const q of failedQs) {
+      if (nextResults[q.id]) clearAttemptId(attemptIdsRef.current, q.id);
     }
     setRetrying(false);
     qc.invalidateQueries({ queryKey: ["banks"] });

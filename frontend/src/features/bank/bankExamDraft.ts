@@ -1,5 +1,5 @@
 // 模考草稿持久化（v0.6.0）：独立 localStorage key，仅保存 exam 轮次题目（剥离答案/解析）与作答进度
-import type { BankQuestion, BankRound } from "../../lib/types";
+import type { BankAttemptResult, BankQuestion, BankRound } from "../../lib/types";
 
 export interface ExamDraft {
   round: BankRound;
@@ -11,6 +11,14 @@ export interface ExamDraft {
   shuffle: boolean;
   /** issue 07：本次考试每道题已生成（提交失败待重试）的 attempt_id，恢复草稿后同 ID 幂等重试 */
   attemptIds?: Record<string, string>;
+  /**
+   * 提交中断恢复：交卷过程中已成功落库题目的结果与失败信息。
+   * 已成功的题保留原 attempt_id 且不会换新 ID 重复提交；失败题仍复用 attempt_id 幂等重试。
+   */
+  results?: Record<string, BankAttemptResult>;
+  submitErrors?: Record<string, string>;
+  /** 是否已进入过自动交卷（时间到自动交卷）流程，恢复后仍按自动交卷继续 */
+  autoSubmit?: boolean;
   savedAt?: number;
 }
 
@@ -62,11 +70,34 @@ export function buildExamDraft(input: {
   durationSec: number;
   shuffle: boolean;
   attemptIds?: Record<string, string>;
+  results?: Record<string, BankAttemptResult>;
+  submitErrors?: Record<string, string>;
+  autoSubmit?: boolean;
 }): ExamDraft {
   const attemptIds: Record<string, string> = {};
   if (input.attemptIds && typeof input.attemptIds === "object") {
     for (const [qid, aid] of Object.entries(input.attemptIds)) {
       if (typeof aid === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(aid)) attemptIds[qid] = aid;
+    }
+  }
+  const questionIds = new Set(
+    (Array.isArray(input.round.questions) ? input.round.questions : [])
+      .map((q) => (q && typeof q.id === "string" ? q.id : ""))
+      .filter(Boolean),
+  );
+  // 仅保存属于本卷题目的结果/错误，避免草稿夹带其它题库或过期脏数据
+  const results: Record<string, BankAttemptResult> = {};
+  if (input.results && typeof input.results === "object") {
+    for (const [qid, r] of Object.entries(input.results)) {
+      if (questionIds.has(qid) && r && typeof r === "object" && typeof r.attempt_id === "string") {
+        results[qid] = r;
+      }
+    }
+  }
+  const submitErrors: Record<string, string> = {};
+  if (input.submitErrors && typeof input.submitErrors === "object") {
+    for (const [qid, msg] of Object.entries(input.submitErrors)) {
+      if (questionIds.has(qid) && typeof msg === "string" && msg) submitErrors[qid] = msg;
     }
   }
   return {
@@ -78,6 +109,9 @@ export function buildExamDraft(input: {
     durationSec: Math.max(1, Math.floor(input.durationSec)),
     shuffle: !!input.shuffle,
     ...(Object.keys(attemptIds).length > 0 ? { attemptIds } : {}),
+    ...(Object.keys(results).length > 0 ? { results } : {}),
+    ...(Object.keys(submitErrors).length > 0 ? { submitErrors } : {}),
+    ...(input.autoSubmit ? { autoSubmit: true } : {}),
     savedAt: Date.now(),
   };
 }
@@ -138,6 +172,32 @@ export function normalizeExamDraft(raw: unknown, bankId: string): ExamDraft | nu
       if (/^[A-Za-z0-9_-]{1,64}$/.test(aid)) attemptIds[qid] = aid;
     }
   }
+  const results: Record<string, BankAttemptResult> = {};
+  if (d.results && typeof d.results === "object") {
+    for (const [qid, r] of Object.entries(d.results as Record<string, unknown>)) {
+      if (!validIds.has(qid) || !r || typeof r !== "object") continue;
+      const candidate = r as Partial<BankAttemptResult>;
+      if (typeof candidate.attempt_id !== "string" || !candidate.attempt_id) continue;
+      results[qid] = {
+        attempt_id: candidate.attempt_id,
+        passed: !!candidate.passed,
+        is_doubtful: !!candidate.is_doubtful,
+        user_answer: typeof candidate.user_answer === "string" ? candidate.user_answer : undefined,
+        answer: typeof candidate.answer === "string" ? candidate.answer : "",
+        correct_answer: typeof candidate.correct_answer === "string" ? candidate.correct_answer : "",
+        answer_raw: typeof candidate.answer_raw === "string" ? candidate.answer_raw : "",
+        explanation: typeof candidate.explanation === "string" ? candidate.explanation : "",
+        ai_explanation:
+          typeof candidate.ai_explanation === "string" ? candidate.ai_explanation : undefined,
+      };
+    }
+  }
+  const submitErrors: Record<string, string> = {};
+  if (d.submitErrors && typeof d.submitErrors === "object") {
+    for (const [qid, msg] of Object.entries(d.submitErrors as Record<string, unknown>)) {
+      if (validIds.has(qid) && typeof msg === "string" && msg) submitErrors[qid] = msg;
+    }
+  }
 
   return {
     round: cleanRound,
@@ -148,6 +208,9 @@ export function normalizeExamDraft(raw: unknown, bankId: string): ExamDraft | nu
     durationSec: Math.max(1, Math.floor(durationSec)),
     shuffle: !!d.shuffle,
     ...(Object.keys(attemptIds).length > 0 ? { attemptIds } : {}),
+    ...(Object.keys(results).length > 0 ? { results } : {}),
+    ...(Object.keys(submitErrors).length > 0 ? { submitErrors } : {}),
+    ...(d.autoSubmit ? { autoSubmit: true } : {}),
     savedAt: typeof d.savedAt === "number" && Number.isFinite(d.savedAt) ? d.savedAt : undefined,
   };
 }

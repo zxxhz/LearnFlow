@@ -191,8 +191,8 @@ export default function BankQuestionCard({
     }
     setPending(true);
     setError("");
-    // 同一选项/存疑状态网络失败后重试复用同一 attempt_id（后端幂等返回原结果）
-    const attemptId = essay ? undefined : getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
+    // 同一选项/存疑状态/自评状态网络失败后重试复用同一 attempt_id（后端幂等返回原结果）
+    const attemptId = getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
     try {
       const r = await api.banks.attempt(
         question.id,
@@ -201,11 +201,11 @@ export default function BankQuestionCard({
         attemptId,
       );
       if (essay && r.grade_pending) {
-        // 主观题先核对参考答案，尚未落库；学员自评后再提交
+        // 主观题先核对参考答案，尚未落库；学员自评后再提交（保留同一 attempt_id 供自评/重试复用）
         setResult(r);
         return;
       }
-      if (!essay) clearAttemptId(attemptIdsRef.current, attemptKey);
+      clearAttemptId(attemptIdsRef.current, attemptKey);
       setResult(r);
       if (r.ai_explanation && !aiText) {
         setAiText(r.ai_explanation);
@@ -225,7 +225,20 @@ export default function BankQuestionCard({
     setSelfGrading(true);
     setError("");
     try {
-      const r = await api.banks.attempt(question.id, [essayText], isDoubtful, undefined, selfPassed);
+      // 复用提交/上次自评已生成的 attempt_id：断网重试同 ID 幂等，不重复计数
+      const attemptId = getOrCreateAttemptId(attemptIdsRef.current, attemptKey);
+      const r = await api.banks.attempt(
+        question.id,
+        [essayText],
+        isDoubtful,
+        attemptId,
+        selfPassed,
+      );
+      if (r.grade_pending) {
+        setError("尚未完成自评，未写入作答记录");
+        return;
+      }
+      clearAttemptId(attemptIdsRef.current, attemptKey);
       setResult(r);
       if (r.ai_explanation && !aiText) {
         setAiText(r.ai_explanation);
@@ -378,7 +391,11 @@ export default function BankQuestionCard({
             rows={4}
             value={essayText}
             disabled={!!result && !result.grade_pending}
-            onChange={(e) => setEssayText(e.target.value)}
+            onChange={(e) => {
+              // 修改作答内容：旧 attempt_id 不再代表当前答案，需重新生成
+              clearAttemptId(attemptIdsRef.current, attemptKey);
+              setEssayText(e.target.value);
+            }}
             placeholder="在这里写下你的思路或完整答案…"
             className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500 disabled:bg-gray-50 disabled:text-gray-600 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100 dark:disabled:bg-gray-800/60 dark:disabled:text-gray-400"
           />
@@ -440,7 +457,11 @@ export default function BankQuestionCard({
             </Button>
             <button
               type="button"
-              onClick={() => setResult(null)}
+              onClick={() => {
+                // 返回修改作答：旧 attempt_id 不再代表新作答
+                clearAttemptId(attemptIdsRef.current, attemptKey);
+                setResult(null);
+              }}
               className="ml-auto text-[11px] text-gray-400 hover:text-brand-600 dark:hover:text-brand-400 px-1"
               title="返回修改作答"
             >

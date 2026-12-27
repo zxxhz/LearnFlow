@@ -612,6 +612,10 @@ def _parse_backup_question(
         clean_options: list[str] = []
         clean_answer = answer_text
         clean_answer_raw = answer_text
+        try:
+            essay_images = validate_question_images(item.get("images"))
+        except ValueError as e:
+            return None, str(e)
     else:
         q, reason = _build_question(
             row=row,
@@ -637,7 +641,7 @@ def _parse_backup_question(
         "answer_raw": clean_answer_raw,
         "difficulty": _clean(item.get("difficulty")) or "普通",
         "explanation": _clean(explanation),
-        "images": [],
+        "images": essay_images,
         "seq": 0,
     }, None
 
@@ -2464,6 +2468,7 @@ async def ai_fill_bank(
                 BankQuestion.options,
                 BankQuestion.answer,
                 BankQuestion.explanation,
+                BankQuestion.updated_at,
             )
             .where(BankQuestion.bank_id == bank_id)
             .order_by(BankQuestion.seq)
@@ -2484,6 +2489,7 @@ async def ai_fill_bank(
                 "options": r.options or "[]",
                 "answer": answer_text,
                 "explanation": explanation_text,
+                "updated_at": str(r.updated_at or ""),
             }
         )
         if len(candidates) >= limit:
@@ -2554,6 +2560,9 @@ async def ai_fill_bank(
                 fresh = await db.get(BankQuestion, cand["id"], populate_existing=True)
                 if fresh is None:
                     raise ValueError("题目已被移除")
+                # AI 生成期间人工可能已修改题目：版本不一致则丢弃旧结果，避免覆盖新编辑
+                if str(fresh.updated_at or "") != str(cand.get("updated_at") or ""):
+                    raise ValueError("题目在 AI 生成期间已被修改，已跳过写回")
                 changed = False
                 if (
                     new_answer is not None

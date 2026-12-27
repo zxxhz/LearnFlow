@@ -701,6 +701,49 @@ class RelayDatabase:
                 """新者胜比较：空串视为最旧，仅在 incoming < existing 时拒绝旧快照覆盖。"""
                 return bool(existing_ts) and incoming_ts < existing_ts
 
+            def _bump_version(prev: str, now: str) -> str:
+                """生成严格大于旧版本的更新时间，保证解绑等云端改写能经 pull 回传。"""
+                if not prev or now > prev:
+                    return now
+                try:
+                    prev_dt = datetime.fromisoformat(prev.replace("Z", "+00:00"))
+                    return (prev_dt + timedelta(microseconds=1)).isoformat()
+                except Exception:
+                    return prev + "~"
+
+            def _unbind_banks_from_documents(doc_ids: list[str], now: str) -> None:
+                """章节/课程删除后解除题库挂靠，并同步刷新 version 与 raw_json。"""
+                if not doc_ids:
+                    return
+                for i in range(0, len(doc_ids), 500):
+                    ch = doc_ids[i : i + 500]
+                    ph = ",".join("?" * len(ch))
+                    cursor.execute(
+                        "SELECT id, name, source_file, question_count, ai_prompt, created_at, "
+                        f"updated_at, raw_json FROM question_banks WHERE document_id IN ({ph})",
+                        ch,
+                    )
+                    for row in cursor.fetchall():
+                        new_ts = _bump_version(str(row["updated_at"] or ""), now)
+                        raw_b = _parse_json_obj(row["raw_json"])
+                        if not raw_b:
+                            # 历史行 raw_json 缺失时用列值兜底，避免 pull 产出残缺题库对象
+                            raw_b = {
+                                "id": row["id"],
+                                "name": row["name"] or "未命名题库",
+                                "source_file": row["source_file"] or "",
+                                "question_count": int(row["question_count"] or 0),
+                                "ai_prompt": row["ai_prompt"] or "",
+                                "created_at": row["created_at"] or now,
+                                "updated_at": new_ts,
+                            }
+                        raw_b["document_id"] = ""
+                        raw_b["updated_at"] = new_ts
+                        cursor.execute(
+                            "UPDATE question_banks SET document_id = '', updated_at = ?, raw_json = ? WHERE id = ?",
+                            (new_ts, json.dumps(raw_b, ensure_ascii=False), row["id"]),
+                        )
+
             def _fetch_existing_ts(table: str, ids: list[str]) -> dict[str, str]:
                 out_ts: dict[str, str] = {}
                 for i in range(0, len(ids), 500):
@@ -857,8 +900,20 @@ class RelayDatabase:
                     counts["banks_skipped_stale"] = counts.get("banks_skipped_stale", 0) + 1
                     continue
                 effective_b_ts = incoming_b_ts or now_str
+                # 旧客户端同版本推送可能缺少 document_id 字段：缺字段/None 保留云端现有挂靠，
+                # 仅显式提供（含空串）才覆盖，避免旧快照误解绑章节题库。
+                if "document_id" in b and b.get("document_id") is not None:
+                    effective_doc_id = str(b.get("document_id") or "")[:32]
+                elif str(bid) in _existing_bank_raw:
+                    doc_row = cursor.execute(
+                        "SELECT document_id FROM question_banks WHERE id = ?", (str(bid),)
+                    ).fetchone()
+                    effective_doc_id = str(doc_row[0] or "")[:32] if doc_row else ""
+                else:
+                    effective_doc_id = ""
                 raw_b = dict(b)
                 raw_b["updated_at"] = effective_b_ts
+                raw_b["document_id"] = effective_doc_id
                 cursor.execute(
                     """
                     INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at, raw_json)
@@ -878,7 +933,7 @@ class RelayDatabase:
                         b.get("source_file", ""),
                         b.get("question_count", 0),
                         b.get("ai_prompt", ""),
-                        str(b.get("document_id") or "")[:32],
+                        effective_doc_id,
                         b.get("created_at", now_str),
                         effective_b_ts,
                         json.dumps(raw_b, ensure_ascii=False),
@@ -1017,26 +1072,26 @@ class RelayDatabase:
             # 不删，删除语义传不到云端，云端 Web 视图与统计永久失真
             for chunk in _tomb_chunks(c_tombs):
                 ph = ",".join("?" * len(chunk))
+                course_doc_ids = [
+                    str(r[0])
+                    for r in cursor.execute(
+                        f"SELECT id FROM documents WHERE course_id IN ({ph})", chunk
+                    ).fetchall()
+                ]
                 cursor.execute(
                     f"DELETE FROM annotations WHERE document_id IN "
                     f"(SELECT id FROM documents WHERE course_id IN ({ph}))",
                     chunk,
                 )
-                # 章节删除（含课程整删）后解除题库挂靠，避免悬空引用
-                cursor.execute(
-                    f"UPDATE question_banks SET document_id = '' WHERE document_id IN "
-                    f"(SELECT id FROM documents WHERE course_id IN ({ph}))",
-                    chunk,
-                )
+                # 章节删除（含课程整删）后解除题库挂靠：同步刷新 raw_json 与版本号，
+                # 否则拉取仍从旧 raw_json 读到 document_id，列表与同步结果不一致
+                _unbind_banks_from_documents(course_doc_ids, now_str)
                 cursor.execute(f"DELETE FROM documents WHERE course_id IN ({ph})", chunk)
                 cursor.execute(f"DELETE FROM courses WHERE id IN ({ph})", chunk)
             for chunk in _tomb_chunks(d_tombs):
                 ph = ",".join("?" * len(chunk))
                 cursor.execute(f"DELETE FROM annotations WHERE document_id IN ({ph})", chunk)
-                cursor.execute(
-                    f"UPDATE question_banks SET document_id = '' WHERE document_id IN ({ph})",
-                    chunk,
-                )
+                _unbind_banks_from_documents([str(x) for x in chunk], now_str)
                 cursor.execute(f"DELETE FROM documents WHERE id IN ({ph})", chunk)
             for chunk in _tomb_chunks(mm_tombs):
                 ph = ",".join("?" * len(chunk))

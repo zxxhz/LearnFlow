@@ -147,7 +147,7 @@ class BankQuestionUpdateIn(BaseModel):
     options: (
         list[Annotated[str, StringConstraints(max_length=MAX_OPTION_LENGTH)]] | None
     ) = Field(default=None, max_length=8)
-    answer: Annotated[str, StringConstraints(max_length=120)] | None = None
+    answer: Annotated[str, StringConstraints(max_length=MAX_TITLE_LENGTH)] | None = None
     explanation: Annotated[str, StringConstraints(max_length=MAX_TITLE_LENGTH)] | None = None
     difficulty: Annotated[str, StringConstraints(max_length=20)] | None = None
     # v0.6.0 题干配图：None=不修改；最多 5 张 data:image/(jpeg|png|webp|gif);base64 data URL
