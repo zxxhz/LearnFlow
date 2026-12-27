@@ -859,12 +859,26 @@ class RelayDatabase:
                 counts["courses"] += 1
 
             # 2. Documents（课程已墓碑的文档一并跳过，P1-3 同口径）
-            documents = [
-                d
-                for d in (payload.get("documents") or [])
-                if str(d.get("id") or "") not in _tomb_ids
-                and str(d.get("course_id") or "") not in _tomb_ids
-            ]
+            # 同时记录被过滤章节 ID 并补记文档墓碑：防止同包/后续 push 题库仍挂到
+            # 已删课程下的离线章节，云端元数据接口也能统一按删除记录拒绝。
+            _filtered_doc_ids: set[str] = set()
+            documents = []
+            for d in payload.get("documents") or []:
+                did = str(d.get("id") or "")
+                cid = str(d.get("course_id") or "")
+                if did in _tomb_ids or cid in _tomb_ids:
+                    if did:
+                        _filtered_doc_ids.add(did)
+                    continue
+                documents.append(d)
+            if _filtered_doc_ids:
+                for _did in _filtered_doc_ids:
+                    cursor.execute(
+                        "INSERT OR IGNORE INTO sync_tombstones (object_id, kind, deleted_at) "
+                        "VALUES (?, 'document', ?)",
+                        (_did, now_str),
+                    )
+                _tomb_ids |= _filtered_doc_ids
             _existing_doc_ts = _fetch_existing_ts(
                 "documents", [str(d["id"]) for d in documents if d.get("id")]
             )
@@ -1482,8 +1496,51 @@ class RelayDatabase:
         """异步批量保存同步数据。"""
         return await asyncio.to_thread(self.save_sync_payload_sync, payload)
 
+    def _repair_bank_document_bindings_sync(self) -> None:
+        """独立写事务修复历史 question_banks：以 document_id 列为权威同步 raw_json 并推进版本。
+
+        必须在 pull 只读快照之前完成，禁止在读事务中升级写（WAL 下并发提交会抛
+        SQLITE_BUSY_SNAPSHOT，busy_timeout 不适用）。
+        """
+        pull_now = _now_iso()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, name, source_file, question_count, ai_prompt, document_id, "
+                "created_at, updated_at, raw_json FROM question_banks"
+            )
+            for r in cursor.fetchall():
+                col_doc = str(r["document_id"] or "")
+                b_dict = _parse_json_obj(r["raw_json"])
+                if not b_dict:
+                    b_dict = {
+                        "id": r["id"],
+                        "name": r["name"] or "未命名题库",
+                        "source_file": r["source_file"] or "",
+                        "question_count": int(r["question_count"] or 0),
+                        "ai_prompt": r["ai_prompt"] or "",
+                        "created_at": r["created_at"] or pull_now,
+                    }
+                prev_ts = max(
+                    str(r["updated_at"] or ""),
+                    str(b_dict.get("updated_at") or ""),
+                )
+                if b_dict.get("document_id") != col_doc:
+                    new_ts = _bump_iso_version(prev_ts, pull_now)
+                    b_dict["document_id"] = col_doc
+                    b_dict["updated_at"] = new_ts
+                    cursor.execute(
+                        "UPDATE question_banks SET updated_at = ?, raw_json = ? WHERE id = ?",
+                        (new_ts, json.dumps(b_dict, ensure_ascii=False), r["id"]),
+                    )
+                elif not b_dict.get("updated_at") and r["updated_at"]:
+                    b_dict["updated_at"] = r["updated_at"]
+
     def get_sync_payload_sync(self) -> dict[str, Any]:
         """获取全量已存储的同步数据。"""
+        # 历史挂靠修复放到独立写事务，避免在 pull 只读快照中升级写触发 BUSY_SNAPSHOT
+        self._repair_bank_document_bindings_sync()
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
@@ -1537,15 +1594,12 @@ class RelayDatabase:
                     str(b_dict.get("updated_at") or ""),
                 )
                 # 列是权威来源：历史数据 column 已清空但 raw_json 残留旧 document_id，
-                # 拉取以列为准并修复 raw_json + 递增版本，保证客户端也能收到一致解绑。
+                # pull 以列为准（已在独立写事务修复 raw_json + 版本）；此处不再于
+                # 只读快照中执行 UPDATE，避免并发写后触发 SQLITE_BUSY_SNAPSHOT。
                 if b_dict.get("document_id") != col_doc:
                     new_ts = _bump_iso_version(prev_ts, pull_now)
                     b_dict["document_id"] = col_doc
                     b_dict["updated_at"] = new_ts
-                    cursor.execute(
-                        "UPDATE question_banks SET updated_at = ?, raw_json = ? WHERE id = ?",
-                        (new_ts, json.dumps(b_dict, ensure_ascii=False), r["id"]),
-                    )
                 elif not b_dict.get("updated_at") and r["updated_at"]:
                     b_dict["updated_at"] = r["updated_at"]
                 banks.append(b_dict)
@@ -3183,6 +3237,30 @@ class RelayDatabase:
             self.save_question_ai_explanation_sync, question_id, ai_explanation, expected_digest
         )
 
+    async def bank_document_binding_error(self, document_id: str) -> Optional[str]:
+        """校验题库挂靠章节是否已删除；已删除返回错误文案，否则 None。"""
+        doc_id = str(document_id or "").strip()[:32]
+        if not doc_id:
+            return None
+        with self._get_connection() as conn:
+            tomb_row = conn.execute(
+                "SELECT 1 FROM sync_tombstones WHERE object_id = ?",
+                (doc_id,),
+            ).fetchone()
+            if tomb_row is not None:
+                return "章节已删除，无法挂靠该章节"
+            doc_row = conn.execute(
+                "SELECT course_id FROM documents WHERE id = ?", (doc_id,)
+            ).fetchone()
+            if doc_row is not None:
+                course_tomb = conn.execute(
+                    "SELECT 1 FROM sync_tombstones WHERE object_id = ? AND kind = 'course'",
+                    (str(doc_row[0] or ""),),
+                ).fetchone()
+                if course_tomb is not None:
+                    return "章节已删除，无法挂靠该章节"
+        return None
+
     def update_bank_metadata_sync(
         self,
         bank_id: str,
@@ -3228,7 +3306,27 @@ class RelayDatabase:
             if question_count is not None:
                 changes["question_count"] = int(question_count)
             if document_id is not None:
-                changes["document_id"] = str(document_id).strip()[:32]
+                new_doc_id = str(document_id).strip()[:32]
+                if new_doc_id:
+                    tomb_row = cursor.execute(
+                        "SELECT kind FROM sync_tombstones WHERE object_id = ?",
+                        (new_doc_id,),
+                    ).fetchone()
+                    if tomb_row is not None:
+                        conn.rollback()
+                        raise ValueError("章节已删除，无法挂靠该章节")
+                    doc_row = cursor.execute(
+                        "SELECT course_id FROM documents WHERE id = ?", (new_doc_id,)
+                    ).fetchone()
+                    if doc_row is not None:
+                        course_tomb = cursor.execute(
+                            "SELECT 1 FROM sync_tombstones WHERE object_id = ? AND kind = 'course'",
+                            (str(doc_row[0] or ""),),
+                        ).fetchone()
+                        if course_tomb is not None:
+                            conn.rollback()
+                            raise ValueError("章节已删除，无法挂靠该章节")
+                changes["document_id"] = new_doc_id
             raw_d.update(changes)
             raw_d["updated_at"] = now_str
             new_name_val = changes.get("name", row["name"])

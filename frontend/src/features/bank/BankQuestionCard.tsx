@@ -265,6 +265,7 @@ export default function BankQuestionCard({
           const persisted = await api.banks.getAttempt(attemptId, question.id);
           if (persisted.passed === selfPassed) {
             clearAttemptId(attemptIdsRef.current, attemptKey);
+            setEssayText(persisted.user_answer || "");
             setResult(persisted);
             onAnswered(persisted, []);
           } else {
@@ -281,10 +282,11 @@ export default function BankQuestionCard({
     }
   }
 
-  /** 改评冲突保持原结果：回填服务端已落库结果并同步父级 */
+  /** 改评冲突保持原结果：回填服务端已落库结果与原始作答文本并同步父级 */
   function keepPersistedSelfGrade() {
     if (!regradeConflict) return;
     clearAttemptId(attemptIdsRef.current, attemptKey);
+    setEssayText(regradeConflict.persisted.user_answer || "");
     setResult(regradeConflict.persisted);
     onAnswered(regradeConflict.persisted, []);
     setRegradeConflict(null);
@@ -454,7 +456,13 @@ export default function BankQuestionCard({
           <textarea
             rows={4}
             value={essayText}
-            disabled={pending || selfGrading || revoking || (!!result && !result.grade_pending)}
+            disabled={
+              pending ||
+              selfGrading ||
+              revoking ||
+              !!regradeConflict ||
+              (!!result && !result.grade_pending)
+            }
             onChange={(e) => {
               // 修改作答内容：旧 attempt_id 不再代表当前答案，需重新生成
               clearAttemptId(attemptIdsRef.current, attemptKey);
@@ -521,7 +529,7 @@ export default function BankQuestionCard({
                 </Button>
                 <button
                   type="button"
-                  disabled={selfGrading}
+                  disabled={selfGrading || !!regradeConflict}
                   onClick={() => {
                     // 返回修改作答：旧 attempt_id 不再代表新作答
                     clearAttemptId(attemptIdsRef.current, attemptKey);

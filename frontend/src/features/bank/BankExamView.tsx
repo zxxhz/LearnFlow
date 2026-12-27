@@ -22,6 +22,7 @@ import {
   clearExamDraft,
   saveExamDraft,
   saveExamSubmitState,
+  saveExamSubmitStart,
   clearExamSubmitState,
   type ExamDraft,
 } from "./bankExamDraft";
@@ -261,28 +262,62 @@ export default function BankExamView({
     submittingRef.current = true;
     setConfirmSubmitOpen(false);
     setSubmitFatalError("");
-    // 发送前一次性生成并轻量持久化全部已答题目的 attempt_id：即使含长解析的完整草稿超出
+    // 发送前一次性生成全部已答题目的 attempt_id：即使含长解析的完整草稿超出
     // localStorage 配额，恢复提交中断时仍能复用原 ID 幂等续交，不会换新 ID 重复计分。
+    const candidateAttemptIds: Record<string, string> = { ...attemptIdsRef.current };
     for (const q of questions) {
       const answered = (answers[q.id]?.length ?? 0) > 0;
       if (!answered) continue;
       if (resultsRef.current[q.id]?.attempt_id) {
-        attemptIdsRef.current[q.id] = resultsRef.current[q.id].attempt_id;
+        candidateAttemptIds[q.id] = resultsRef.current[q.id].attempt_id;
       } else {
-        getOrCreateAttemptId(attemptIdsRef.current, q.id);
+        getOrCreateAttemptId(candidateAttemptIds, q.id);
       }
     }
-    const submitStateSaved = saveExamSubmitState(bank.id, {
-      attemptIds: { ...attemptIdsRef.current },
-      autoSubmit: auto,
-    });
-    if (!submitStateSaved) {
-      submittingRef.current = false;
-      setSubmitFatalError(
-        "无法保存交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，避免刷新后重复计分；请清理浏览器存储后重试。",
+    const isInitialSubmit = phaseRef.current === "taking";
+    if (isInitialSubmit) {
+      // 首发前原子保存「最新作答 + 全部 attempt_id」：主草稿写不进去就阻止交卷，
+      // 否则刷新会恢复上次旧答案却配上本次新 ID 自动续交。
+      const draftSaved = saveExamSubmitStart(
+        bank.id,
+        buildExamDraft({
+          round: { ...round, questions },
+          answers,
+          idx,
+          remaining,
+          elapsed: elapsedRef.current,
+          durationSec,
+          shuffle: effectiveShuffle,
+          attemptIds: candidateAttemptIds,
+          results: resultsRef.current,
+          submitErrors: submitErrorsRef.current,
+          autoSubmit: auto,
+        }),
+        { attemptIds: { ...candidateAttemptIds }, autoSubmit: auto },
       );
-      return;
+      if (!draftSaved) {
+        submittingRef.current = false;
+        setSubmitFatalError(
+          "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，请清理浏览器存储后重试。",
+        );
+        return;
+      }
+    } else {
+      // 恢复提交时不再重写可能含长解析的主草稿，只校验轻量进度可写；
+      // 失败保持提交页并展示错误与重试入口，不能停在加载态。
+      const submitStateSaved = saveExamSubmitState(bank.id, {
+        attemptIds: { ...candidateAttemptIds },
+        autoSubmit: auto,
+      });
+      if (!submitStateSaved) {
+        submittingRef.current = false;
+        setSubmitFatalError(
+          "无法保存交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，避免刷新后重复计分；请清理浏览器存储后重试。",
+        );
+        return;
+      }
     }
+    attemptIdsRef.current = candidateAttemptIds;
     setAutoSubmitted(auto);
     setPhase("submitting");
 
@@ -445,12 +480,30 @@ export default function BankExamView({
     return (
       <div className="mx-auto max-w-5xl p-8">
         <div className="rounded-xl border border-gray-200 bg-white p-10 text-center dark:border-gray-700 dark:bg-gray-900">
-          <div className="flex items-center justify-center gap-2 text-sm text-gray-600 dark:text-gray-300">
-            <Spinner /> 正在提交已作答题目并生成模考报告…
-          </div>
-          <p className="mt-2 text-xs text-gray-400 dark:text-gray-500">
-            正在顺序提交已答题目（共 {answeredCount} 题），未作答题目不会提交，请稍候。
-          </p>
+          {submitFatalError ? (
+            <div role="alert" className="mx-auto max-w-xl text-left">
+              <p className="text-sm font-semibold text-red-700 dark:text-red-300">⚠️ 无法继续交卷</p>
+              <p className="mt-2 text-xs leading-relaxed text-red-700 dark:text-red-300">
+                {submitFatalError}
+              </p>
+              <div className="mt-4 flex justify-center">
+                <Button
+                  onClick={() => void submitExam(!!initialDraft?.autoSubmit || autoSubmitted)}
+                >
+                  ↻ 重试交卷
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-center gap-2 text-sm text-gray-600 dark:text-gray-300">
+                <Spinner /> 正在提交已作答题目并生成模考报告…
+              </div>
+              <p className="mt-2 text-xs text-gray-400 dark:text-gray-500">
+                正在顺序提交已答题目（共 {answeredCount} 题），未作答题目不会提交，请稍候。
+              </p>
+            </>
+          )}
         </div>
       </div>
     );

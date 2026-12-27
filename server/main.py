@@ -434,6 +434,27 @@ async def polish_bank_prompt(request: Request):
 @app.post("/api/banks/attempts")
 async def submit_bank_attempt(body: BankAttemptRequest):
     """提交作答并即时判分（服务端独立运行直接判题落库，离线与多端同步全闭环）。"""
+    # 转发本地前先查云端同 attempt_id 记录：跨端同 ID 已按相反自评落库时直接报 409，
+    # 避免本地按新结果写入后才在备份阶段被云端静默保留旧结果。
+    if body.attempt_id and body.self_passed is not None:
+        try:
+            existing = await relay_db.get_bank_attempt(body.attempt_id.strip(), body.question_id)
+        except AttemptConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        except LookupError:
+            existing = None
+        if existing is not None:
+            q = await relay_db.get_question_by_id(body.question_id)
+            if (
+                q is not None
+                and str(q.get("qtype") or "") == "essay"
+                and bool(existing.get("passed")) != bool(body.self_passed)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该作答已按原自评结果落库，如需改评请重新提交",
+                )
+
     # 云端原生（本地节点离线）：按同一 attempt_id 幂等落库；判分以云端结果为准
     def _submit_cloud() -> dict[str, Any]:
         return relay_db.submit_bank_attempt(
@@ -455,9 +476,13 @@ async def submit_bank_attempt(body: BankAttemptRequest):
                 try:
                     # issue 07：贯穿同一作答 ID，并保存本地权威判分结果（不重新判分）
                     await _backup_attempt_to_cloud(body, resp_body, status_code)
+                except AttemptConflictError as e:
+                    raise HTTPException(status_code=409, detail=str(e)) from e
                 except Exception as e:
                     logger.warning("作答云端备份落库失败（不影响本地结果）: %s", e)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except HTTPException:
+            raise
         except Exception as e:
             logger.warning("作答隧道转发本地失败，回退云端判分: %s", e)
 
@@ -482,7 +507,7 @@ async def get_bank_attempt(attempt_id: str, request: Request):
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "GET", f"/api/banks/attempts/{attempt_id}{qs}"
             )
-            if status_code != 404 or question_id:
+            if status_code != 404:
                 return Response(content=resp_body, status_code=status_code, media_type="application/json")
         except Exception as e:
             logger.warning("查询作答隧道转发本地失败，回退云端: %s", e)
@@ -526,6 +551,9 @@ async def _backup_attempt_to_cloud(body: BankAttemptRequest, resp_body: bytes, s
         passed=bool(passed),
         created_at=created_at if isinstance(created_at, str) and created_at else None,
         force_local_result=True,
+        # 主观题备份同样把最终评分作为自评结果校验：云端同 ID 已是相反结果时抛
+        # AttemptConflictError，避免备份静默返回旧结果、双端评分分裂。
+        self_passed=bool(passed),
     )
 
 
@@ -774,6 +802,10 @@ async def update_bank_question(question_id: str, request: Request):
 async def update_bank(bank_id: str, request: Request):
     """更新题库名称或自定义 AI 提示词（issue 20：元数据变更刷新云端版本号）。"""
     body = await _read_json_dict(request)
+    if "document_id" in body and body.get("document_id"):
+        binding_err = await relay_db.bank_document_binding_error(str(body.get("document_id")))
+        if binding_err:
+            raise HTTPException(status_code=409, detail=binding_err)
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
@@ -795,13 +827,16 @@ async def update_bank(bank_id: str, request: Request):
             logger.warning("题库更新隧道转发本地失败，回退云端: %s", e)
 
     if "ai_prompt" in body or "name" in body or "document_id" in body or "question_count" in body:
-        ok = await relay_db.update_bank_metadata(
-            bank_id,
-            name=body.get("name") if "name" in body else None,
-            ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
-            question_count=body.get("question_count") if "question_count" in body else None,
-            document_id=body.get("document_id") if "document_id" in body else None,
-        )
+        try:
+            ok = await relay_db.update_bank_metadata(
+                bank_id,
+                name=body.get("name") if "name" in body else None,
+                ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
+                question_count=body.get("question_count") if "question_count" in body else None,
+                document_id=body.get("document_id") if "document_id" in body else None,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
         if not ok:
             raise HTTPException(status_code=404, detail="题库不存在")
     bank = await relay_db.get_bank(bank_id)

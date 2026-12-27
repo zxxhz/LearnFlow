@@ -314,6 +314,21 @@ export function saveExamSubmitState(bankId: string, state: ExamSubmitState): boo
   }
 }
 
+/** 首次交卷原子保存：轻量进度与含最新作答/全部 attempt_id 的主草稿一起落盘。
+ *  主草稿保存失败时回滚刚写入的轻量进度，避免刷新后恢复「旧答案 + 新 ID」自动续交。 */
+export function saveExamSubmitStart(
+  bankId: string,
+  draft: ExamDraft,
+  state: ExamSubmitState,
+): boolean {
+  if (!saveExamSubmitState(bankId, state)) return false;
+  if (!saveExamDraft(bankId, draft)) {
+    clearExamSubmitState(bankId);
+    return false;
+  }
+  return true;
+}
+
 export function clearExamSubmitState(bankId: string): void {
   try {
     localStorage.removeItem(examSubmitKey(bankId));
