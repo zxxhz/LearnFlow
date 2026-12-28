@@ -28,6 +28,7 @@ from app.models.exercise import (
     SELF_VERIFIED_PASSED,
 )
 from app.schemas.exercise import (
+    MAX_TEACHING_TOTAL_BYTES,
 
     ConceptGrade,
     ExerciseAttemptOut,
@@ -212,6 +213,7 @@ async def _selfverify_code(
     code: str,
     expected: str,
     fixer=None,
+    files: list[dict] | None = None,
 ) -> tuple[str, str, int] | None:
     """沙箱实测参考代码与预期输出的一致性。
 
@@ -223,7 +225,7 @@ async def _selfverify_code(
     expected = expected or ""
     if not code:
         return None
-    result = await run_code(lang, code)
+    result = await run_code(lang, code, files)
     if result.get("status") == "success":
         actual = normalize_output(result.get("stdout", ""))
         if actual == normalize_output(expected):
@@ -242,7 +244,7 @@ async def _selfverify_code(
                 f_code = fixed.get("reference_code", "").strip()
                 f_expected = fixed.get("expected_output", "").strip() or expected
                 if f_code:
-                    r2 = await run_code(lang, f_code)
+                    r2 = await run_code(lang, f_code, files)
                     if r2.get("status") == "success":
                         a2 = normalize_output(r2.get("stdout", ""))
                         if a2 == normalize_output(f_expected):
@@ -266,7 +268,7 @@ async def _selfverify_code(
             f_code = fixed.get("reference_code", "").strip()
             f_expected = fixed.get("expected_output", "").strip() or expected
             if f_code:
-                r2 = await run_code(lang, f_code)
+                r2 = await run_code(lang, f_code, files)
                 if r2.get("status") == "success" and normalize_output(
                     r2.get("stdout", "")
                 ) == normalize_output(f_expected):
@@ -320,6 +322,18 @@ async def _kp_context(db: AsyncSession, kp: KnowledgePoint) -> tuple[Document, l
     return document, texts
 
 
+async def _purge_revisit_for_exercises(db: AsyncSession, exercise_ids: list[str]) -> None:
+    """清理被删除关卡的复做计划与历史（v0.6.4 §5.6.1）：避免首页推荐已不存在的关卡。"""
+    if not exercise_ids:
+        return
+    from app.models.revisit import RevisitEvent, RevisitPlan
+
+    for i in range(0, len(exercise_ids), 500):
+        chunk = exercise_ids[i : i + 500]
+        await db.execute(RevisitEvent.__table__.delete().where(RevisitEvent.exercise_id.in_(chunk)))
+        await db.execute(RevisitPlan.__table__.delete().where(RevisitPlan.exercise_id.in_(chunk)))
+
+
 async def delete_kp_exercises(
     db: AsyncSession, kp_ids: list[str], *, include_quizzes: bool = False
 ) -> list[str]:
@@ -349,6 +363,7 @@ async def delete_kp_exercises(
             ExerciseAttempt.__table__.delete().where(ExerciseAttempt.exercise_id.in_(chunk))
         )
         await db.execute(Exercise.__table__.delete().where(Exercise.id.in_(chunk)))
+    await _purge_revisit_for_exercises(db, old_ids)
     return affected_quiz_ids
 
 
@@ -498,8 +513,17 @@ async def _generate_for_kp_locked(
 
         flag = SELF_VERIFIED_NONE
         if item.kind == EXERCISE_CODE:
+            tf_payload = [
+                {"name": tf.name, "content": tf.content, "purpose": (tf.purpose or "")[:80]}
+                for tf in (item.teaching_files or [])
+            ]
+            # 单关合计 ≤ 1MB（v0.6.4 §5.8）：超限先整题丢弃，避免落库后被拒
+            if sum(len(tf["content"].encode("utf-8")) for tf in tf_payload) > MAX_TEACHING_TOTAL_BYTES:
+                logger.warning("exercise draft dropped: teaching_files exceed 1MB title=%s", item.title)
+                continue
             res = await _selfverify_code(
-                item.resolved_language(language), item.reference_code, item.expected_output, _fixer
+                item.resolved_language(language), item.reference_code, item.expected_output, _fixer,
+                files=tf_payload or None,
             )
             if res is None:
                 logger.warning("exercise draft dropped by self-verify: kind=code title=%s", item.title)
@@ -554,6 +578,17 @@ async def _generate_for_kp_locked(
             options=json.dumps(item.options, ensure_ascii=False) if item.kind == EXERCISE_CHOICE else "",
             answer=item.stored_answer(),
             self_verified=vflag,
+            teaching_files=(
+                json.dumps(
+                    [
+                        {"name": f.name, "content": f.content, "purpose": (f.purpose or "")[:80]}
+                        for f in item.teaching_files
+                    ],
+                    ensure_ascii=False,
+                )
+                if item.teaching_files
+                else "[]"
+            ),
         )
         db.add(row)
         saved.append(row)
@@ -689,6 +724,51 @@ async def _attach_meta(db: AsyncSession, exercises: list[Exercise]) -> list[Exer
                 o.expected_output = ""
         if o.kind == EXERCISE_CODE and not o.ever_passed:
             o.reference_code = ""
+        # 文件清单只下发文件名+用途+大小，正文不下发前端
+        try:
+            raw_tf = o.teaching_files if isinstance(o.teaching_files, list) else json.loads(o.teaching_files or "[]")
+            o.teaching_files = [
+                {
+                    "name": str(it.get("name") or ""),
+                    "purpose": str(it.get("purpose") or ""),
+                    "size": len(str(it.get("content") or "").encode("utf-8")),
+                }
+                for it in raw_tf
+                if isinstance(it, dict) and it.get("name")
+            ] if isinstance(raw_tf, list) else []
+        except (json.JSONDecodeError, TypeError):
+            o.teaching_files = []
+        # v0.6.4 §5.6.1 复做状态（批量取计划与复做次数，避免每题查询）
+        try:
+            from app.models.revisit import RevisitEvent, RevisitPlan
+            from sqlalchemy import func as _func
+
+            plans = (
+                await db.scalars(select(RevisitPlan).where(RevisitPlan.exercise_id.in_(ex_ids)))
+            ).all()
+            plan_map = {p.exercise_id: p for p in plans}
+            done_map: dict[str, int] = {}
+            if plans:
+                done_rows = (
+                    await db.execute(
+                        select(RevisitEvent.exercise_id, _func.count())
+                        .where(RevisitEvent.exercise_id.in_(list(plan_map.keys())))
+                        .group_by(RevisitEvent.exercise_id)
+                    )
+                ).all()
+                done_map = {eid: int(n) for eid, n in done_rows}
+            p = plan_map.get(e.id)
+            if p is not None:
+                o.revisit_status = p.status
+                o.revisit_next_date = p.next_date or ""
+                o.revisit_streak = int(p.streak or 0)
+                o.revisit_interval_days = int(p.interval_days or 1)
+                o.revisit_done_count = done_map.get(e.id, 0)
+                from app.models.revisit import REVISIT_CONSOLIDATED as _CONSOL
+
+                o.revisit_in_pool = p.status != _CONSOL
+        except Exception:  # noqa: BLE001  复做元数据失败不影响练习列表
+            pass
         out.append(o)
     return out
 
@@ -729,8 +809,25 @@ async def wrongbook(db: AsyncSession) -> list[ExerciseOut]:
     return await _attach_meta(db, exercises)
 
 
+def _exercise_teaching_files(exercise: Exercise) -> list[dict]:
+    """解析关卡只读教学文件（v0.6.4 §5.8）：非法条目丢弃，超限不执行。"""
+    try:
+        raw = json.loads(getattr(exercise, "teaching_files", "") or "[]")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for it in raw:
+        if isinstance(it, dict) and isinstance(it.get("name"), str) and isinstance(it.get("content"), str):
+            out.append({"name": it["name"], "content": it["content"]})
+    return out
+
+
 async def submit(
-    db: AsyncSession, exercise_id: str, content: str, is_doubtful: bool = False
+    db: AsyncSession, exercise_id: str, content: str, is_doubtful: bool = False,
+    used_hint: bool = False, used_answer: bool = False, used_history: bool = False,
+    revisit_mode: bool = False,
 ) -> ExerciseAttempt:
     """提交作答：代码关运行对比 stdout 并做硬编码拦截；单选/填空本地判定；概念题 LLM 评分。"""
     exercise = await db.get(Exercise, exercise_id)
@@ -740,7 +837,8 @@ async def submit(
         await _ensure_unlocked(db, exercise)
 
     if exercise.kind == EXERCISE_CODE:
-        result = await run_code(exercise.language, content)
+        tf_list = _exercise_teaching_files(exercise)
+        result = await run_code(exercise.language, content, tf_list or None)
         passed = (
             result["status"] == "success"
             and normalize_output(result["stdout"]) == normalize_output(exercise.expected_output)
@@ -843,6 +941,19 @@ async def submit(
     # 盲区证据闭环：独立做对（未存疑）时自动关闭挂在该题上的盲区
     if passed and not is_doubtful:
         trigger_misconception_auto_resolve(MISCONCEPTION_SOURCE_EXERCISE, exercise.id)
+    # v0.6.4 §5.6.1 原关卡隔天复做调度（本地，不调用 LLM）：在提交落库后更新复做计划
+    try:
+        from app.services import revisit as revisit_service
+
+        await revisit_service.on_attempt_finished(
+            db, exercise, bool(passed),
+            used_hint=used_hint, used_answer=used_answer, used_history=used_history,
+            content=content, stdout=attempt.stdout, stderr=attempt.stderr,
+        )
+        await db.commit()
+    except Exception:  # noqa: BLE001  复做调度失败不阻断提交主流程
+        logger.exception("revisit scheduling failed: exercise=%s", exercise.id)
+        await db.rollback()
     return attempt
 
 
@@ -941,6 +1052,7 @@ async def delete_exercise(db: AsyncSession, exercise_id: str) -> None:
         ExerciseAttempt.__table__.delete().where(ExerciseAttempt.exercise_id.in_(doomed))
     )
     await db.execute(Exercise.__table__.delete().where(Exercise.id.in_(doomed)))
+    await _purge_revisit_for_exercises(db, doomed)
     await db.commit()
 
 
@@ -1047,6 +1159,7 @@ async def generate_bridge_exercises(db: AsyncSession, exercise_id: str) -> list[
         await db.execute(
             Exercise.__table__.delete().where(Exercise.id.in_([b.id for b in old_bridges]))
         )
+        await _purge_revisit_for_exercises(db, [b.id for b in old_bridges])
 
     created: list[Exercise] = []
     for i, (item, vflag) in enumerate(verified_bridges, 1):

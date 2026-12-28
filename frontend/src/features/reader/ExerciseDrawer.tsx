@@ -15,6 +15,8 @@ interface Props {
   kps: KnowledgePoint[];
   exercises: Exercise[];
   focusKpId: string | null;
+  /** 从首页复做入口进入时高亮的关卡 id（v0.6.4 §5.6.1） */
+  focusExerciseId?: string | null;
   closing?: boolean;
   onClose: () => void;
   fontSize?: number;
@@ -45,6 +47,7 @@ export default function ExerciseDrawer({
   kps,
   exercises,
   focusKpId,
+  focusExerciseId,
   closing = false,
   onClose,
   fontSize: propFontSize,
@@ -130,6 +133,15 @@ export default function ExerciseDrawer({
     }, 100);
     return () => clearTimeout(t);
   }, [focusKpId]);
+
+  // 从首页复做入口进入时滚到目标关卡卡片（v0.6.4 §5.6.1）
+  useEffect(() => {
+    if (!focusExerciseId) return;
+    const t = setTimeout(() => {
+      listRef.current?.querySelector(`[data-exercise-id="${focusExerciseId}"]`)?.scrollIntoView({ block: "center" });
+    }, 150);
+    return () => clearTimeout(t);
+  }, [focusExerciseId, exercises]);
 
   // 正在出题的知识点（跨 mutation 存活：不同知识点允许并发出题，同一知识点按钮禁用防重复触发）
   const [pendingKpIds, setPendingKpIds] = useState<string[]>([]);
@@ -378,7 +390,14 @@ export default function ExerciseDrawer({
               {list.length > 0 && (
                 <div className="space-y-2">
                   {list.map((e) => (
-                    <ExerciseCard key={e.id} exercise={e} documentId={documentId} level={levelById.get(e.id)} />
+                    <div key={e.id} data-exercise-id={e.id}>
+                      <ExerciseCard
+                        exercise={e}
+                        documentId={documentId}
+                        level={levelById.get(e.id)}
+                        revisitMode={focusExerciseId === e.id}
+                      />
+                    </div>
                   ))}
                 </div>
               )}

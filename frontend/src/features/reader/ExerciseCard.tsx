@@ -14,6 +14,8 @@ interface Props {
   documentId: string;
   /** 闯关链内的关卡序号（1 起）；小测题/旧列表不传则不显示关卡徽标 */
   level?: number;
+  /** 是否从首页复做入口进入（v0.6.4 §5.6.1） */
+  revisitMode?: boolean;
 }
 
 const STATUS_BADGE: Record<string, { label: string; color: "gray" | "green" | "blue" | "red" | "amber" }> = {
@@ -37,7 +39,7 @@ export function parseOptions(exercise: Exercise): string[] {
   }
 }
 
-export default function ExerciseCard({ exercise, documentId, level }: Props) {
+export default function ExerciseCard({ exercise, documentId, level, revisitMode }: Props) {
   const queryClient = useQueryClient();
   const assistant = useReaderAssistant();
   const isCode = exercise.kind === "code";
@@ -50,11 +52,62 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
   const [answer, setAnswer] = useState("");
   const [choicePick, setChoicePick] = useState<string | null>(null);
   const [revealed, setRevealed] = useState(false);
-  const [hintsShown, setHintsShown] = useState(1); // 第 1 条提示默认给出
+  // 复做模式默认不展示提示（需主动查看，才能区分独立通过/辅助通过）；普通模式沿用首条默认给出
+  const [hintsShown, setHintsShown] = useState(revisitMode ? 0 : 1);
   const [showRef, setShowRef] = useState(false);
   const [isDoubtful, setIsDoubtful] = useState(false);
   const adoptedAttempt = useRef<string | null>(null);
   const [confirmDel, setConfirmDel] = useState(false);
+  // 复做辅助标记：本次作答是否使用了提示/答案/历史解答（只在复做模式下参与调度）
+  const [usedHint, setUsedHint] = useState(false);
+  const [usedAnswer, setUsedAnswer] = useState(false);
+  const [usedHistory, setUsedHistory] = useState(false);
+  const [favorite, setFavorite] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [revisitEvents, setRevisitEvents] = useState<
+    { id: string; day: string; result: string; gap_days: number }[]
+  >([]);
+
+  // 复做标记随提交发送：复做模式下才需要区分独立/辅助；普通首次作答也记录标记以正确入池
+  const markAssist = (kind: "hint" | "answer" | "favorite") => {
+    api.revisit.assist(exercise.id, kind).catch(() => {});
+  };
+  const onHintMore = () => {
+    if (!usedHint) {
+      setUsedHint(true);
+      markAssist("hint");
+    }
+    setHintsShown((n) => Math.min(hints.length, n + 1));
+  };
+  const onRevealAnswer = () => {
+    if (!revealed && !usedAnswer) {
+      setUsedAnswer(true);
+      markAssist("answer");
+    }
+    setRevealed((v) => !v);
+  };
+  const onShowRef = () => {
+    if (!showRef && !usedAnswer) {
+      setUsedAnswer(true);
+      markAssist("answer");
+    }
+    setShowRef((v) => !v);
+  };
+  const toggleFavorite = () => {
+    const next = !favorite;
+    setFavorite(next);
+    if (next) markAssist("favorite");
+  };
+  const openHistory = () => {
+    setShowHistory((v) => !v);
+    if (!showHistory) {
+      setUsedHistory(true);
+      api.revisit
+        .history(exercise.id)
+        .then((r) => setRevisitEvents(r.items.map((e) => ({ id: e.id, day: e.day, result: e.result, gap_days: e.gap_days }))))
+        .catch(() => {});
+    }
+  };
 
   const attempt: ExerciseAttempt | null = exercise.latest_attempt;
 
@@ -86,7 +139,8 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
     if (!a || adoptedAttempt.current === a.id) return;
     adoptedAttempt.current = a.id;
     if (isCode) {
-      if (draft === null && a.content) setDraft(a.content);
+      // 复做模式代码题默认清空编辑区（历史提交保留在复做历史中主动查看）
+      if (!revisitMode && draft === null && a.content) setDraft(a.content);
     } else if (isChoice) {
       if (a.content) setChoicePick(a.content.toUpperCase());
     } else if (!isChoice && answer === "" && a.content) {
@@ -98,7 +152,12 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
   const submit = useMutation({
     mutationFn: () => {
       const content = isCode ? (draft ?? "") : isChoice ? (choicePick ?? "") : answer;
-      return api.exercises.submit(exercise.id, content, isDoubtful);
+      return api.exercises.submit(exercise.id, content, isDoubtful, {
+        used_hint: usedHint,
+        used_answer: usedAnswer,
+        used_history: usedHistory,
+        revisit_mode: !!revisitMode,
+      });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["exercises", documentId] });
@@ -203,7 +262,7 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
           </div>
         )}
         {!isChoice && !isCode && (
-          <button className="text-[0.85em] text-gray-400 dark:text-gray-500 underline hover:text-gray-600 dark:hover:text-gray-300" onClick={() => setRevealed((v) => !v)}>
+          <button className="text-[0.85em] text-gray-400 dark:text-gray-500 underline hover:text-gray-600 dark:hover:text-gray-300" onClick={onRevealAnswer}>
             {revealed ? "收起参考答案" : "查看参考答案"}
           </button>
         )}
@@ -216,7 +275,7 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
             通关后改代码重跑失败不应把按钮藏回去 */}
         {isCode && exercise.ever_passed && (
           <>
-            <button className="text-[0.85em] text-gray-400 dark:text-gray-500 underline hover:text-gray-600 dark:hover:text-gray-300" onClick={() => setShowRef((v) => !v)}>
+            <button className="text-[0.85em] text-gray-400 dark:text-gray-500 underline hover:text-gray-600 dark:hover:text-gray-300" onClick={onShowRef}>
               {showRef ? "收起参考实现" : "查看参考实现"}
             </button>
             {showRef && (
@@ -257,6 +316,23 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
           {attempt?.is_doubtful && <Badge color="amber">🤔 存疑作答</Badge>}
           {exercise.is_hard_bone && <Badge color="amber">🦴 硬骨头暂存</Badge>}
           {exercise.parent_exercise_id && <Badge color="purple">🧱 支线阶梯</Badge>}
+          {revisitMode && (
+            <Badge color="blue" title="从首页「今天」的复做推荐进入，本次作答计入复做计划">
+              🔁 今日复做
+            </Badge>
+          )}
+          {exercise.revisit_in_pool && (
+            <Badge color={exercise.revisit_status === "need_fix" ? "red" : "blue"} title="该关卡在复做池中，到期会在首页「今天」推荐">
+              {exercise.revisit_status === "need_fix"
+                ? `⚠ 需加强（连续 ${exercise.revisit_streak}/3）`
+                : `🔁 待复做（连续 ${exercise.revisit_streak}/3）`}
+            </Badge>
+          )}
+          {exercise.revisit_status === "consolidated" && (
+            <Badge color="green" title="连续 3 次独立通过且最后一次间隔 ≥ 7 天，已出池巩固">
+              🌿 已巩固
+            </Badge>
+          )}
           {exercise.self_verified === 1 && (
             <Badge color="green" title="出题时已通过沙箱实测：参考实现与目标输出严格一致">
               🧪 已实测
@@ -288,6 +364,28 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
               <span>{exercise.is_hard_bone ? "已标硬骨头" : "硬骨头跳过"}</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={toggleFavorite}
+            className={`inline-flex items-center gap-1 text-[0.8em] px-2 py-0.5 rounded border transition font-medium ${
+              favorite
+                ? "border-rose-400 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
+                : "border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:border-rose-300 hover:text-rose-700"
+            }`}
+            title={favorite ? "取消收藏" : "收藏并加入复做池"}
+          >
+            <span>⭐</span>
+            <span>{favorite ? "已收藏" : "收藏"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={openHistory}
+            className="inline-flex items-center gap-1 text-[0.8em] px-2 py-0.5 rounded border transition font-medium border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:border-brand-300 hover:text-brand-700"
+            title="查看复做历史（独立通过/辅助通过/失败）"
+          >
+            <span>🕘</span>
+            <span>复做历史</span>
+          </button>
           {assistant && (
             <button
               type="button"
@@ -313,6 +411,40 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
         <MarkdownLite text={exercise.task_md} />
       </div>
 
+      {showHistory && (
+        <div className="mt-2 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 p-2 text-[0.8em] text-gray-600 dark:text-gray-300">
+          <div className="mb-1 font-medium text-gray-700 dark:text-gray-200">🕘 复做历史</div>
+          {exercise.revisit_in_pool && (
+            <div className="mb-1 text-[0.95em] text-gray-500 dark:text-gray-400">
+              下一复做：{exercise.revisit_next_date || "—"}（连续独立通过 {exercise.revisit_streak} 次，共记录 {exercise.revisit_done_count} 次）
+            </div>
+          )}
+          {revisitMode && exercise.latest_attempt?.content && (
+            <details className="mb-1">
+              <summary className="cursor-pointer text-gray-500 dark:text-gray-400 hover:text-gray-700">
+                查看上次提交（主动查看历史提交）
+              </summary>
+              <pre className="mt-1 whitespace-pre-wrap rounded bg-white dark:bg-gray-900/60 p-1.5 font-mono text-[0.95em] text-gray-600 dark:text-gray-300">
+                {exercise.latest_attempt.content}
+              </pre>
+            </details>
+          )}
+          {revisitEvents.length === 0 ? (
+            <div className="text-gray-400">暂无复做记录</div>
+          ) : (
+            <ul className="space-y-0.5">
+              {revisitEvents.map((ev) => (
+                <li key={ev.id}>
+                  {ev.day} ·{" "}
+                  {ev.result === "independent" ? "✅ 独立通过" : ev.result === "assisted" ? "🟡 辅助通过" : "❌ 失败"}
+                  {ev.gap_days > 0 && ` · 间隔 ${ev.gap_days} 天`}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {isCode ? (
         locked ? (
           <div className="mt-2 rounded-lg border border-dashed border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800/50 px-3 py-2.5 text-[0.88em] text-gray-500 dark:text-gray-400">
@@ -320,6 +452,24 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
           </div>
         ) : (
           <>
+            {(exercise.teaching_files ?? []).length > 0 && (
+              <div className="mt-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30 px-3 py-2 text-[0.85em] text-sky-800 dark:text-sky-200">
+                <div className="font-medium mb-0.5">📄 只读教学文件（工作目录 data/，请只读访问）</div>
+                <ul className="space-y-0.5">
+                  {(exercise.teaching_files ?? []).map((f) => (
+                    <li key={f.name} className="flex items-center gap-1.5">
+                      <code className="rounded bg-white/70 dark:bg-gray-900/50 px-1">{f.name}</code>
+                      {f.purpose && <span className="text-sky-700/80 dark:text-sky-300/80">— {f.purpose}</span>}
+                      {typeof f.size === "number" && (
+                        <span className="text-[0.9em] text-sky-600/70 dark:text-sky-400/70">
+                          ({(f.size / 1024).toFixed(1)} KB)
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {hints.length > 0 && (
               <div className="mt-2 space-y-1.5">
                 {hints.slice(0, hintsShown).map((h, i) => (
@@ -333,7 +483,7 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
                 {hintsShown < hints.length && (
                   <button
                     className="text-[0.85em] text-amber-600 dark:text-amber-300 underline hover:text-amber-700 dark:hover:text-amber-200"
-                    onClick={() => setHintsShown((n) => n + 1)}
+                    onClick={onHintMore}
                   >
                     再给一条提示（{hintsShown + 1}/{hints.length}）
                   </button>
@@ -574,7 +724,7 @@ export default function ExerciseCard({ exercise, documentId, level }: Props) {
                   <MarkdownLite text={attempt.feedback} />
                 </div>
               )}
-              <button className="text-[0.85em] text-gray-400 dark:text-gray-500 underline hover:text-gray-600 dark:hover:text-gray-300" onClick={() => setRevealed((v) => !v)}>
+              <button className="text-[0.85em] text-gray-400 dark:text-gray-500 underline hover:text-gray-600 dark:hover:text-gray-300" onClick={onRevealAnswer}>
                 {revealed ? "收起参考答案" : "查看参考答案"}
               </button>
               {revealed && (

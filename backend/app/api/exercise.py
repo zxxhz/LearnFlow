@@ -48,7 +48,9 @@ async def wrongbook(db: AsyncSession = Depends(get_db)):
 async def submit(exercise_id: str, body: ExerciseSubmitRequest, db: AsyncSession = Depends(get_db)):
     try:
         attempt = await exercise_service.submit(
-            db, exercise_id, body.content, is_doubtful=body.is_doubtful
+            db, exercise_id, body.content, is_doubtful=body.is_doubtful,
+            used_hint=body.used_hint, used_answer=body.used_answer,
+            used_history=body.used_history, revisit_mode=body.revisit_mode,
         )
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))

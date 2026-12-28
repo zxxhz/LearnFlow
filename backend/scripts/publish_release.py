@@ -61,10 +61,16 @@ def must(cmd: list[str], what: str, cwd: Path | None = None, input_text: str | N
     return r.stdout
 
 
+_PAT_SECRET_ENV = "LEARNFLOW_RELEASE_PAT"
+
+
 def get_pat() -> str:
-    env_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if env_token:
-        return env_token
+    # v0.6.4 P3：令牌不读取可继承的进程环境变量（GITHUB_TOKEN/GH_TOKEN 会被所有子进程继承）；
+    # 统一由 git credential manager 读取，令牌只留在本进程内存中，后续通过临时 GIT_ASKPASS
+    # 辅助脚本交给 git，不拼进 URL、不写入日志、不进入命令行。
+    secret_env = os.environ.get(_PAT_SECRET_ENV) or ""
+    if secret_env:
+        return secret_env
     # 优先在 Windows 上直接调用 git-credential-manager 避免 MSYS2 信号管道沙箱阻断
     gcm = Path(r"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe")
     if gcm.is_file():
@@ -92,6 +98,41 @@ def get_pat() -> str:
 from contextlib import contextmanager
 import socket
 import threading
+import tempfile as _tempfile
+
+
+@contextmanager
+def git_askpass(pat: str):
+    """临时 askpass 辅助：令牌写入仅当前用户可读的临时文件，由 git 通过 GIT_ASKPASS 读取，
+    结束后立即删除；令牌不进入命令行 argv、不写入日志。"""
+    path = os.path.join(_tempfile.gettempdir(), f"lf-askpass-{os.getpid()}.bat" if os.name == "nt" else f"lf-askpass-{os.getpid()}.sh")
+    tok_path = path + ".tok"
+    try:
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+        tok_fd = os.open(tok_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(tok_fd, "w", encoding="utf-8") as f:
+            f.write(pat)
+        if os.name == "nt":
+            script = (
+                "@echo off\r\n"
+                f"set /p TOK=<\"{tok_path}\"\r\n"
+                "echo %~1 | findstr /I \"sername\" >nul\r\n"
+                "if %errorlevel%==0 (echo x-access-token) else (echo %TOK%)\r\n"
+            )
+        else:
+            script = f'#!/bin/sh\ncase "$1" in *sername*) echo x-access-token ;; *) cat "{tok_path}" ;; esac\n'
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(script)
+        yield path
+    finally:
+        for p in (path, tok_path):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 @contextmanager
 def github_direct_proxy(port: int = 19997, target_ip: str = "140.82.112.4"):
@@ -339,13 +380,12 @@ def main() -> int:
 
     pat = get_pat()
     remote_url = REMOTE_URL
-    basic_auth = base64.b64encode(f"x-access-token:{pat}".encode("utf-8")).decode("ascii")
-    git_auth_env = {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
-        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic_auth}",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
+    _askpass_ctx = git_askpass(pat)
+    _askpass_path = _askpass_ctx.__enter__()
+    import atexit as _atexit
+
+    _atexit.register(_askpass_ctx.__exit__, None, None, None)
+    git_auth_env = {"GIT_ASKPASS": _askpass_path, "GIT_TERMINAL_PROMPT": "0"}
     headers = {"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json"}
 
     # 查询远程 Release 是否已存在

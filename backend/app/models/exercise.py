@@ -54,6 +54,8 @@ class Exercise(UUIDPk, UserIdMixin, CreatedAt, Base):
     parent_exercise_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     # 落库前自验结果（见 SELF_VERIFIED_* 常量）
     self_verified: Mapped[int] = mapped_column(Integer, default=0)
+    # v0.6.4 §5.8 只读教学文件（JSON 数组 [{"name","content"}]，白名单类型且合计 ≤1MB）
+    teaching_files: Mapped[str] = mapped_column(Text, default="[]")
 
 
 class ExerciseAttempt(UUIDPk, UserIdMixin, CreatedAt, Base):

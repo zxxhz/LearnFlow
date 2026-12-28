@@ -42,6 +42,10 @@ logger = logging.getLogger(__name__)
 _IS_WINDOWS = sys.platform == "win32"
 _exec_lock = asyncio.Lock()  # 全局串行：本地单用户，避免资源风暴
 
+# AppContainer 隔离（v0.6.4 P0）：Windows 上强制禁网 + 仅工作目录可写。
+# AppContainer 不可用时不静默降级，直接拒绝执行（fail-closed）。
+from app.services.execution import appcontainer  # noqa: E402
+
 # stdout/stderr 落盘上限：死循环 print 在 10s 超时窗口内可写满临时盘，
 # Job Object 只限内存/进程数不限 IO，必须由看护线程主动终止
 _MAX_OUTPUT_BYTES = 64 * 1024 * 1024
@@ -230,10 +234,76 @@ def _resume_suspended_process(pid: int) -> bool:
     return resumed
 
 
-def _run_process(
-    cmd: list[str], workdir: str, timeout: float, env: dict[str, str] | None = None
+def _run_isolated_windows(
+    cmd: list[str],
+    workdir: str,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    granted_paths: list[str] | None = None,
 ) -> tuple[str, str, int | None, bool]:
-    """运行进程，返回 (stdout_tail, stderr_tail, exit_code|None, timed_out)。env=None 继承当前环境。"""
+    """在零能力 AppContainer 内执行命令：禁网 + 仅 workdir 可写，保留 Job Object 红线。"""
+    ok_grant = appcontainer.grant_workdir(workdir)
+    for p in granted_paths or []:
+        ok_grant = appcontainer.grant_toolchain_paths([p]) and ok_grant
+    if not ok_grant:
+        note = "[LearnFlow] 沙箱隔离初始化失败（无法授权运行目录），本次执行已拒绝。"
+        return "", note, None, False
+
+    job_ctx = _windows_job()
+    job_handle = None
+    k32 = None
+    if job_ctx is not None:
+        job_handle, k32 = job_ctx
+
+    # 构造沙箱环境：最小隔离环境（不泄漏宿主凭据/APP_*）+ AppContainer 必需项
+    base_env = dict(env) if env is not None else toolchain.build_sandbox_env(workdir)
+    base_env.setdefault("TEMP", workdir)
+    base_env.setdefault("TMP", workdir)
+    if os.environ.get("SYSTEMROOT"):
+        base_env.setdefault("SYSTEMROOT", os.environ["SYSTEMROOT"])
+    if os.environ.get("WINDIR"):
+        base_env.setdefault("WINDIR", os.environ["WINDIR"])
+    if os.environ.get("LOCALAPPDATA"):
+        base_env.setdefault("LOCALAPPDATA", os.environ["LOCALAPPDATA"])
+
+    cmdline = subprocess.list2cmdline(cmd)
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        out_fd = out_f.fileno()
+        err_fd = err_f.fileno()
+        res = appcontainer.launch_isolated(
+            cmdline, workdir, base_env, out_fd, err_fd,
+            job_handle=job_handle, k32_params=(k32,) if k32 is not None else None,
+            timeout=timeout, max_output_bytes=_MAX_OUTPUT_BYTES,
+        )
+        if job_handle is not None and k32 is not None:
+            try:
+                k32.CloseHandle(job_handle)
+            except Exception:  # noqa: BLE001
+                pass
+        if res.get("error"):
+            return "", f"[LearnFlow] {res['error']}", None, False
+        out_f.seek(0)
+        err_f.seek(0)
+        out_tail = _tail_from_file(out_f)
+        err_tail = _tail_from_file(err_f)
+        if res.get("flood_killed"):
+            err_tail = (
+                err_tail + f"\n[LearnFlow] 输出量超过 {_MAX_OUTPUT_BYTES // (1024 * 1024)}MB 上限，已强制终止。"
+            ).strip()
+        return out_tail, err_tail, res.get("exit_code"), bool(res.get("timed_out"))
+
+
+def _run_process(
+    cmd: list[str], workdir: str, timeout: float, env: dict[str, str] | None = None,
+    granted_paths: list[str] | None = None,
+) -> tuple[str, str, int | None, bool]:
+    """运行进程，返回 (stdout_tail, stderr_tail, exit_code|None, timed_out)。env=None 继承当前环境。
+
+    Windows 走 AppContainer 隔离（禁网/仅工作目录可写），失败关闭不降级；
+    其他平台沿用原运行流程。
+    """
+    if _IS_WINDOWS:
+        return _run_isolated_windows(cmd, workdir, timeout, env=env, granted_paths=granted_paths)
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         job_ctx = _windows_job() if _IS_WINDOWS else None
         degraded_notes: list[str] = []
@@ -337,11 +407,60 @@ def _unique_file(workdir: str, suffix: str) -> str:
     return os.path.join(workdir, f"main_{uuid.uuid4().hex[:12]}{suffix}")
 
 
-def run_code_sync(language: str, code: str) -> dict:
-    """同步执行（应通过 asyncio.to_thread 调用）。返回执行结果字典（不含持久化字段）。"""
+def _toolchain_roots(cmd: list[str]) -> list[str]:
+    """从执行命令推导需要只读可执行权限的工具链根目录（AppContainer ACL 用）。"""
+    roots: list[str] = []
+    exe = cmd[0] if cmd else ""
+    if not exe:
+        return roots
+    p = os.path.abspath(exe)
+    norm = p.replace("\\", "/").lower()
+    # python: 解释器所在目录树（运行时 + stdlib）+ venv 基础解释器（uv trampoline）
+    if "python" in os.path.basename(p).lower():
+        roots.append(os.path.dirname(p))
+        parent = os.path.dirname(p)
+        if os.path.basename(parent).lower() in ("scripts", "bin"):
+            roots.append(os.path.dirname(parent))
+        for attr in ("base_prefix", "base_exec_prefix"):
+            base = getattr(sys, attr, "") or ""
+            if base and os.path.isdir(base):
+                roots.append(base)
+        # venv 的 pyvenv.cfg 可能指向 uv 管理的 base home（不是 sys.base_prefix）
+        cfg = os.path.join(os.path.dirname(parent), "pyvenv.cfg")
+        try:
+            with open(cfg, encoding="utf-8") as f:
+                for line in f:
+                    if line.lower().startswith("home"):
+                        home = line.split("=", 1)[1].strip()
+                        if home and os.path.isdir(home):
+                            roots.append(home)
+        except OSError:
+            pass
+        return roots
+    # C/C++ 工具链（g++/clang++ 或编译产物 exe 同根）：定位到 mingw64 根（bin/..）
+    if "mingw" in norm or os.path.basename(p).lower() in ("g++.exe", "clang++.exe", "gcc.exe"):
+        d = os.path.dirname(p)
+        if os.path.basename(d).lower() == "bin":
+            roots.append(os.path.dirname(d))
+        else:
+            roots.append(d)
+    return roots
+
+
+def run_code_sync(language: str, code: str, files: list[dict] | None = None) -> dict:
+    """同步执行（应通过 asyncio.to_thread 调用）。返回执行结果字典（不含持久化字段）。
+
+    files: 只读教学文件列表（[{"name": "...", "content": "..."}]），写入工作目录只读区；
+    仅允许白名单扩展名，单关合计 ≤ 1MB（v0.6.4 P2）。
+    """
     workdir = os.path.join(tempfile.gettempdir(), f"learnflow-exec-{uuid.uuid4().hex[:12]}")
     os.makedirs(workdir, exist_ok=True)
     try:
+        if files:
+            from app.services.execution.teaching_files import prepare_teaching_files
+            files_err = prepare_teaching_files(workdir, files)
+            if files_err:
+                return {"status": EXEC_ERROR, "exit_code": None, "stdout": "", "stderr": files_err, "duration_ms": 0}
         if language == "python":
             src = _unique_file(workdir, ".py")
             with open(src, "w", encoding="utf-8") as f:
@@ -350,7 +469,8 @@ def run_code_sync(language: str, code: str) -> dict:
             python_env = toolchain.build_sandbox_env(workdir)
             t0 = time.perf_counter()
             out, err, rc, timed_out = _run_process(
-                [python, "-I", "-B", "-X", "utf8", src], workdir, DEFAULT_TIMEOUT_SECONDS, env=python_env
+                [python, "-I", "-B", "-X", "utf8", src], workdir, DEFAULT_TIMEOUT_SECONDS,
+                env=python_env, granted_paths=_toolchain_roots([python]),
             )
             duration = int((time.perf_counter() - t0) * 1000)
             status = EXEC_TIMEOUT if timed_out else (EXEC_SUCCESS if rc == 0 else EXEC_RUNTIME_ERROR)
@@ -388,11 +508,13 @@ def run_code_sync(language: str, code: str) -> dict:
             # 编译步同样前置编译器 bin 到 PATH：cc1plus/collect2 等 g++ 子进程的
             # libwinpthread-1.dll 等 DLL 都在其 bin 目录，且使用最小隔离环境（不继承应用自身环境与凭据）
             compile_env = toolchain.dll_run_env(compiler, workdir)
+            tool_roots = _toolchain_roots([compiler])
             cout, cerr, crc, _ = _run_process(
                 [compiler, "-std=c++17", "-O0", "-o", exe, src],
                 workdir,
                 COMPILE_TIMEOUT_SECONDS,
                 env=compile_env,
+                granted_paths=tool_roots,
             )
             if crc != 0:
                 return {
@@ -404,7 +526,7 @@ def run_code_sync(language: str, code: str) -> dict:
                 }
             # 运行步复用同一环境：编译产物需要 libstdc++-6.dll 等 DLL，与 g++.exe 同目录
             out, err, rc, timed_out = _run_process(
-                [exe], workdir, DEFAULT_TIMEOUT_SECONDS, env=compile_env
+                [exe], workdir, DEFAULT_TIMEOUT_SECONDS, env=compile_env, granted_paths=tool_roots
             )
             duration = int((time.perf_counter() - t0) * 1000)
             status = EXEC_TIMEOUT if timed_out else (EXEC_SUCCESS if rc == 0 else EXEC_RUNTIME_ERROR)
@@ -426,6 +548,6 @@ def run_code_sync(language: str, code: str) -> dict:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-async def run_code(language: str, code: str) -> dict:
+async def run_code(language: str, code: str, files: list[dict] | None = None) -> dict:
     async with _exec_lock:
-        return await asyncio.to_thread(run_code_sync, language, code)
+        return await asyncio.to_thread(run_code_sync, language, code, files)

@@ -275,6 +275,8 @@ async def init_db() -> None:
             # v0.6.2 章节刷题：题库挂靠章节（普通字符串列，不建外键）
             "ALTER TABLE question_banks ADD COLUMN document_id VARCHAR(32) DEFAULT ''",
             "CREATE INDEX IF NOT EXISTS ix_question_banks_document_id ON question_banks(document_id)",
+            # v0.6.4 §5.8 关卡只读教学文件（JSON 数组）
+            "ALTER TABLE exercises ADD COLUMN teaching_files TEXT DEFAULT '[]'",
         ]
         for ddl in migrations:
             try:

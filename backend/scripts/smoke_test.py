@@ -866,6 +866,80 @@ def main() -> None:
     s, body = call(base, f"/api/courses/{course_id}", "PATCH", {"title": orig_course["title"]})
     check("课程改名还原", s == 200 and body["title"] == orig_course["title"])
 
+    # 6.651 旧课程空大纲（outline=NULL）：PATCH/GET 均输出 []，不因响应校验 422/500
+    async def _test_legacy_null_outline():
+        from sqlalchemy import text as _sa_text
+        from app.core.db import async_session_factory as _dbf
+
+        async with _dbf() as s:
+            await s.execute(
+                _sa_text("UPDATE courses SET outline = NULL WHERE id = :cid"), {"cid": course_id}
+            )
+            await s.commit()
+        s_, get_body = call(base, f"/api/courses/{course_id}")
+        get_ok = s_ == 200 and get_body.get("outline") == []
+        s_, patch_body = call(base, f"/api/courses/{course_id}", "PATCH", {"title": "空大纲课程（暂改）"})
+        patch_ok = s_ == 200 and patch_body.get("outline") == []
+        s_, patch_body2 = call(base, f"/api/courses/{course_id}", "PATCH", {"auto_create_cards": False})
+        settings_ok = s_ == 200 and patch_body2.get("outline") == []
+        # 还原原始大纲（正常大纲保留）
+        s_, restore_body = call(base, f"/api/courses/{course_id}/outline", "PUT", {"outline": orig_course.get("outline") or []})
+        restore_ok = s_ == 200 and restore_body.get("outline") == (orig_course.get("outline") or [])
+        s_, final_body = call(base, f"/api/courses/{course_id}", "PATCH", {"title": orig_course["title"]})
+        return get_ok and patch_ok and settings_ok and restore_ok and s_ == 200 and final_body.get("title") == orig_course["title"]
+
+    check("旧课程空大纲 PATCH/GET 输出 [] 且正常大纲保留", asyncio.run(_test_legacy_null_outline()))
+
+    # 6.652 原关卡隔天复做 API（v0.6.4 §5.6.1）：入池/今日推荐/跳过/历史/汇总
+    async def _test_revisit_api():
+        # 答错选择题入池（ex_choice 先前已答对过：先读最新题面答案，再用错误选项提交）
+        s_list, ex_list = call(base, f"/api/exercises?document_id={document_id}")
+        cur_choice = next(e for e in ex_list if e["id"] == ex_choice["id"])
+        wrong_pick = "B" if cur_choice.get("answer", "A") != "B" else "A"
+        s_, bad = call(base, f"/api/exercises/{ex_choice['id']}/submit", "POST", {"content": wrong_pick})
+        s2_, today = call(base, "/api/revisit/today")
+        ins = [it for it in (today.get("items") or []) if it.get("exercise_id") == ex_choice["id"]]
+        # 刚入池 next_date 为次日：不在今日到期列表（验证按今天到期才推荐）
+        in_today_before_due = bool(ins)
+        from sqlalchemy import text as _sa_text
+        from app.core.db import async_session_factory as _dbf
+        from app.services.prefs import local_today
+
+        async with _dbf() as s:
+            await s.execute(_sa_text("UPDATE revisit_plans SET next_date = :d WHERE exercise_id = :eid"), {"d": local_today().isoformat(), "eid": ex_choice["id"]})
+            await s.commit()
+        s3_, today2 = call(base, "/api/revisit/today")
+        ins2 = [it for it in (today2.get("items") or []) if it.get("exercise_id") == ex_choice["id"]]
+        s4_, summ = call(base, "/api/revisit/summary")
+        s5_, skip = call(base, f"/api/revisit/exercises/{ex_choice['id']}/skip", "POST")
+        s6_, today3 = call(base, "/api/revisit/today")
+        ins3 = [it for it in (today3.get("items") or []) if it.get("exercise_id") == ex_choice["id"]]
+        s7_, hist = call(base, f"/api/revisit/exercises/{ex_choice['id']}/history")
+        s8_, assist = call(base, f"/api/revisit/exercises/{ex_code['id']}/assist", "POST", {"kind": "favorite"})
+        s9_, hub = call(base, "/api/study/today")
+        s10_, add = call(base, f"/api/revisit/exercises/{ex_code['id']}/add", "POST")
+        ok_all = (
+            s_ == 200 and not bad.get("passed") and s2_ == 200 and today.get("daily_limit") == 5
+            and not in_today_before_due and ins2 and s3_ == 200
+            and s4_ == 200 and summ.get("total_plans", 0) >= 1
+            and s5_ == 200 and skip.get("ok") and not ins3
+            and s7_ == 200 and isinstance(hist.get("items"), list)
+            and s8_ == 200 and assist.get("in_pool") is True
+            and s9_ == 200 and "revisit_items" in hub and hub.get("revisit_summary", {}).get("total_plans", 0) >= 1
+            and s10_ == 200 and add.get("ok")
+        )
+        if not ok_all:
+            print("!! revisit debug", json.dumps({
+                "s": s_, "bad": bad, "s2": s2_, "today": today, "in_before": in_today_before_due,
+                "ins2": ins2, "s3": s3_, "s4": s4_, "summ": summ, "s5": s5_, "skip": skip,
+                "ins3": ins3, "s7": s7_, "hist": hist, "s8": s8_, "assist": assist,
+                "s9": s9_, "hub_keys": sorted(hub.keys()) if isinstance(hub, dict) else hub,
+                "s10": s10_, "add": add,
+            }, ensure_ascii=False)[:2000])
+        return ok_all
+
+    check("原关卡复做 API：入池/推荐/跳过/历史/汇总/首页", asyncio.run(_test_revisit_api()))
+
     # 6.68 统一 AI 助教（v0.5.0）：L0 已学知识目录 / 会话幂等 / 检索工具 / 流式端点路由
     async def _test_assistant_chain():
         from app.core.db import async_session_factory as _dbf

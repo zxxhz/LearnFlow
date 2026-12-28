@@ -15,6 +15,7 @@ from app.api import (
     mindmap,
     quiz,
     relay,
+    revisit,
     runtime,
     search,
     settings,
@@ -34,6 +35,7 @@ api_router.include_router(dashboard.router)
 api_router.include_router(execution.router)
 api_router.include_router(exercise.router)
 api_router.include_router(quiz.router)
+api_router.include_router(revisit.router)
 api_router.include_router(bank.router)
 api_router.include_router(mindmap.router)
 api_router.include_router(math.router)

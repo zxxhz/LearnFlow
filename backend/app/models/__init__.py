@@ -8,6 +8,7 @@ from app.models.execution import CodeExecution
 from app.models.exercise import Exercise, ExerciseAttempt
 from app.models.knowledge_point import KnowledgePoint
 from app.models.mindmap import MindMap
+from app.models.revisit import RevisitEvent, RevisitPlan
 from app.models.settings import AppSetting
 from app.models.study import (
     LearnerMisconception,
@@ -40,5 +41,7 @@ __all__ = [
     "LLMUsage",
     "Quiz",
     "StudyDay",
+    "RevisitEvent",
+    "RevisitPlan",
 ]
 

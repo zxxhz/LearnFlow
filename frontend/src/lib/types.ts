@@ -320,6 +320,15 @@ export interface Exercise {
   ever_passed: boolean;
   kp_title: string | null;
   latest_attempt: ExerciseAttempt | null;
+  // v0.6.4 §5.8 教学文件清单（仅文件名/用途/大小）
+  teaching_files?: { name: string; purpose?: string; size?: number }[];
+  // 复做状态（v0.6.4 §5.6.1）：仅入池/复做过的关卡有值
+  revisit_status?: string;
+  revisit_next_date?: string;
+  revisit_streak?: number;
+  revisit_interval_days?: number;
+  revisit_done_count?: number;
+  revisit_in_pool?: boolean;
 }
 
 export interface Quiz {
@@ -960,12 +969,63 @@ export interface ActiveMisconceptionItem {
   tag?: string | null;
 }
 
+export interface RevisitItemOut {
+  exercise_id: string;
+  document_id: string;
+  title: string;
+  kind: string;
+  language?: string;
+  status: string;
+  next_date: string;
+  streak: number;
+  interval_days: number;
+  source?: string;
+}
+
+export interface RevisitSummaryOut {
+  waiting: number;
+  need_fix: number;
+  consolidated: number;
+  due_today: number;
+  total_plans: number;
+  events_total: number;
+  independent_pass: number;
+  assisted_pass: number;
+  failed: number;
+}
+
 export interface TodayStudyHubOut {
   last_read?: LastReadChapter | null;
   hard_bones: HardBoneItem[];
   active_misconceptions: ActiveMisconceptionItem[];
   bank_wrong_count: number;
   today_read_seconds: number;
+  // v0.6.4 §5.6.1 原关卡隔天复做
+  revisit_items?: RevisitItemOut[];
+  revisit_summary?: RevisitSummaryOut;
+  revisit_daily_limit?: number;
+  revisit_due_total?: number;
+}
+
+export interface RevisitEventOut {
+  id: string;
+  day: string;
+  result: string;
+  used_hint: boolean;
+  used_answer: boolean;
+  used_history: boolean;
+  gap_days: number;
+  status_after: string;
+  created_at: string;
+}
+
+export interface RevisitPlanOut {
+  status: string;
+  next_date: string;
+  streak: number;
+  interval_days: number;
+  source: string;
+  last_done_date: string;
 }
 
 // ===== 思维导图 (Mind Map 独立模块) =====

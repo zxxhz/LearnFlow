@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -59,8 +60,13 @@ def main() -> int:
     ap.add_argument("version")
     ap.add_argument("--local", action="store_true")
     ap.add_argument("--latest", default="")
-    ap.add_argument("--insecure", action="store_true", help="允许回落 http.sslVerify=false（仅限调试受限网络）")
+    ap.add_argument("--insecure", action="store_true", help="仅调试用：允许回落 http.sslVerify=false；正式发版流程禁用")
     args = ap.parse_args()
+
+    # v0.6.4 P3：正式发版流程禁用 --insecure；只有显式设置环境变量才允许调试使用
+    if args.insecure and os.environ.get("LEARNFLOW_ALLOW_INSECURE_VERIFY") != "1":
+        print("❌ 正式发版流程禁用 --insecure（保留 OpenSSL → Schannel 证书校验回落，证书校验失败即中止发布）")
+        return 2
 
     version = args.version.strip()
     tag = f"v{version}"

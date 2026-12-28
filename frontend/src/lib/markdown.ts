@@ -123,22 +123,57 @@ export function alignSections(
     const hp = serverBlocks[j].heading_path ?? [];
     return norm(parsed[i].headingText) === norm(hp[hp.length - 1]);
   };
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = match(i, j)
-        ? dp[i + 1][j + 1] + 1
-        : Math.max(dp[i + 1][j], dp[i][j + 1]);
+
+  // v0.6.4 P2 性能优化（实测 40 万字符 / 3083 块时全量 DP 需 ~379ms、~90MB）：
+  // 1) 先剥掉公共前缀与公共后缀（O(n) 贪心，LCS 必然包含这些匹配），
+  //    绝大多数「少量块增删/错位」场景只剩极小 DP 子表；
+  // 2) 子表 DP 用扁平 Int32Array 存方向位与长度，避免 number[][] 的对象开销。
+  let pre = 0;
+  while (pre < n && pre < m && match(pre, pre)) {
+    map.set(pre, serverBlocks[pre].id);
+    pre++;
+  }
+  let suf = 0;
+  while (suf < n - pre && suf < m - pre && match(n - 1 - suf, m - 1 - suf)) {
+    map.set(n - 1 - suf, serverBlocks[m - 1 - suf].id);
+    suf++;
+  }
+  const ns = n - pre - suf;
+  const ms = m - pre - suf;
+  if (ns <= 0 || ms <= 0) return map;
+
+  const width = ms + 1;
+  const dp = new Int32Array((ns + 1) * width);
+  // 方向位：1 = 取自左上（匹配），2 = 取自上方 dp[i+1][j]（i+1），3 = 取自左方 dp[i][j+1]（j+1）
+  const dir = new Uint8Array(ns * ms);
+  for (let i = ns - 1; i >= 0; i--) {
+    for (let j = ms - 1; j >= 0; j--) {
+      const gi = pre + i;
+      const gj = pre + j;
+      if (match(gi, gj)) {
+        dp[i * width + j] = dp[(i + 1) * width + (j + 1)] + 1;
+        dir[i * ms + j] = 1;
+      } else {
+        const down = dp[(i + 1) * width + j];
+        const right = dp[i * width + (j + 1)];
+        if (down >= right) {
+          dp[i * width + j] = down;
+          dir[i * ms + j] = 2;
+        } else {
+          dp[i * width + j] = right;
+          dir[i * ms + j] = 3;
+        }
+      }
     }
   }
   let i = 0;
   let j = 0;
-  while (i < n && j < m) {
-    if (match(i, j)) {
-      map.set(i, serverBlocks[j].id);
+  while (i < ns && j < ms) {
+    if (dir[i * ms + j] === 1) {
+      map.set(pre + i, serverBlocks[pre + j].id);
       i++;
       j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+    } else if (dir[i * ms + j] === 2) {
       i++;
     } else {
       j++;

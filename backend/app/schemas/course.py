@@ -25,10 +25,15 @@ class CourseOut(ORMModel):
     @field_validator("outline", mode="before")
     @classmethod
     def _parse_outline(cls, v):
+        # 旧数据 / 存量课程可能为空（数据库列允许 NULL）：统一输出空列表，
+        # 避免 PATCH/GET 在提交后校验响应时因 None 不是 list 而 422/500（v0.6.4 P0）
+        if v is None:
+            return []
         if isinstance(v, str):
             import json
 
-            return json.loads(v) if v else []
+            parsed = json.loads(v) if v else []
+            return parsed if isinstance(parsed, list) else []
         return v
 
     @field_validator("course_settings", mode="before")

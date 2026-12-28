@@ -1,4 +1,5 @@
 import json
+import os
 from typing import Annotated
 
 from pydantic import BaseModel, StringConstraints, field_validator
@@ -18,6 +19,10 @@ MAX_ATTEMPT_LENGTH = 64_000
 MAX_TASK_LENGTH = 20_000
 MAX_OPTION_LENGTH = 2_000
 CHOICE_LETTERS = "ABCDEFG"
+# v0.6.4 §5.8 只读教学文件：白名单扩展名 + 单关合计 ≤ 1MB
+_TEACHING_FILE_EXTS = {".txt", ".csv", ".json", ".h", ".hpp", ".hh", ".hxx"}
+MAX_TEACHING_TOTAL_BYTES = 1024 * 1024
+MAX_TEACHING_FILE_CHARS = 1024 * 1024
 
 
 def _normalize_lang_str(v: str) -> str:
@@ -73,6 +78,12 @@ class QuizGenerateRequest(BaseModel):
 class ExerciseSubmitRequest(BaseModel):
     content: str
     is_doubtful: bool = False
+    # 复做辅助标记（v0.6.4 §5.6.1）：复做时是否使用了提示/答案/历史解答
+    used_hint: bool = False
+    used_answer: bool = False
+    used_history: bool = False
+    # 是否为复做模式提交（从首页复做入口进入）
+    revisit_mode: bool = False
 
     @field_validator("content")
     @classmethod
@@ -126,6 +137,15 @@ class ExerciseOut(ORMModel):
     ever_passed: bool = False
     kp_title: str | None = None
     latest_attempt: ExerciseAttemptOut | None = None
+    # 复做状态（v0.6.4 §5.6.1）：仅入池/复做过的关卡有值
+    revisit_status: str = ""
+    revisit_next_date: str = ""
+    revisit_streak: int = 0
+    revisit_interval_days: int = 0
+    revisit_done_count: int = 0
+    revisit_in_pool: bool = False
+    # v0.6.4 §5.8 只读教学文件清单（仅文件名+用途，不下发正文）
+    teaching_files: list[dict] = []
 
     @field_validator("hints", mode="before")
     @classmethod
@@ -137,6 +157,18 @@ class ExerciseOut(ORMModel):
             except json.JSONDecodeError:
                 return []
             return [str(x) for x in data] if isinstance(data, list) else []
+        return v or []
+
+    @field_validator("teaching_files", mode="before")
+    @classmethod
+    def _parse_teaching_files(cls, v):
+        """库中 teaching_files 存 JSON 字符串，出参统一为列表（正文在 _attach_meta 中剥离）。"""
+        if isinstance(v, str):
+            try:
+                data = json.loads(v or "[]")
+            except json.JSONDecodeError:
+                return []
+            return data if isinstance(data, list) else []
         return v or []
 
 
@@ -157,6 +189,25 @@ class QuizOut(BaseModel):
 _KINDS = {EXERCISE_CODE, EXERCISE_CONCEPT, EXERCISE_CHOICE, EXERCISE_FILL, EXERCISE_MATH}
 
 
+class TeachingFileItem(BaseModel):
+    """只读教学文件（v0.6.4 §5.8）：仅 TXT/CSV/JSON 与 C/C++ 头文件，单关合计 ≤ 1MB。"""
+
+    name: Annotated[str, StringConstraints(max_length=64)]
+    content: Annotated[str, StringConstraints(max_length=MAX_TEACHING_FILE_CHARS)]
+    purpose: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _valid_name(cls, v: str) -> str:
+        name = (v or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name or ":" in name:
+            raise ValueError("教学文件名非法")
+        stem, ext = os.path.splitext(name)
+        if not stem or ext.lower() not in _TEACHING_FILE_EXTS:
+            raise ValueError("不支持的教學文件类型（仅允许 txt/csv/json 与 C/C++ 头文件）")
+        return name
+
+
 class ExerciseDraftItem(BaseModel):
     """出题 JSON 中单题的形状（chat_json 校验目标）。"""
 
@@ -175,6 +226,8 @@ class ExerciseDraftItem(BaseModel):
     answer: str | list[str] = ""
     # 仅组卷出题用：题目归属的知识点序号（1-based，0/缺省 = 由服务端分配）
     kp_index: int = 0
+    # 只读教学文件（可选，v0.6.4）：读取数据/头文件练习
+    teaching_files: list[TeachingFileItem] = []
 
     @field_validator("kind")
     @classmethod

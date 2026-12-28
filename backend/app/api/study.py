@@ -84,12 +84,42 @@ class ActiveMisconceptionItem(BaseModel):
     tag: str | None = None
 
 
+class RevisitItemOut(BaseModel):
+    exercise_id: str
+    document_id: str
+    title: str
+    kind: str
+    language: str = ""
+    status: str = "waiting"
+    next_date: str = ""
+    streak: int = 0
+    interval_days: int = 1
+    source: str = ""
+
+
+class RevisitSummaryOut(BaseModel):
+    waiting: int = 0
+    need_fix: int = 0
+    consolidated: int = 0
+    due_today: int = 0
+    total_plans: int = 0
+    events_total: int = 0
+    independent_pass: int = 0
+    assisted_pass: int = 0
+    failed: int = 0
+
+
 class TodayStudyHubOut(BaseModel):
     last_read: LastReadChapter | None = None
     hard_bones: list[HardBoneItem] = []
     active_misconceptions: list[ActiveMisconceptionItem] = []
     bank_wrong_count: int = 0
     today_read_seconds: int = 0
+    # v0.6.4 §5.6.1 原关卡隔天复做
+    revisit_items: list[RevisitItemOut] = []
+    revisit_summary: RevisitSummaryOut = RevisitSummaryOut()
+    revisit_daily_limit: int = 5
+    revisit_due_total: int = 0
 
 
 @router.get("/today", response_model=TodayStudyHubOut)
@@ -170,12 +200,36 @@ async def get_today_hub(db: AsyncSession = Depends(get_db)):
         )
     ) or 0
 
+    # 5. v0.6.4 §5.6.1 原关卡隔天复做：到期推荐 + 记忆状态汇总
+    from app.services import revisit as _revisit
+
+    revisit_today = await _revisit.today_recommendations(db)
+    revisit_summary = await _revisit.memory_summary(db)
+
     return TodayStudyHubOut(
         last_read=last_read,
         hard_bones=hard_bones,
         active_misconceptions=active_misconceptions,
         bank_wrong_count=bank_wrong_count,
         today_read_seconds=today_seconds,
+        revisit_items=[
+            RevisitItemOut(
+                exercise_id=it["exercise_id"],
+                document_id=it["document_id"],
+                title=it["title"],
+                kind=it["kind"],
+                language=it.get("language") or "",
+                status=it.get("status") or "waiting",
+                next_date=it.get("next_date") or "",
+                streak=int(it.get("streak") or 0),
+                interval_days=int(it.get("interval_days") or 1),
+                source=it.get("source") or "",
+            )
+            for it in revisit_today.get("items", [])
+        ],
+        revisit_summary=RevisitSummaryOut(**{k: int(v) for k, v in revisit_summary.items()}),
+        revisit_daily_limit=int(revisit_today.get("daily_limit") or 5),
+        revisit_due_total=int(revisit_today.get("due_total") or 0),
     )
 
 

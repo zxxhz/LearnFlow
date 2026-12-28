@@ -202,6 +202,7 @@ export default function ReaderPage() {
   const [exerciseOpen, setExerciseOpen] = useState(false);
   const [isClosingExercise, setIsClosingExercise] = useState(false);
   const [exerciseFocus, setExerciseFocus] = useState<string | null>(null);
+  const [revisitFocusExerciseId, setRevisitFocusExerciseId] = useState<string | null>(null);
   const [isExerciseFullscreen, setIsExerciseFullscreen] = useState(false);
   const [reAnchoring, setReAnchoring] = useState<Annotation | null>(null);
   const [flashSection, setFlashSection] = useState<string | null>(null);
@@ -578,6 +579,18 @@ export default function ReaderPage() {
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, searchParams]);
+
+  // URL ?revisit=<exerciseId> 定位（首页「今天」复做入口，v0.6.4 §5.6.1）
+  useEffect(() => {
+    const target = searchParams.get("revisit");
+    if (!target) return;
+    setRevisitFocusExerciseId(target);
+    // 等章节内容加载完成再打开抽屉：章节切换重置 effect 会在 content 到达时关闭抽屉
+    if (!content) return;
+    const t = setTimeout(() => openExercise(null), 300);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, content]);
 
   // ===== 重新挂载（orphan → 重新划选，PRD §9.3） =====
   useEffect(() => {
@@ -1217,6 +1230,7 @@ export default function ReaderPage() {
           kps={activeKps}
           exercises={exercisesQuery.data ?? []}
           focusKpId={exerciseFocus}
+          focusExerciseId={revisitFocusExerciseId}
           closing={isClosingExercise}
           onClose={closeExercise}
           fontSize={courseFontSize}

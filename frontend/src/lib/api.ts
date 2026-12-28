@@ -9,6 +9,10 @@ import type {
   CourseDetail,
   CourseListItem,
   DashboardSummary,
+  RevisitEventOut,
+  RevisitItemOut,
+  RevisitPlanOut,
+  RevisitSummaryOut,
   DocumentContent,
   Exercise,
   ExerciseAttempt,
@@ -734,16 +738,46 @@ export const api = {
     list: (documentId: string) =>
       request<Exercise[]>(`/exercises?document_id=${documentId}`),
     wrongbook: () => request<Exercise[]>("/exercises/wrongbook"),
-    submit: (id: string, content: string, is_doubtful?: boolean) =>
+    submit: (
+      id: string,
+      content: string,
+      is_doubtful?: boolean,
+      revisit?: { used_hint?: boolean; used_answer?: boolean; used_history?: boolean; revisit_mode?: boolean }
+    ) =>
       request<ExerciseAttempt>(`/exercises/${id}/submit`, {
         method: "POST",
-        ...jsonBody({ content, is_doubtful: is_doubtful ?? false }),
+        ...jsonBody({
+          content,
+          is_doubtful: is_doubtful ?? false,
+          used_hint: revisit?.used_hint ?? false,
+          used_answer: revisit?.used_answer ?? false,
+          used_history: revisit?.used_history ?? false,
+          revisit_mode: revisit?.revisit_mode ?? false,
+        }),
       }),
     toggleHardBone: (id: string) =>
       request<{ ok: boolean; is_hard_bone: boolean }>(`/exercises/${id}/hard-bone`, { method: "POST" }),
     generateBridge: (id: string) =>
       request<Exercise[]>(`/exercises/${id}/bridge`, { method: "POST" }),
     remove: (id: string) => request<{ ok: boolean }>(`/exercises/${id}`, { method: "DELETE" }),
+  },
+  revisit: {
+    assist: (id: string, kind: "hint" | "answer" | "favorite") =>
+      request<{ ok: boolean; in_pool?: boolean; status?: string; next_date?: string }>(`/revisit/exercises/${id}/assist`, {
+        method: "POST",
+        ...jsonBody({ kind }),
+      }),
+    add: (id: string) =>
+      request<{ ok: boolean; status: string; next_date: string }>(`/revisit/exercises/${id}/add`, { method: "POST" }),
+    skip: (id: string) =>
+      request<{ ok: boolean; skipped_date: string }>(`/revisit/exercises/${id}/skip`, { method: "POST" }),
+    history: (id: string) =>
+      request<{ items: RevisitEventOut[]; plan: RevisitPlanOut | null }>(`/revisit/exercises/${id}/history`),
+    summary: () => request<RevisitSummaryOut>("/revisit/summary"),
+    today: (limit?: number) =>
+      request<{ items: RevisitItemOut[]; due_total: number; daily_limit: number; remaining: number }>(
+        `/revisit/today${limit ? `?limit=${limit}` : ""}`
+      ),
   },
   quizzes: {
     generate: (body: { document_id: string; kp_ids: string[]; language: string; per_kp?: number }) =>

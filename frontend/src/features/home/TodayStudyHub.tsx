@@ -1,10 +1,12 @@
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import { Button, Spinner } from "../../components/ui";
 
 export function TodayStudyHub() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { data, isLoading, isError } = useQuery({
     queryKey: ["today-study-hub"],
     queryFn: api.study.today,
@@ -13,6 +15,19 @@ export function TodayStudyHub() {
     // 过夜后「今日聚焦/专注 X 分钟」会一直显示昨天数据
     refetchOnWindowFocus: true,
     refetchInterval: 5 * 60 * 1000,
+  });
+
+  // 复做操作：跳过今日提示 / 手动加练（hooks 必须在任何条件 return 之前，PRD 前端约定）
+  const skipRevisit = useMutation({
+    mutationFn: (exerciseId: string) => api.revisit.skip(exerciseId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["today-study-hub"] }),
+  });
+  const [showAllRevisit, setShowAllRevisit] = useState(false);
+  const addMoreQuery = useQuery({
+    queryKey: ["revisit-today-more", showAllRevisit],
+    queryFn: () => api.revisit.today(showAllRevisit ? Math.max(50, data?.revisit_daily_limit ?? 5) : (data?.revisit_daily_limit ?? 5)),
+    enabled: showAllRevisit,
+    staleTime: 10_000,
   });
 
   if (isLoading) {
@@ -29,7 +44,14 @@ export function TodayStudyHub() {
     !!data.last_read ||
     (data.hard_bones?.length ?? 0) > 0 ||
     data.bank_wrong_count > 0 ||
-    (data.active_misconceptions?.length ?? 0) > 0;
+    (data.active_misconceptions?.length ?? 0) > 0 ||
+    (data.revisit_items?.length ?? 0) > 0;
+
+  const revisitSummary = data.revisit_summary;
+  const revisitItems = data.revisit_items ?? [];
+  const revisitDueTotal = data.revisit_due_total ?? revisitItems.length;
+  const revisitLimit = data.revisit_daily_limit ?? 5;
+  const moreItems = addMoreQuery.data?.items ?? [];
 
   return (
     <div className="mb-8 rounded-2xl border border-brand-200/70 dark:border-brand-800/50 bg-gradient-to-br from-brand-50/40 via-white to-indigo-50/30 dark:from-gray-900/60 dark:via-gray-900/40 dark:to-brand-950/30 p-5 shadow-sm transition-all">
@@ -51,6 +73,74 @@ export function TodayStudyHub() {
       </div>
 
       <div className="mt-3.5 space-y-3">
+        {/* 0. 原关卡隔天复做（v0.6.4 §5.6.1） */}
+        {(revisitItems.length > 0 || (revisitSummary?.due_today ?? 0) > 0) && (
+          <div className="bg-sky-50/50 dark:bg-sky-950/20 p-3 rounded-xl border border-sky-200/80 dark:border-sky-900/40 text-xs">
+            <div className="flex items-center justify-between mb-2 font-semibold text-sky-900 dark:text-sky-200 flex-wrap gap-1.5">
+              <span className="flex items-center gap-1.5">
+                <span>🔁</span>
+                <span>今日复做（到期 {revisitDueTotal} 关，今日推荐上限 {revisitLimit} 道）</span>
+              </span>
+              <span className="flex items-center gap-1.5 text-[11px] font-normal text-sky-700/80 dark:text-sky-300/80">
+                {revisitSummary && (
+                  <>
+                    <span>待复做 {revisitSummary.waiting}</span>
+                    <span>· 需加强 {revisitSummary.need_fix}</span>
+                    <span>· 已巩固 {revisitSummary.consolidated}</span>
+                  </>
+                )}
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {(showAllRevisit && moreItems.length > 0 ? moreItems : revisitItems).map((it) => (
+                <div
+                  key={it.exercise_id}
+                  className="flex items-center justify-between gap-2 bg-white dark:bg-gray-800/90 p-2 rounded-lg border border-sky-100 dark:border-gray-700 shadow-2xs"
+                >
+                  <button
+                    onClick={() => navigate(`/read/${it.document_id}?revisit=${it.exercise_id}`)}
+                    className="flex items-center gap-2 truncate text-left text-gray-800 dark:text-gray-200 hover:text-sky-700 dark:hover:text-sky-300"
+                    title="进入原关卡复做（代码题默认清空编辑区，保留历史提交）"
+                  >
+                    <span>{it.status === "need_fix" ? "⚠" : "🔁"}</span>
+                    <span className="truncate max-w-[220px] font-medium">{it.title}</span>
+                    <span className="text-[10px] text-gray-400 dark:text-gray-500 whitespace-nowrap">
+                      连续 {it.streak}/3 · {it.next_date || "—"}
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => skipRevisit.mutate(it.exercise_id)}
+                    disabled={skipRevisit.isPending}
+                    className="text-[11px] text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 underline shrink-0"
+                    title="跳过今天这道复做提示（不阻塞新课，逾期保留）"
+                  >
+                    跳过
+                  </button>
+                </div>
+              ))}
+            </div>
+            {revisitDueTotal > revisitItems.length && !showAllRevisit && (
+              <button
+                onClick={() => {
+                  setShowAllRevisit(true);
+                  queryClient.invalidateQueries({ queryKey: ["revisit-today-more"] });
+                }}
+                className="mt-2 text-[11px] text-sky-600 dark:text-sky-400 hover:underline font-medium"
+              >
+                今日还有 {revisitDueTotal - revisitItems.length} 道到期 · 加练查看全部
+              </button>
+            )}
+            {showAllRevisit && (
+              <button
+                onClick={() => setShowAllRevisit(false)}
+                className="mt-2 text-[11px] text-gray-500 dark:text-gray-400 hover:underline"
+              >
+                收起加练列表
+              </button>
+            )}
+          </div>
+        )}
+
         {/* 1. 继续阅读上次章节 */}
         {data.last_read && (
           <div className="flex items-center justify-between gap-3 bg-white dark:bg-gray-800/90 p-3 rounded-xl border border-gray-100 dark:border-gray-700 shadow-2xs">
