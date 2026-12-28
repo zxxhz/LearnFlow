@@ -51,8 +51,8 @@ try:
 
         host: str = os.getenv("SERVER_HOST", "0.0.0.0")
         port: int = int(os.getenv("SERVER_PORT", os.getenv("PORT", "8421")))
-        relay_auth_required: bool = _get_bool_env("RELAY_AUTH_REQUIRED", True)
-        relay_server_token: str = os.getenv("RELAY_SERVER_TOKEN", os.getenv("SERVER_TOKEN", "")).strip()
+        # 用户鉴权已迁移到多用户 API Key（admin_db.api_users）：旧全局
+        # RELAY_AUTH_REQUIRED / RELAY_SERVER_TOKEN 字段与 is_auth_enabled() 已移除。
         # CORS 跨源白名单（v0.5.8 全量体检 P3-1）：默认空 = 不放开任何跨源（本服务
         # 只被自家 SPA 同源访问）；确有跨源需求时以逗号分隔配置，如 CORS_ORIGINS=https://a.example.com
         cors_origins: list[str] = [
@@ -82,15 +82,6 @@ try:
         max_relay_body_bytes: int = int(os.getenv("MAX_RELAY_BODY_BYTES", str(50 * 1024 * 1024)))
         max_proxy_body_bytes: int = int(os.getenv("MAX_PROXY_BODY_BYTES", str(25 * 1024 * 1024)))
 
-        def is_auth_enabled(self) -> bool:
-            """判断是否开启鉴权。
-            若 relay_auth_required 为 False 且 Token 为空，则完全跳过鉴权（开放访问）。
-            若 relay_auth_required 为 True 或 Token 非空，则开启鉴权。
-            """
-            if not self.relay_auth_required and not self.relay_server_token:
-                return False
-            return True
-
         def is_server_llm_configured(self) -> bool:
             """判断服务端大模型是否已配置有效参数。"""
             if self.server_llm_api_key:
@@ -107,12 +98,6 @@ except ImportError:
         host: str = Field(default_factory=lambda: os.getenv("SERVER_HOST", "0.0.0.0"))
         port: int = Field(
             default_factory=lambda: int(os.getenv("SERVER_PORT", os.getenv("PORT", "8421")))
-        )
-        relay_auth_required: bool = Field(
-            default_factory=lambda: _get_bool_env("RELAY_AUTH_REQUIRED", True)
-        )
-        relay_server_token: str = Field(
-            default_factory=lambda: os.getenv("RELAY_SERVER_TOKEN", os.getenv("SERVER_TOKEN", "")).strip()
         )
         # CORS 跨源白名单（P3-1 同口径，见上方 BaseSettings 版注释）
         cors_origins: list[str] = Field(
@@ -160,15 +145,6 @@ except ImportError:
         max_proxy_body_bytes: int = Field(
             default_factory=lambda: int(os.getenv("MAX_PROXY_BODY_BYTES", str(25 * 1024 * 1024)))
         )
-
-        def is_auth_enabled(self) -> bool:
-            """判断是否开启鉴权。
-            若 relay_auth_required 为 False 且 Token 为空，则完全跳过鉴权（开放访问）。
-            若 relay_auth_required 为 True 或 Token 非空，则开启鉴权。
-            """
-            if not self.relay_auth_required and not self.relay_server_token:
-                return False
-            return True
 
         def is_server_llm_configured(self) -> bool:
             """判断服务端大模型是否已配置有效参数。"""
