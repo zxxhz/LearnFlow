@@ -163,7 +163,7 @@ export default function RelayStatusBadge({
       <button
         type="button"
         onClick={handleClick}
-        className={`inline-flex items-center gap-1.5 rounded-full border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 px-2.5 py-0.5 text-xs text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-750 transition ${className}`}
+        className={`inline-flex items-center gap-1.5 rounded-full border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 px-2.5 py-0.5 text-xs text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 transition ${className}`}
         title="云端中转未启用，点击前往设置开启"
       >
         <span className="h-1.5 w-1.5 rounded-full bg-gray-400" />

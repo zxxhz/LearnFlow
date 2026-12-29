@@ -10,7 +10,7 @@ import { Button, Spinner , ConfirmDialog } from "../../components/ui";
 const SOURCE_META: Record<"bundled" | "managed" | "system", { label: string; cls: string }> = {
   bundled: { label: "随包内置", cls: "border-emerald-300 bg-emerald-50 text-emerald-700" },
   managed: { label: "应用内", cls: "border-brand-300 dark:border-brand-700 bg-brand-50 dark:bg-brand-900/40 text-brand-700" },
-  system: { label: "系统", cls: "border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800/50 text-gray-600 dark:text-gray-400 dark:text-gray-400 dark:text-gray-400" },
+  system: { label: "系统", cls: "border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800/50 text-gray-600 dark:text-gray-400" },
 };
 
 const ROWS: { key: RuntimeComponentName; title: string; desc: string; installLabel: string }[] = [
@@ -68,7 +68,7 @@ function Row({ name, state, installable }: { name: RuntimeComponentName; state?:
         {meta && (
           <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${meta.cls}`}>{meta.label}</span>
         )}
-        {status?.version && <span className="text-xs text-gray-500 dark:text-gray-400 dark:text-gray-400 dark:text-gray-400">{status.version}</span>}
+        {status?.version && <span className="text-xs text-gray-500 dark:text-gray-400">{status.version}</span>}
         <span className="flex-1" />
         {status && installable && (
           <Button
@@ -90,8 +90,8 @@ function Row({ name, state, installable }: { name: RuntimeComponentName; state?:
           </Button>
         )}
       </div>
-      <div className="mt-0.5 text-xs text-gray-400 dark:text-gray-500 dark:text-gray-400">{row.desc}</div>
-      {status?.path && <div className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500 dark:text-gray-400" title={status.path}>{status.path}</div>}
+      <div className="mt-0.5 text-xs text-gray-400 dark:text-gray-500">{row.desc}</div>
+      {status?.path && <div className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500" title={status.path}>{status.path}</div>}
       {state && busy && (
         <div className="mt-2">
           <div className="h-1.5 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
@@ -100,7 +100,7 @@ function Row({ name, state, installable }: { name: RuntimeComponentName; state?:
               style={{ width: `${Math.max(2, Math.min(100, state.percent))}%` }}
             />
           </div>
-          <div className="mt-1 text-xs text-gray-500 dark:text-gray-400 dark:text-gray-400 dark:text-gray-400">{state.message}</div>
+          <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">{state.message}</div>
         </div>
       )}
       {state?.state === "done" && <div className="mt-1.5 text-xs text-green-600 dark:text-green-400">✅ {state.message}</div>}
@@ -142,7 +142,7 @@ export default function RuntimeEnvSection() {
   return (
     <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
       <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">代码运行环境</h2>
-      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400 dark:text-gray-400 dark:text-gray-400">
+      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
         文档里的代码块在本机受限沙箱运行。缺什么装什么：便携包直接解压到软件目录（
         <code className="rounded bg-gray-100 dark:bg-gray-800 px-1">toolchains/</code>），不改系统 PATH、不写注册表，删掉目录即卸载。
       </p>

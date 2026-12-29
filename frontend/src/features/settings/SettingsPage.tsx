@@ -140,14 +140,13 @@ export default function SettingsPage() {
     setUpdateResult("");
     try {
       if (isRelayServer) {
-        // 服务端模式：检查云端服务端系统版本，避免弹窗提示下载桌面安装包
+        // 服务端在线更新已收归管理后台（/admin），普通用户只展示版本状态不弹窗
         const serverVer = await getServerSystemVersion();
         if (serverVer.has_update) {
           queryClient.setQueryData(["server-system-version"], serverVer);
-          window.dispatchEvent(new CustomEvent("learnflow:server-update-found", { detail: serverVer }));
-          setUpdateResult(`🎉 服务端有新版本 ${serverVer.latest_version}（当前 ${serverVer.current_version}）`);
+          setUpdateResult(`服务端有新版本 ${serverVer.latest_version}（当前 ${serverVer.current_version}），请由管理员在 /admin 更新`);
         } else {
-          setUpdateResult(`✅ 服务端已是最新版本（${serverVer.current_version}）`);
+          setUpdateResult(`服务端已是最新版本（${serverVer.current_version}）`);
         }
       } else {
         // 桌面/局域网模式：检查桌面客户端更新
@@ -215,7 +214,8 @@ export default function SettingsPage() {
         </p>
       )}
 
-      {/* LLM 服务 */}
+      {/* LLM 服务（仅桌面端/局域网模式展示；云端模式统一在下方 RelaySettingsCard 配置云端大模型） */}
+      {!isRelayServer && (
       <section className="mt-6 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
         <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">LLM 服务（OpenAI 兼容）</h2>
         <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
@@ -372,6 +372,7 @@ export default function SettingsPage() {
           </div>
         </div>
       </section>
+      )}
 
       {/* 学习偏好 */}
       <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
@@ -589,11 +590,11 @@ export default function SettingsPage() {
       {/* 学习者画像与认知档案（AI 动态提炼与因材施教） */}
       <LearnerProfileSection />
 
-      {/* 代码运行环境（沙箱工具链检测 + 一键便携安装） */}
-      <RuntimeEnvSection />
+      {/* 代码运行环境（仅桌面端/局域网模式展示） */}
+      {!isRelayServer && <RuntimeEnvSection />}
 
-      {/* 数据与安全：备份 / 恢复 / 局域网访问令牌（云端模式下局域网令牌子项自动隐藏） */}
-      <DataSafetySection />
+      {/* 数据与安全：备份 / 恢复 / 局域网访问令牌（仅桌面端/局域网模式展示） */}
+      {!isRelayServer && <DataSafetySection />}
 
       {/* 自建云端中转服务器配置 */}
       <RelaySettingsCard />

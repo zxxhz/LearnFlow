@@ -10,7 +10,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
-from app.models import Annotation, Course, Document, MindMap
+from app.models import Annotation, BankCourse, Course, Document, MindMap
 from app.models.base import utcnow_iso
 from app.services.bank import _record_tombstones
 from app.schemas.common import OutlineItem
@@ -276,6 +276,12 @@ async def delete_course(course_id: str, db: AsyncSession = Depends(get_db)):
         update(MindMap)
         .where(MindMap.course_id == course_id)
         .values(source="manual", course_id=None)
+    )
+    # 课程删除后解除题库课程的学习课程关联（刷新 updated_at 供同步新者胜传播）
+    await db.execute(
+        update(BankCourse)
+        .where(BankCourse.linked_course_id == course_id)
+        .values(linked_course_id="", updated_at=utcnow_iso())
     )
     await db.delete(course)
     await db.commit()

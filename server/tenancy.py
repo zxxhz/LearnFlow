@@ -116,9 +116,8 @@ def _is_llm_configured(base_url: str, api_key: str) -> bool:
     return any(h in url for h in ("localhost", "127.0.0.1", ":11434", "ollama", "vllm"))
 
 
-def get_llm_config_for_user(user_id: str) -> dict[str, Any]:
-    """读取指定用户的私有云端 LLM 配置；只使用该用户自己保存的值。"""
-    db = get_tenant_db(user_id)
+def _build_llm_config(db: RelayDatabase) -> dict[str, Any]:
+    """从指定库读取私有云端 LLM 配置；绝不回落到全局环境变量。"""
     saved = db.get_user_settings_sync()
     ai_mode = str(saved.get("ai_mode") or "auto").lower()
     if ai_mode not in ("auto", "local", "cloud"):
@@ -128,7 +127,6 @@ def get_llm_config_for_user(user_id: str) -> dict[str, Any]:
         if saved.get("server_llm_base_url") is not None
         else settings.server_llm_base_url
     ).rstrip("/")
-    # 每用户私有 API Key：绝不回落到全局环境变量/旧 server_config.json
     api_key = str(saved.get("server_llm_api_key") or "").strip()
     model = str(
         saved.get("server_llm_model")
@@ -145,42 +143,18 @@ def get_llm_config_for_user(user_id: str) -> dict[str, Any]:
         "api_key_masked": mask_key(api_key),
         "has_custom_api_key": bool(saved.get("server_llm_api_key")),
     }
+
+
+def get_llm_config_for_user(user_id: str) -> dict[str, Any]:
+    """读取指定用户的私有云端 LLM 配置。"""
+    return _build_llm_config(get_tenant_db(user_id))
 
 
 def get_current_llm_config() -> dict[str, Any]:
     uid = get_current_user_id()
     if uid:
         return get_llm_config_for_user(uid)
-    return _get_fallback_llm_config()
-
-
-def _get_fallback_llm_config() -> dict[str, Any]:
-    db = get_fallback_db()
-    saved = db.get_user_settings_sync()
-    ai_mode = str(saved.get("ai_mode") or "auto").lower()
-    if ai_mode not in ("auto", "local", "cloud"):
-        ai_mode = "auto"
-    base_url = str(
-        saved.get("server_llm_base_url")
-        if saved.get("server_llm_base_url") is not None
-        else settings.server_llm_base_url
-    ).rstrip("/")
-    api_key = str(saved.get("server_llm_api_key") or "").strip()
-    model = str(
-        saved.get("server_llm_model")
-        if saved.get("server_llm_model") is not None
-        else settings.server_llm_model
-    ).strip()
-    return {
-        "ai_mode": ai_mode,
-        "base_url": base_url,
-        "api_key": api_key,
-        "model": model,
-        "configured": _is_llm_configured(base_url, api_key),
-        "has_api_key": bool(api_key),
-        "api_key_masked": mask_key(api_key),
-        "has_custom_api_key": bool(saved.get("server_llm_api_key")),
-    }
+    return _build_llm_config(get_fallback_db())
 
 
 def save_current_llm_config(updates: dict[str, Optional[str]]) -> dict[str, Any]:

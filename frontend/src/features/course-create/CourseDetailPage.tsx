@@ -4,7 +4,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import { subscribeSSE } from "../../lib/sse";
-import type { Bank, ChapterProgress, ProgressSSEEvent } from "../../lib/types";
+import type { ChapterProgress, ProgressSSEEvent } from "../../lib/types";
 import { Badge, Button, ConfirmDialog, DropdownMenu, EmptyState, ErrorText, Input, Modal, Spinner } from "../../components/ui";
 import OutlineEditor from "./OutlineEditor";
 import CourseAskPanel from "./CourseAskPanel";
@@ -150,12 +150,11 @@ export default function CourseDetailPage() {
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [mindmapOpen, setMindmapOpen] = useState(false);
-  const { data: courseBanks } = useQuery({
-    queryKey: ["banks"],
-    queryFn: () => api.banks.list(),
+  const { data: linkedBankCourses } = useQuery({
+    queryKey: ["bank-courses", "linked", courseId],
+    queryFn: () => api.banks.listCourses(courseId!),
     enabled: !!courseId,
   });
-  // 章节 → 挂靠题库（同一章节可能挂多个题库）
 
   const rename = useMutation({
     mutationFn: (title: string) => api.courses.rename(courseId!, title),
@@ -245,13 +244,6 @@ export default function CourseDetailPage() {
   const docs = liveDocs ?? course.documents;
   const doneCount = docs.filter((d) => d.status === "done").length;
   const firstDone = docs.find((d) => d.status === "done");
-  const banksByDoc = new Map<string, Bank[]>();
-  for (const b of courseBanks ?? []) {
-    if (!b.document_id) continue;
-    const list = banksByDoc.get(b.document_id) ?? [];
-    list.push(b);
-    banksByDoc.set(b.document_id, list);
-  }
 
   const retry = async (documentId: string) => {
     try {
@@ -400,6 +392,33 @@ export default function CourseDetailPage() {
       </div>
       <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">{course.topic}</p>
 
+      {linkedBankCourses && linkedBankCourses.length > 0 && (
+        <div className="mt-4 rounded-xl border border-brand-200/80 bg-brand-50/40 p-3 dark:border-brand-900/60 dark:bg-brand-950/20">
+          <div className="mb-2 flex items-center justify-between text-xs font-semibold text-brand-800 dark:text-brand-300">
+            <span>🎯 关联题库</span>
+            <Link to="/bank" className="font-normal text-brand-600 hover:underline dark:text-brand-400">
+              前往题库刷题 →
+            </Link>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {linkedBankCourses.map((bc) => (
+              <Link
+                key={bc.id}
+                to={`/bank/course/${bc.id}`}
+                className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-brand-200 bg-white px-3 py-1.5 text-xs text-gray-800 transition hover:border-brand-400 hover:text-brand-700 dark:border-brand-800 dark:bg-gray-900 dark:text-gray-200 dark:hover:text-brand-300"
+              >
+                <span className="font-medium">📚 {bc.name}</span>
+                <Badge>{bc.chapter_count} 章</Badge>
+                <Badge>{bc.stats.question_count} 题</Badge>
+                {bc.stats.wrong_count > 0 && (
+                  <Badge color="red">错题 {bc.stats.wrong_count}</Badge>
+                )}
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+
       {doneBanner && course.status !== "generating" && (
         <div className="mt-4 rounded-lg bg-green-50 dark:bg-green-900/30 px-4 py-3 text-sm text-green-700 dark:text-green-400">
           生成完成，可以开始学习了。
@@ -458,30 +477,6 @@ export default function CourseDetailPage() {
                   <div className="flex shrink-0 items-center gap-2">
                     <Badge color={st.color}>{st.label}</Badge>
                     {d.source === "imported" && <Badge color="blue">导入·原文保留</Badge>}
-                    {(() => {
-                      const chapterBanks = banksByDoc.get(d.document_id) ?? [];
-                      if (chapterBanks.length === 0) return null;
-                      if (chapterBanks.length === 1) {
-                        const b = chapterBanks[0];
-                        return (
-                          <Link to={`/bank/${b.id}`} title={`章节刷题：${b.name}`}>
-                            <Button variant="secondary">📝 刷题 {b.question_count}</Button>
-                          </Link>
-                        );
-                      }
-                      return (
-                        <DropdownMenu
-                          label={`📝 刷题 (${chapterBanks.length}) ▾`}
-                          title="本章节挂靠的题库"
-                          triggerClassName="inline-flex items-center gap-1 rounded-lg border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:border-brand-400 hover:text-brand-600 dark:border-gray-600 dark:text-gray-300"
-                          items={chapterBanks.map((b) => ({
-                            label: `${b.name} · ${b.question_count} 题`,
-                            icon: "📝",
-                            onSelect: () => navigate(`/bank/${b.id}`),
-                          }))}
-                        />
-                      );
-                    })()}
                     {d.status === "done" && (
                       <Link to={`/read/${d.document_id}`}>
                         <Button>阅读</Button>

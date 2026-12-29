@@ -12,6 +12,7 @@ import SettingsPage from "./features/settings/SettingsPage";
 import WrongBookPage from "./features/wrongbook/WrongBookPage";
 import SearchPage from "./features/wrongbook/SearchPage";
 import BankListPage from "./features/bank/BankListPage";
+import BankCourseDetailPage from "./features/bank/BankCourseDetailPage";
 import BankDrillPage from "./features/bank/BankDrillPage";
 import MindMapListPage from "./features/mindmap/MindMapListPage";
 import MindMapCanvasPage from "./features/mindmap/MindMapCanvasPage";
@@ -22,6 +23,12 @@ import { useParams } from "react-router-dom";
 function BankDrillRoute() {
   const { bankId } = useParams<{ bankId: string }>();
   return <BankDrillPage key={bankId} />;
+}
+
+/** 读路由参数并以 key 重挂载题库课程页：courseId 切换时整套状态正确重置 */
+function BankCourseRoute() {
+  const { courseId } = useParams<{ courseId: string }>();
+  return <BankCourseDetailPage key={courseId} />;
 }
 
 /** 路由粒度错误边界（v0.5.2 体检 P1）：key 随路径变化强制重挂载，
@@ -142,6 +149,15 @@ export default function App() {
             element={
               <RoutedErrorBoundary>
                 <BankListPage />
+              </RoutedErrorBoundary>
+            }
+          />
+          {/* 题库课程详情页（须先于 /bank/:bankId 注册） */}
+          <Route
+            path="/bank/course/:courseId"
+            element={
+              <RoutedErrorBoundary>
+                <BankCourseRoute />
               </RoutedErrorBoundary>
             }
           />

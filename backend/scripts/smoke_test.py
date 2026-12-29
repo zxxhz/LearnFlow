@@ -1853,11 +1853,115 @@ def main() -> None:
     )
     check("章节挂靠题库名含备份题库名称", body.get("name") == "第八章章节作业", str(body.get("name")))
     s, body = call(base, f"/api/banks/{ch_bank_id}", "PATCH", {"document_id": ""})
-    check("解除章节挂靠", s == 200 and body.get("document_id") == "", str(body)[:120])
+    check("解除章节挂靠（兼容字段）", s == 200 and body.get("document_id") == "", str(body)[:120])
     s, body = call(base, f"/api/banks/{ch_bank_id}", "PATCH", {"document_id": "nope"})
     check("挂靠不存在章节 → 400", s == 400, str(body)[:120])
+
+    # 12.3 题库课程 → 多章节题库（含跨章节全课刷题、排序、统计与解绑）
+    s, body = call(base, "/api/banks/course-options")
+    check(
+        "题库课程可选关联学习课程含测试课程",
+        s == 200 and any(o["course_id"] == course_id for o in body),
+        str(body)[:150],
+    )
+    s, bc_created = call(base, "/api/banks/courses", "POST", {
+        "name": "测试题库课程",
+        "description": "多章节测试",
+        "linked_course_id": course_id,
+    })
+    check(
+        "新建题库课程并关联学习课程",
+        s == 200 and bc_created.get("linked_course_id") == course_id and bc_created.get("chapter_count") == 0,
+        str(bc_created)[:150],
+    )
+    bc_id = bc_created["id"] if s == 200 else ""
+    s, body = call(base, f"/api/banks/courses?linked_course_id={course_id}")
+    check("按学习课程过滤题库课程", s == 200 and len(body) == 1 and body[0]["id"] == bc_id, str(body)[:150])
+
+    # 备份 JSON 一键新建题库课程并导入全部章节
+    s, auto_imp = call_multipart(
+        base,
+        "/api/banks/import-bundles",
+        {"new_course_name": "备份一键课程"},
+        [("file", "备份.json", backup_bytes)],
+    )
+    auto_bc_id = auto_imp.get("bank_course_id") or ""
+    check(
+        "多题库备份 JSON 一键新建题库课程",
+        s == 200 and bool(auto_bc_id) and auto_imp["banks"][0].get("bank_course_id") == auto_bc_id,
+        str(auto_imp)[:200],
+    )
+    if auto_bc_id:
+        s, body = call(base, f"/api/banks/courses/{auto_bc_id}?delete_banks=true", "DELETE")
+        check("级联删除一键导入的题库课程", s == 200, str(body)[:120])
+
+    # 把 ch_bank_id 移入测试课程，并新增第二章
+    s, body = call(base, f"/api/banks/{ch_bank_id}", "PATCH", {"bank_course_id": bc_id})
+    check("单题库移入题库课程", s == 200 and body.get("bank_course_id") == bc_id and body.get("chapter_order") == 1, str(body)[:150])
+    s, ch2 = call(base, "/api/banks/paste-import", "POST", {
+        "name": "第二章粘贴题",
+        "bank_course_id": bc_id,
+        "questions": [
+            {
+                "qtype": "single",
+                "title": "跨章节测试题：1+2=?",
+                "options": ["2", "3", "4", "5"],
+                "answer": "B",
+                "difficulty": "简单",
+                "explanation": "1+2=3",
+            }
+        ],
+    })
+    ch2_id = ch2["id"] if s == 200 else ""
+    check("粘贴切题直接归入题库课程第二章", s == 200 and ch2.get("bank_course_id") == bc_id and ch2.get("chapter_order") == 2, str(ch2)[:150])
+
+    # 章节重排
+    s, reordered = call(base, f"/api/banks/courses/{bc_id}/reorder", "PUT", {"bank_ids": [ch2_id, ch_bank_id]})
+    check(
+        "题库课程章节重排",
+        s == 200 and [c["id"] for c in reordered.get("chapters", [])] == [ch2_id, ch_bank_id],
+        str([c["id"] for c in reordered.get("chapters", [])])[:120],
+    )
+
+    # 跨章节全课抽轮（不泄答案 + 带 bank_name）
+    s, rnd = call(base, f"/api/banks/courses/{bc_id}/round", "POST", {"mode": "all", "size": 20})
+    check(
+        "跨章节全课抽轮不泄答案且带章节名",
+        s == 200
+        and len(rnd.get("questions", [])) == 6
+        and all(not q.get("answer") and bool(q.get("bank_name")) for q in rnd["questions"]),
+        str(rnd)[:200],
+    )
+    # 仅选第二章抽轮
+    s, rnd2 = call(base, f"/api/banks/courses/{bc_id}/round", "POST", {"mode": "all", "size": 20, "bank_ids": [ch2_id]})
+    check(
+        "按勾选章节子集抽轮",
+        s == 200 and len(rnd2.get("questions", [])) == 1 and rnd2["questions"][0]["bank_id"] == ch2_id,
+        str(rnd2)[:150],
+    )
+    # 跨章节作答、统计汇总与全课错题池
+    q_ch2 = rnd2["questions"][0] if s == 200 and rnd2.get("questions") else None
+    if q_ch2:
+        s, _ = call(base, "/api/banks/attempts", "POST", {"question_id": q_ch2["id"], "content": ["A"]})
+        check("跨章节错题提交", s == 200)
+        s, cst = call(base, f"/api/banks/courses/{bc_id}/stats")
+        check("课程汇总统计含两章题量与错题", s == 200 and cst["question_count"] == 6 and cst["wrong_count"] == 1, str(cst)[:160])
+        s, cwrong = call(base, f"/api/banks/courses/{bc_id}/wrong?group=unmastered")
+        check("全课错题池带章节标签", s == 200 and len(cwrong) == 1 and cwrong[0].get("bank_name") == "第二章粘贴题", str(cwrong)[:150])
+        s, cimg = call(base, f"/api/banks/courses/{bc_id}/question-images", "POST", {"question_ids": [q_ch2["id"]]})
+        check("全课模考补图端点正常", s == 200 and q_ch2["id"] in (cimg.get("images") or {}), str(cimg)[:120])
+
+    # 删除题库课程（默认保留章节转为独立题库）
+    s, _ = call(base, f"/api/banks/courses/{bc_id}?delete_banks=false", "DELETE")
+    check("删除题库课程保留章节", s == 200)
+    s, all_b = call(base, "/api/banks?bank_course_id=")
+    kept_ids = {b["id"] for b in all_b} if s == 200 else set()
+    check("保留章节已转为独立题库", ch_bank_id in kept_ids and ch2_id in kept_ids, str(kept_ids)[:120])
+
     s, body = call(base, f"/api/banks/{ch_bank_id}", "DELETE")
     check("删除章节挂靠测试题库", s == 200, str(body)[:120])
+    s, body = call(base, f"/api/banks/{ch2_id}", "DELETE")
+    check("删除第二章测试题库", s == 200, str(body)[:120])
 
 
     async def _bank_left():

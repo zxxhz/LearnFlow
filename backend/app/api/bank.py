@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import async_session_factory, get_db
 from app.core.sse import SSE_HEADERS
-from app.models.bank import BankAttempt, BankQuestion, QuestionBank
+from app.models.bank import BankAttempt, BankCourse, BankQuestion, QuestionBank
 from app.models.base import utcnow_iso
 from app.models.knowledge_point import KnowledgePoint
 from app.schemas.bank import (
@@ -34,7 +34,13 @@ from app.schemas.bank import (
     BankBundleAnalysisOut,
     BankBundlesImportOut,
     BankChapterOptionOut,
+    BankCourseCreateIn,
+    BankCourseOut,
+    BankCourseReorderIn,
+    BankCourseRoundRequest,
+    BankCourseUpdateIn,
     BankKnowledgeReportOut,
+    BankLinkedCourseOptionOut,
     BankOut,
     BankPromptPolishIn,
     BankPromptPolishOut,
@@ -59,6 +65,7 @@ from app.schemas.bank import (
     PasteParseResponse,
 )
 from app.services import bank as bank_service
+from app.services import bank_course as bank_course_service
 from app.services import bank_kp as bank_kp_service
 from app.services import exports as exports_service
 from app.services.bank import BankParseError, QUESTION_ESSAY, validate_question_images
@@ -88,6 +95,7 @@ def _question_out(
     include_answer: bool = False,
     mastered: bool = False,
     last_answer: str = "",
+    bank_name: str = "",
 ) -> BankQuestionOut:
     """题目出参脱敏：ai_explanation 仅在明确允许时下发（抽轮只给已答对的题）。
 
@@ -112,12 +120,25 @@ def _question_out(
         answer_raw=(q.answer_raw or "") if include_answer else "",
         explanation=(q.explanation or "") if include_answer else "",
         last_answer=last_answer or "",
+        bank_id=q.bank_id or "",
+        bank_name=bank_name or "",
     )
 
 
-def _wrong_out(q: BankQuestion, mastered: bool = False, last_answer: str = "") -> BankWrongQuestionOut:
+def _wrong_out(
+    q: BankQuestion,
+    mastered: bool = False,
+    last_answer: str = "",
+    bank_name: str = "",
+) -> BankWrongQuestionOut:
     """错题/分组/更新响应形态：必须填满答案、解析、标记与掌握度。"""
-    base = _question_out(q, include_explanation=True, mastered=mastered, last_answer=last_answer)
+    base = _question_out(
+        q,
+        include_explanation=True,
+        mastered=mastered,
+        last_answer=last_answer,
+        bank_name=bank_name,
+    )
     data = base.model_dump(exclude={"answer", "answer_raw", "explanation"})
     data.update(
         answer=q.answer or "",
@@ -127,8 +148,15 @@ def _wrong_out(q: BankQuestion, mastered: bool = False, last_answer: str = "") -
     return BankWrongQuestionOut(**data)
 
 
-def _bank_out(bank, stats: dict, chapter_map: dict[str, dict] | None = None) -> BankOut:
+def _bank_out(
+    bank,
+    stats: dict,
+    chapter_map: dict[str, dict] | None = None,
+    course_name_map: dict[str, str] | None = None,
+) -> BankOut:
     info = (chapter_map or {}).get(bank.document_id or "", {})
+    bc_id = getattr(bank, "bank_course_id", "") or ""
+    bc_order = int(getattr(bank, "chapter_order", 0) or 0)
     return BankOut(
         id=bank.id,
         name=bank.name,
@@ -137,6 +165,9 @@ def _bank_out(bank, stats: dict, chapter_map: dict[str, dict] | None = None) -> 
         ai_prompt=bank.ai_prompt or "",
         created_at=bank.created_at,
         stats=BankStatsOut(**stats),
+        bank_course_id=bc_id,
+        bank_course_name=(course_name_map or {}).get(bc_id, ""),
+        chapter_order=bc_order,
         document_id=bank.document_id or "",
         document_title=info.get("document_title", ""),
         course_title=info.get("course_title", ""),
@@ -147,7 +178,55 @@ def _bank_out(bank, stats: dict, chapter_map: dict[str, dict] | None = None) -> 
 async def _bank_out_one(db: AsyncSession, bank) -> BankOut:
     stats = await bank_service.bank_stats(db, bank)
     chapter_map = await bank_kp_service.resolve_chapter_info(db, [bank.document_id or ""])
-    return _bank_out(bank, stats, chapter_map)
+    bc_id = getattr(bank, "bank_course_id", "") or ""
+    course_name_map = await bank_course_service.resolve_bank_course_names(
+        db, [bc_id]
+    )
+    return _bank_out(bank, stats, chapter_map, course_name_map)
+
+
+async def _bank_course_or_404(db: AsyncSession, course_id: str) -> BankCourse:
+    course = await db.get(BankCourse, course_id)
+    if course is None:
+        raise HTTPException(status_code=404, detail="题库课程不存在")
+    return course
+
+
+async def _bank_course_out_one(db: AsyncSession, course: BankCourse) -> BankCourseOut:
+    chapters = list(
+        (
+            await db.scalars(
+                select(QuestionBank)
+                .where(QuestionBank.bank_course_id == course.id)
+                .order_by(QuestionBank.chapter_order.asc(), QuestionBank.created_at.asc())
+            )
+        ).all()
+    )
+    chapter_ids = [b.id for b in chapters]
+    stats_map = await bank_service.bulk_bank_stats(db, chapter_ids)
+    agg_stats = await bank_course_service.course_stats(db, chapter_ids)
+    chapter_map = await bank_kp_service.resolve_chapter_info(
+        db, [b.document_id or "" for b in chapters]
+    )
+    linked_map = await bank_course_service.resolve_linked_course_titles(
+        db, [course.linked_course_id or ""]
+    )
+    course_name_map = {course.id: course.name}
+    return BankCourseOut(
+        id=course.id,
+        name=course.name,
+        description=course.description or "",
+        linked_course_id=course.linked_course_id or "",
+        linked_course_title=linked_map.get(course.linked_course_id or "", ""),
+        chapter_count=len(chapters),
+        created_at=course.created_at,
+        updated_at=course.updated_at or "",
+        stats=BankStatsOut(**agg_stats),
+        chapters=[
+            _bank_out(b, stats_map.get(b.id, {}), chapter_map, course_name_map)
+            for b in chapters
+        ],
+    )
 
 
 async def _bank_or_404(db: AsyncSession, bank_id: str) -> QuestionBank:
@@ -299,6 +378,7 @@ async def import_confirm(
     file: UploadFile = File(...),
     name: str = Form(""),
     document_id: str = Form(""),
+    bank_course_id: str = Form(""),
     db: AsyncSession = Depends(get_db),
 ):
     """确认导入：重新解析上传文件并落库（analyze/confirm 无状态，文件传两次）。
@@ -309,6 +389,7 @@ async def import_confirm(
     data, file_name = await _read_upload(file)
     try:
         doc_id = await bank_kp_service.normalize_document_id(db, document_id)
+        bc_id = await bank_course_service.normalize_bank_course_id(db, bank_course_id)
         bundles = await parse_bank_bundles_with_vision_async(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -317,16 +398,23 @@ async def import_confirm(
 
     if len(bundles) > 1 and not name.strip():
         created = []
-        for b in bundles:
+        base_order = await bank_course_service.next_chapter_order(db, bc_id) if bc_id else 0
+        for idx, b in enumerate(bundles):
             report = bank_service.build_bank_report(
                 b["questions"], b["skipped"], file_name, b["name"]
             )
             created.append(
-                await bank_service.create_bank(db, b["questions"], report, data, document_id=doc_id)
+                await bank_service.create_bank(
+                    db,
+                    b["questions"],
+                    report,
+                    data,
+                    document_id=doc_id,
+                    bank_course_id=bc_id,
+                    chapter_order=(base_order + idx) if bc_id else 0,
+                )
             )
-        chapter_map = await bank_kp_service.resolve_chapter_info(db, [doc_id])
-        stats = await bank_service.bank_stats(db, created[0])
-        return _bank_out(created[0], stats, chapter_map)
+        return await _bank_out_one(db, created[0])
 
     bundle = bundles[0]
     report = bank_service.build_bank_report(
@@ -335,7 +423,12 @@ async def import_confirm(
     if name.strip():
         report["name"] = name.strip()
     bank = await bank_service.create_bank(
-        db, bundle["questions"], report, data, document_id=doc_id
+        db,
+        bundle["questions"],
+        report,
+        data,
+        document_id=doc_id,
+        bank_course_id=bc_id,
     )
     return await _bank_out_one(db, bank)
 
@@ -344,44 +437,387 @@ async def import_confirm(
 async def import_bundles(
     file: UploadFile = File(...),
     document_id: str = Form(""),
+    bank_course_id: str = Form(""),
+    new_course_name: str = Form(""),
     db: AsyncSession = Depends(get_db),
 ):
-    """确认导入多题库备份 JSON：每个非空题库各建一个库（可统一挂靠章节）。"""
+    """确认导入多题库备份 JSON：每个非空题库各建一个章节库（可归入已有课程或新建课程）。"""
     data, file_name = await _read_upload(file)
     try:
         doc_id = await bank_kp_service.normalize_document_id(db, document_id)
+        bc_id = await bank_course_service.normalize_bank_course_id(db, bank_course_id)
         bundles = await parse_bank_bundles_with_vision_async(db, data, file_name)
     except BankParseError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
+    clean_new_course = (new_course_name or "").strip()[:200]
+    if not bc_id and clean_new_course:
+        course = BankCourse(name=clean_new_course, description="", linked_course_id="")
+        db.add(course)
+        await db.commit()
+        await db.refresh(course)
+        bc_id = course.id
+
+    base_order = await bank_course_service.next_chapter_order(db, bc_id) if bc_id else 0
     created: list[QuestionBank] = []
     skipped_total = 0
-    for b in bundles:
+    for idx, b in enumerate(bundles):
         report = bank_service.build_bank_report(
             b["questions"], b["skipped"], file_name, b["name"]
         )
         skipped_total += len(b["skipped"])
         created.append(
             await bank_service.create_bank(
-                db, b["questions"], report, data, document_id=doc_id
+                db,
+                b["questions"],
+                report,
+                data,
+                document_id=doc_id,
+                bank_course_id=bc_id,
+                chapter_order=(base_order + idx) if bc_id else 0,
             )
         )
     chapter_map = await bank_kp_service.resolve_chapter_info(db, [doc_id])
+    course_name_map = await bank_course_service.resolve_bank_course_names(db, [bc_id])
     stats_map = await bank_service.bulk_bank_stats(db, [b.id for b in created])
     return BankBundlesImportOut(
         ok=True,
-        banks=[_bank_out(b, stats_map.get(b.id, {}), chapter_map) for b in created],
+        banks=[
+            _bank_out(b, stats_map.get(b.id, {}), chapter_map, course_name_map)
+            for b in created
+        ],
         skipped_total=skipped_total,
+        bank_course_id=bc_id,
     )
 
 
 @router.get("/chapter-options", response_model=list[BankChapterOptionOut])
 async def bank_chapter_options(db: AsyncSession = Depends(get_db)):
-    """章节题库挂靠下拉选项：全部章节（Document → Course 联表）。"""
+    """历史兼容：章节题库挂靠下拉选项（Document → Course 联表）。"""
     items = await bank_kp_service.list_chapter_options(db)
     return [BankChapterOptionOut(**it) for it in items]
+
+
+# ============== 题库课程（BankCourse）静态前缀路由（须先于 /{bank_id}） ==============
+
+
+@router.get("/course-options", response_model=list[BankLinkedCourseOptionOut])
+async def bank_course_options(db: AsyncSession = Depends(get_db)):
+    """题库课程可选关联的学习课程（跳过 archived）。"""
+    items = await bank_course_service.list_linked_course_options(db)
+    return [BankLinkedCourseOptionOut(**it) for it in items]
+
+
+@router.get("/courses", response_model=list[BankCourseOut])
+async def list_bank_courses(
+    linked_course_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """题库课程列表（含各章列表与精准聚合统计）；支持 ?linked_course_id= 过滤。"""
+    stmt = select(BankCourse).order_by(BankCourse.created_at.desc())
+    if linked_course_id is not None:
+        stmt = stmt.where(BankCourse.linked_course_id == linked_course_id.strip())
+    courses = list((await db.scalars(stmt)).all())
+    if not courses:
+        return []
+    course_ids = [c.id for c in courses]
+    all_banks = list(
+        (
+            await db.scalars(
+                select(QuestionBank)
+                .where(QuestionBank.bank_course_id.in_(course_ids))
+                .order_by(QuestionBank.chapter_order.asc(), QuestionBank.created_at.asc())
+            )
+        ).all()
+    )
+    banks_by_course: dict[str, list[QuestionBank]] = {cid: [] for cid in course_ids}
+    for b in all_banks:
+        banks_by_course.setdefault(b.bank_course_id, []).append(b)
+    all_bank_ids = [b.id for b in all_banks]
+    bank_stats_map = await bank_service.bulk_bank_stats(db, all_bank_ids)
+    course_stats_map = await bank_course_service.bulk_course_stats(
+        db, {cid: [b.id for b in bs] for cid, bs in banks_by_course.items()}
+    )
+    chapter_map = await bank_kp_service.resolve_chapter_info(
+        db, [b.document_id or "" for b in all_banks]
+    )
+    linked_map = await bank_course_service.resolve_linked_course_titles(
+        db, [c.linked_course_id or "" for c in courses]
+    )
+    course_name_map = {c.id: c.name for c in courses}
+    return [
+        BankCourseOut(
+            id=c.id,
+            name=c.name,
+            description=c.description or "",
+            linked_course_id=c.linked_course_id or "",
+            linked_course_title=linked_map.get(c.linked_course_id or "", ""),
+            chapter_count=len(banks_by_course.get(c.id, [])),
+            created_at=c.created_at,
+            updated_at=c.updated_at or "",
+            stats=BankStatsOut(**course_stats_map.get(c.id, {})),
+            chapters=[
+                _bank_out(b, bank_stats_map.get(b.id, {}), chapter_map, course_name_map)
+                for b in banks_by_course.get(c.id, [])
+            ],
+        )
+        for c in courses
+    ]
+
+
+@router.post("/courses", response_model=BankCourseOut)
+async def create_bank_course(
+    body: BankCourseCreateIn, db: AsyncSession = Depends(get_db)
+):
+    """新建题库课程。"""
+    try:
+        linked_id = await bank_course_service.normalize_linked_course_id(
+            db, body.linked_course_id
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    course = BankCourse(
+        name=body.name,
+        description=body.description,
+        linked_course_id=linked_id,
+    )
+    db.add(course)
+    await db.commit()
+    await db.refresh(course)
+    return await _bank_course_out_one(db, course)
+
+
+@router.get("/courses/{course_id}", response_model=BankCourseOut)
+async def get_bank_course(course_id: str, db: AsyncSession = Depends(get_db)):
+    course = await _bank_course_or_404(db, course_id)
+    return await _bank_course_out_one(db, course)
+
+
+@router.patch("/courses/{course_id}", response_model=BankCourseOut)
+async def update_bank_course(
+    course_id: str, body: BankCourseUpdateIn, db: AsyncSession = Depends(get_db)
+):
+    course = await _bank_course_or_404(db, course_id)
+    changed = False
+    if body.name is not None:
+        course.name = body.name
+        changed = True
+    if body.description is not None:
+        course.description = body.description
+        changed = True
+    if body.linked_course_id is not None:
+        try:
+            course.linked_course_id = await bank_course_service.normalize_linked_course_id(
+                db, body.linked_course_id
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        changed = True
+    if changed:
+        course.updated_at = utcnow_iso()
+    await db.commit()
+    await db.refresh(course)
+    return await _bank_course_out_one(db, course)
+
+
+@router.delete("/courses/{course_id}")
+async def delete_bank_course(
+    course_id: str,
+    delete_banks: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+):
+    course = await _bank_course_or_404(db, course_id)
+    await bank_course_service.delete_bank_course(db, course, delete_banks=delete_banks)
+    return {"ok": True}
+
+
+@router.put("/courses/{course_id}/reorder", response_model=BankCourseOut)
+async def reorder_bank_course(
+    course_id: str, body: BankCourseReorderIn, db: AsyncSession = Depends(get_db)
+):
+    course = await _bank_course_or_404(db, course_id)
+    await bank_course_service.reorder_course_chapters(db, course_id, body.bank_ids)
+    await db.refresh(course)
+    return await _bank_course_out_one(db, course)
+
+
+@router.get("/courses/{course_id}/stats", response_model=BankStatsOut)
+async def bank_course_stats(course_id: str, db: AsyncSession = Depends(get_db)):
+    await _bank_course_or_404(db, course_id)
+    bank_ids = list(
+        (
+            await db.scalars(
+                select(QuestionBank.id).where(QuestionBank.bank_course_id == course_id)
+            )
+        ).all()
+    )
+    stats = await bank_course_service.course_stats(db, bank_ids)
+    return BankStatsOut(**stats)
+
+
+@router.post("/courses/{course_id}/question-images")
+async def bank_course_question_images(
+    course_id: str,
+    question_ids: list[str] = Body(embed=True, min_length=1, max_length=50),
+    db: AsyncSession = Depends(get_db),
+):
+    """跨章节模考续答补图：仅限本课程下属题库的题目。"""
+    await _bank_course_or_404(db, course_id)
+    bank_ids = list(
+        (
+            await db.scalars(
+                select(QuestionBank.id).where(QuestionBank.bank_course_id == course_id)
+            )
+        ).all()
+    )
+    if not bank_ids:
+        return {"images": {}}
+    rows = await db.execute(
+        select(BankQuestion.id, BankQuestion.images).where(
+            BankQuestion.bank_id.in_(bank_ids),
+            BankQuestion.id.in_(question_ids),
+        )
+    )
+    return {
+        "images": {qid: bank_service.parse_question_images(raw) for qid, raw in rows}
+    }
+
+
+@router.post("/courses/{course_id}/round", response_model=BankRoundOut)
+async def draw_bank_course_round(
+    course_id: str, body: BankCourseRoundRequest, db: AsyncSession = Depends(get_db)
+):
+    """跨章节全课抽轮：支持勾选部分章节子集，非 recite 模式绝不泄答案/解析。"""
+    await _bank_course_or_404(db, course_id)
+    chapters = list(
+        (
+            await db.scalars(
+                select(QuestionBank)
+                .where(QuestionBank.bank_course_id == course_id)
+                .order_by(QuestionBank.chapter_order.asc(), QuestionBank.created_at.asc())
+            )
+        ).all()
+    )
+    if not chapters:
+        raise HTTPException(status_code=400, detail="该题库课程暂无章节")
+    chapter_name_map = {b.id: b.name for b in chapters}
+    if body.bank_ids:
+        allowed = {b.id for b in chapters}
+        selected_ids = [b.id for b in chapters if b.id in set(body.bank_ids) and b.id in allowed]
+        if not selected_ids:
+            raise HTTPException(status_code=400, detail="请至少选择一个属于本课程的章节")
+    else:
+        selected_ids = [b.id for b in chapters]
+
+    questions, pool_size = await bank_course_service.draw_round_multi(
+        db, selected_ids, body.mode, body.size
+    )
+    if not questions:
+        if body.mode == "wrong":
+            detail = "所选章节错题池为空"
+        elif body.mode == "today_wrong":
+            detail = "今日错题为空，去刷题或重刷历史错题吧"
+        elif body.mode == "new":
+            detail = "所选章节新题已全部刷完（可切换【做题模式】综合复习）"
+        elif body.mode == "essay":
+            detail = "所选章节暂无简答/主观题"
+        else:
+            detail = "所选章节暂无题目"
+        raise HTTPException(status_code=400, detail=detail)
+
+    latest = await bank_course_service.latest_attempts_multi(db, selected_ids)
+    mastered_ids = await bank_course_service.mastered_question_ids_multi(
+        db, selected_ids
+    )
+    is_recite = body.mode == "recite"
+    outs = [
+        _question_out(
+            q,
+            include_explanation=bool(latest.get(q.id) and latest[q.id].passed),
+            include_answer=is_recite,
+            mastered=q.id in mastered_ids,
+            bank_name=chapter_name_map.get(q.bank_id, ""),
+        )
+        for q in questions
+    ]
+    return BankRoundOut(
+        bank_id=f"course:{course_id}",
+        mode=body.mode,
+        questions=outs,
+        wrong_pool_size=pool_size,
+    )
+
+
+@router.get("/courses/{course_id}/wrong", response_model=list[BankWrongQuestionOut])
+async def bank_course_wrong_book(
+    course_id: str,
+    group: str = Query("unmastered"),
+    db: AsyncSession = Depends(get_db),
+):
+    """跨章节错题/标记五分组浏览（含答案、解析与所属章节名称）。"""
+    allowed_groups = ("unmastered", "mastered", "key", "favorite", "slain", "all")
+    if group not in allowed_groups:
+        raise HTTPException(
+            status_code=400,
+            detail=f"未知分组：{group}（可选：{' / '.join(allowed_groups)}）",
+        )
+    await _bank_course_or_404(db, course_id)
+    chapters = list(
+        (
+            await db.scalars(
+                select(QuestionBank)
+                .where(QuestionBank.bank_course_id == course_id)
+                .order_by(QuestionBank.chapter_order.asc(), QuestionBank.created_at.asc())
+            )
+        ).all()
+    )
+    if not chapters:
+        return []
+    chapter_order = {b.id: i for i, b in enumerate(chapters)}
+    chapter_name_map = {b.id: b.name for b in chapters}
+    bank_ids = [b.id for b in chapters]
+    raw_questions = list(
+        (
+            await db.scalars(
+                select(BankQuestion)
+                .where(BankQuestion.bank_id.in_(bank_ids))
+                .order_by(BankQuestion.seq)
+            )
+        ).all()
+    )
+    questions = sorted(
+        raw_questions, key=lambda q: (chapter_order.get(q.bank_id, 999999), q.seq)
+    )
+    mastered_ids = await bank_course_service.mastered_question_ids_multi(db, bank_ids)
+    latest_atts = await bank_course_service.latest_attempts_multi(db, bank_ids)
+
+    if group == "unmastered":
+        wrong_ids = set(await bank_course_service.wrong_question_ids_multi(db, bank_ids))
+        picked = [q for q in questions if q.id in wrong_ids]
+        picked = bank_service._dedup_question_list(picked)  # noqa: SLF001
+    elif group == "mastered":
+        picked = [q for q in questions if q.id in mastered_ids]
+        picked = bank_service._dedup_question_list(picked)  # noqa: SLF001
+    elif group == "key":
+        picked = [q for q in questions if q.is_key]
+    elif group == "favorite":
+        picked = [q for q in questions if q.is_favorite]
+    elif group == "slain":
+        picked = [q for q in questions if q.is_slain]
+    else:
+        picked = questions
+
+    return [
+        _wrong_out(
+            q,
+            mastered=q.id in mastered_ids,
+            last_answer=(latest_atts[q.id].content if q.id in latest_atts else ""),
+            bank_name=chapter_name_map.get(q.bank_id, ""),
+        )
+        for q in picked
+    ]
 
 
 @router.post("/paste-parse", response_model=PasteParseResponse)
@@ -470,9 +906,19 @@ async def paste_import(body: PasteImportRequest, db: AsyncSession = Depends(get_
     file_bytes = json.dumps([q.model_dump() for q in body.questions], ensure_ascii=False, indent=2).encode("utf-8")
     try:
         doc_id = await bank_kp_service.normalize_document_id(db, body.document_id or "")
+        bc_id = await bank_course_service.normalize_bank_course_id(
+            db, body.bank_course_id or ""
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    bank = await bank_service.create_bank(db, formatted_questions, report, file_bytes, document_id=doc_id)
+    bank = await bank_service.create_bank(
+        db,
+        formatted_questions,
+        report,
+        file_bytes,
+        document_id=doc_id,
+        bank_course_id=bc_id,
+    )
     return await _bank_out_one(db, bank)
 
 
@@ -568,20 +1014,27 @@ async def replace_bank_confirm(
 @router.get("", response_model=list[BankOut])
 async def list_banks(
     document_id: str | None = Query(None),
+    bank_course_id: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """题库列表；?document_id= 过滤挂靠该章节的题库（章节刷题入口用）。"""
-    stmt = select(QuestionBank).order_by(QuestionBank.created_at.desc())
+    """题库列表；支持 ?bank_course_id=（传空串过滤独立题库）与兼容 ?document_id=。"""
+    stmt = select(QuestionBank)
     if document_id is not None:
         stmt = stmt.where(QuestionBank.document_id == document_id.strip())
+    if bank_course_id is not None:
+        stmt = stmt.where(QuestionBank.bank_course_id == bank_course_id.strip())
+    stmt = stmt.order_by(QuestionBank.chapter_order.asc(), QuestionBank.created_at.desc())
     banks = (await db.scalars(stmt)).all()
-    # 批量统计（3 条聚合查询 + 内存组装），消除逐库 bank_stats 的 N+1
+    # 批量统计（聚合查询 + 内存组装），消除逐库 bank_stats 的 N+1
     stats_map = await bank_service.bulk_bank_stats(db, [b.id for b in banks])
     chapter_map = await bank_kp_service.resolve_chapter_info(
         db, [b.document_id or "" for b in banks]
     )
+    course_name_map = await bank_course_service.resolve_bank_course_names(
+        db, [b.bank_course_id or "" for b in banks]
+    )
     return [
-        _bank_out(b, stats_map.get(b.id, {}), chapter_map)
+        _bank_out(b, stats_map.get(b.id, {}), chapter_map, course_name_map)
         for b in banks
     ]
 
@@ -1233,7 +1686,7 @@ async def update_bank_question(
 async def update_bank(
     bank_id: str, body: BankUpdateIn, db: AsyncSession = Depends(get_db)
 ):
-    """更新题库（名称、AI 自定义答疑提示词、挂靠章节）。
+    """更新题库（名称、AI 自定义答疑提示词、所属题库课程、章节顺序、兼容挂靠章节）。
 
     v0.5.8 体检 P1：补持 _bank_lock——此前全程无锁，与 pull 合并读 bank→写回的
     窗口交错构成真实的丢失更新。
@@ -1244,6 +1697,25 @@ async def update_bank(
             bank.name = body.name
         if body.ai_prompt is not None:
             bank.ai_prompt = body.ai_prompt
+        if body.bank_course_id is not None:
+            try:
+                new_bc_id = await bank_course_service.normalize_bank_course_id(
+                    db, body.bank_course_id
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            old_bc_id = bank.bank_course_id or ""
+            bank.bank_course_id = new_bc_id
+            if not new_bc_id:
+                bank.chapter_order = 0
+            elif body.chapter_order is None and new_bc_id != old_bc_id:
+                bank.chapter_order = await bank_course_service.next_chapter_order(
+                    db, new_bc_id
+                )
+        if body.chapter_order is not None:
+            bank.chapter_order = (
+                int(body.chapter_order) if (bank.bank_course_id or "") else 0
+            )
         if body.document_id is not None:
             try:
                 bank.document_id = await bank_kp_service.normalize_document_id(
@@ -1256,6 +1728,8 @@ async def update_bank(
         if (
             body.name is not None
             or body.ai_prompt is not None
+            or body.bank_course_id is not None
+            or body.chapter_order is not None
             or body.document_id is not None
             or body.question_count is not None
         ):

@@ -669,6 +669,9 @@ export interface BankQuestion {
   answer?: string;
   answer_raw?: string;
   explanation?: string;
+  /** 所属章节题库（跨章节抽轮/错题展示用） */
+  bank_id?: string;
+  bank_name?: string;
 }
 
 export interface BankWrongQuestion extends BankQuestion {
@@ -720,11 +723,34 @@ export interface Bank {
   ai_prompt: string;
   created_at: string;
   stats: BankStats;
-  /** 挂靠章节（空串或缺失 = 独立题库） */
+  /** 所属题库课程（空串或缺失 = 独立题库） */
+  bank_course_id?: string;
+  bank_course_name?: string;
+  chapter_order?: number;
+  /** 历史兼容字段（旧版章节刷题挂靠） */
   document_id?: string;
   document_title?: string;
   course_title?: string;
   chapter_label?: string;
+}
+
+export interface BankLinkedCourseOption {
+  course_id: string;
+  course_title: string;
+  status: string;
+}
+
+export interface BankCourse {
+  id: string;
+  name: string;
+  description: string;
+  linked_course_id: string;
+  linked_course_title: string;
+  chapter_count: number;
+  created_at: string;
+  updated_at: string;
+  stats: BankStats;
+  chapters: Bank[];
 }
 
 export interface BankBundleAnalysis {

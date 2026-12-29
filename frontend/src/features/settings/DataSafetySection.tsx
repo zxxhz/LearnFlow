@@ -35,11 +35,13 @@ export default function DataSafetySection() {
   const { data: backups, isLoading: loadingBackups } = useQuery({
     queryKey: ["system-backups"],
     queryFn: api.system.backups,
+    enabled: !isRelayServer,
   });
   const { data: access } = useQuery({
     queryKey: ["system-access"],
     queryFn: api.system.accessInfo,
     staleTime: 30_000,
+    enabled: !isRelayServer,
   });
 
   const flash = (m: string) => {

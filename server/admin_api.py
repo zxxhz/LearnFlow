@@ -22,7 +22,6 @@ from server.admin_auth import (
     PENDING_TTL_SECONDS,
     admin_rate_limiter,
     build_otpauth_uri,
-    check_same_origin,
     clear_setup_token_cache,
     client_ip_of,
     ensure_setup_token,
@@ -142,7 +141,6 @@ class SetupRequest(BaseModel):
 @router.post("/setup")
 async def admin_setup(req: SetupRequest, request: Request):
     """首次初始化管理员：校验一次性初始化码，创建账号并返回 TOTP 绑定信息。"""
-    check_same_origin(request)
     if admin_db.has_admin():
         raise HTTPException(status_code=409, detail="管理员已初始化，请直接登录")
     ip = _client_ip(request)
@@ -192,7 +190,6 @@ class PendingVerifyRequest(BaseModel):
 
 @router.post("/setup/verify")
 async def admin_setup_verify(req: PendingVerifyRequest, request: Request):
-    check_same_origin(request)
     ip = _client_ip(request)
     rl_key = f"setup-verify:{ip}"
     if admin_rate_limiter.is_blocked(rl_key):
@@ -233,7 +230,6 @@ class LoginRequest(BaseModel):
 
 @router.post("/login")
 async def admin_login(req: LoginRequest, request: Request):
-    check_same_origin(request)
     ip = _client_ip(request)
     username = req.username.strip()
     rl_key = f"login:{ip}:{username.lower()}"
@@ -279,7 +275,6 @@ async def admin_login(req: LoginRequest, request: Request):
 
 @router.post("/login/verify")
 async def admin_login_verify(req: PendingVerifyRequest, request: Request):
-    check_same_origin(request)
     ip = _client_ip(request)
     pending_hash = hash_pending_token(req.pending_token)
     pending = admin_db.get_pending(pending_hash)

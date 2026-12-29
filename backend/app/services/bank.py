@@ -1202,13 +1202,30 @@ async def create_bank(
     report: dict,
     file_bytes: bytes,
     document_id: str = "",
+    bank_course_id: str = "",
+    chapter_order: int = 0,
 ) -> QuestionBank:
     """落库：题库 + 全部题目，原件归档到 data/banks/{bank_id}/original.{ext}。"""
+    clean_course_id = (bank_course_id or "").strip()[:32]
+    resolved_order = int(chapter_order or 0)
+    if clean_course_id and resolved_order <= 0:
+        max_order = (
+            await db.scalar(
+                select(func.coalesce(func.max(QuestionBank.chapter_order), 0)).where(
+                    QuestionBank.bank_course_id == clean_course_id
+                )
+            )
+        )
+        resolved_order = int(max_order or 0) + 1
+    elif not clean_course_id:
+        resolved_order = 0
     bank = QuestionBank(
         name=report["name"] or "导入题库",
         source_file=report["source_file"],
         question_count=len(questions),
         document_id=(document_id or "").strip()[:32],
+        bank_course_id=clean_course_id,
+        chapter_order=resolved_order,
     )
     db.add(bank)
     await db.flush()

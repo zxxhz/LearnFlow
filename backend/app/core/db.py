@@ -277,6 +277,10 @@ async def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS ix_question_banks_document_id ON question_banks(document_id)",
             # v0.6.4 §5.8 关卡只读教学文件（JSON 数组）
             "ALTER TABLE exercises ADD COLUMN teaching_files TEXT DEFAULT '[]'",
+            # 题库课程 → 多章节题库 两级结构（普通字符串列，不建外键）
+            "ALTER TABLE question_banks ADD COLUMN bank_course_id VARCHAR(32) DEFAULT ''",
+            "ALTER TABLE question_banks ADD COLUMN chapter_order INTEGER DEFAULT 0",
+            "CREATE INDEX IF NOT EXISTS ix_question_banks_bank_course_id ON question_banks(bank_course_id)",
         ]
         for ddl in migrations:
             try:
@@ -296,7 +300,7 @@ async def init_db() -> None:
         # 真实时间戳，新者胜比较立即正确生效。幂等：回填后不再命中 WHERE 条件
         from app.models.base import utcnow_iso as _ts
 
-        for _tbl in ("bank_questions", "bank_attempts", "question_banks"):
+        for _tbl in ("bank_questions", "bank_attempts", "question_banks", "bank_courses"):
             await conn.execute(
                 text(
                     f"UPDATE {_tbl} SET updated_at = :ts "
@@ -307,6 +311,13 @@ async def init_db() -> None:
         # v0.6.2 章节挂靠：存量题库 document_id 空串（幂等 UPDATE）
         await conn.execute(
             text("UPDATE question_banks SET document_id = '' WHERE document_id IS NULL")
+        )
+        # 题库课程归属与章节顺序存量回填（幂等 UPDATE）
+        await conn.execute(
+            text("UPDATE question_banks SET bank_course_id = '' WHERE bank_course_id IS NULL")
+        )
+        await conn.execute(
+            text("UPDATE question_banks SET chapter_order = 0 WHERE chapter_order IS NULL")
         )
 
         # v0.5.8 全量体检 P2-9/P3-5/P3-7：唯一索引兜底（进程内锁在多进程/并发窗口

@@ -18,6 +18,18 @@ QUESTION_ESSAY = "essay"  # 简答/主观/不确定（参考答案自查，无�
 JUDGE_OPTIONS = [("A", "正确"), ("B", "错误")]
 
 
+class BankCourse(UUIDPk, UserIdMixin, CreatedAt, Base):
+    """题库课程（刷题模块一级实体）：一门题库课程下可包含多个章节题库（QuestionBank）。"""
+
+    __tablename__ = "bank_courses"
+
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    # 可选关联学习课程（普通字符串列，不建外键，避免课程删除与跨端同步 FK 冲突）
+    linked_course_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso)
+
+
 class QuestionBank(UUIDPk, UserIdMixin, CreatedAt, Base):
     __tablename__ = "question_banks"
 
@@ -25,10 +37,13 @@ class QuestionBank(UUIDPk, UserIdMixin, CreatedAt, Base):
     source_file: Mapped[str] = mapped_column(String(300), default="")
     question_count: Mapped[int] = mapped_column(Integer, default=0)
     ai_prompt: Mapped[str] = mapped_column(Text, default="")
-    # 挂靠章节（普通字符串列，不建外键避免课程/章节删除与跨端同步 FK 冲突）：
-    # 非空 = 该题库属于某章节，课程详情/阅读页可直达「章节刷题」；空串 = 独立题库。
+    # 所属题库课程（普通字符串列，不建外键）：空串 = 独立题库
+    bank_course_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    # 课内章节顺序（1 起；独立题库为 0）
+    chapter_order: Mapped[int] = mapped_column(Integer, default=0)
+    # 历史兼容列（旧版章节刷题挂靠，默认空串，保留物理列不 DROP 以符合 SQLite 迁移契约）
     document_id: Mapped[str] = mapped_column(String(32), default="", index=True)
-    # 题库元数据版本号（issue 20）：名称/题量/提示词/挂靠章节变更必须刷新，同步新者胜比较
+    # 题库元数据版本号（issue 20）：名称/题量/提示词/所属课程/顺序变更必须刷新，同步新者胜比较
     # 与云端回传版本使用；空串视为最旧（存量行由 core/db.py 迁移回填）。
     updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso)
 

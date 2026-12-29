@@ -9,8 +9,29 @@
 </head>
 <body>
   <div id="app" class="app-root">
-    <div class="boot">正在加载管理后台…</div>
+    <div class="boot-shell" aria-busy="true" aria-label="正在加载管理后台">
+      <div class="boot-topbar">
+        <div class="boot-topbar-inner">
+          <div class="skeleton" style="width:152px;height:22px;"></div>
+          <div class="skeleton" style="width:96px;height:28px;"></div>
+        </div>
+      </div>
+      <div class="main-shell">
+        <div class="stats">
+          <div class="stat"><div class="skeleton" style="width:56%;height:12px;"></div><div class="skeleton" style="width:42%;height:26px;margin-top:12px;"></div></div>
+          <div class="stat"><div class="skeleton" style="width:62%;height:12px;"></div><div class="skeleton" style="width:38%;height:26px;margin-top:12px;"></div></div>
+          <div class="stat"><div class="skeleton" style="width:66%;height:12px;"></div><div class="skeleton" style="width:36%;height:26px;margin-top:12px;"></div></div>
+          <div class="stat"><div class="skeleton" style="width:58%;height:12px;"></div><div class="skeleton" style="width:52%;height:26px;margin-top:12px;"></div></div>
+        </div>
+        <div class="card">
+          <div class="skeleton" style="width:160px;height:16px;"></div>
+          <div class="skeleton" style="width:72%;height:13px;margin-top:12px;"></div>
+          <div class="skeleton" style="width:54%;height:13px;margin-top:8px;"></div>
+        </div>
+      </div>
+    </div>
   </div>
+  <dialog id="admin-dialog" class="modal-dialog" closedby="any" aria-labelledby="admin-dialog-title"></dialog>
   <script src="/admin/assets/app.js" defer></script>
 </body>
 </html>

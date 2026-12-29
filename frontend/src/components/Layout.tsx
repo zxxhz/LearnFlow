@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, getRelayConfig, getServerSystemVersion } from "../lib/api";
-import type { UpdateCheckResult, ServerSystemVersion } from "../lib/types";
+import { api, getRelayConfig } from "../lib/api";
+import type { UpdateCheckResult } from "../lib/types";
 import { useTheme } from "../lib/theme";
 import { safeSessionStorage, safeStorage } from "../lib/safeStorage";
 import { isTauri, openExternalUrl } from "../lib/updater";
 import { isPageAssistantOpen } from "../lib/pageAssistant";
 import UpdateDialog from "./UpdateDialog";
-import ServerUpdateDialog from "./ServerUpdateDialog";
 import AssistantPanel from "./AssistantPanel";
 import { Toast, isModalOpen, _escStack } from "./ui";
 import type { ToastPayload } from "../lib/toast";
@@ -107,10 +106,14 @@ function MobileNavDrawer({
   open,
   onClose,
   onOpenAssistant,
+  isRelayServer,
+  onSwitchKey,
 }: {
   open: boolean;
   onClose: () => void;
   onOpenAssistant: () => void;
+  isRelayServer: boolean;
+  onSwitchKey: () => void;
 }) {
   const [render, setRender] = useState(open);
   const [shown, setShown] = useState(false);
@@ -174,8 +177,17 @@ function MobileNavDrawer({
         </div>
         <NavLinks onNavigate={onClose} onOpenAssistant={onOpenAssistant} />
         <NavActions onNavigate={onClose} />
-        <div className="p-3 border-t border-gray-100 dark:border-gray-800">
+        <div className="p-3 border-t border-gray-100 dark:border-gray-800 space-y-2">
           <RelayStatusBadge />
+          {isRelayServer && (
+            <button
+              type="button"
+              onClick={onSwitchKey}
+              className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
+            >
+              切换密钥 / 退出
+            </button>
+          )}
         </div>
       </aside>
     </div>
@@ -212,7 +224,7 @@ export default function Layout() {
     // 展开卸载会坠落到 body；把焦点交还侧栏首个可聚焦元素
     if (prevCollapsedRef.current && !navCollapsed) {
       const ae = document.activeElement as HTMLElement | null;
-      if (ae?.getAttribute?.("aria-label") === "展开导航") {
+      if (ae?.getAttribute?.("aria-label") === "展开左侧导航") {
         requestAnimationFrame(() => {
           const sidebar = document.querySelector<HTMLElement>("aside");
           const first = sidebar?.querySelector<HTMLElement>('a[href], button:not([disabled])');
@@ -259,7 +271,6 @@ export default function Layout() {
   // 与阅读页共享同一主题订阅，阅读页内切换后侧栏按钮状态保持同步
   const { theme, toggle: toggleTheme } = useTheme();
   const [dialogUpdate, setDialogUpdate] = useState<UpdateCheckResult | null>(null);
-  const [dialogServerUpdate, setDialogServerUpdate] = useState<ServerSystemVersion | null>(null);
 
   // 获取中转配置以区分云端 Web 服务端 vs 本地桌面客户端
   const { data: relayConfig } = useQuery({
@@ -272,6 +283,20 @@ export default function Layout() {
   const isRelayServer = Boolean(
     relayConfig?.is_relay_server || relayConfig?.service === "LearnFlow-Relay-Server"
   );
+
+  const handleSwitchKey = async () => {
+    try {
+      await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch {
+      /* ignore */
+    }
+    try {
+      localStorage.removeItem("lf_access_token");
+    } catch {
+      /* ignore */
+    }
+    window.location.reload();
+  };
 
   // 1. 桌面端应用内检查更新（仅在本地桌面客户端启用；云端 Web 服务端模式下彻底禁用，避免提示下载 exe）
   const { data: update } = useQuery<UpdateCheckResult>({
@@ -289,40 +314,11 @@ export default function Layout() {
     }
   }, [isRelayServer, update]);
 
-  // 2. 云端服务端在线更新检查（仅在直接访问云端服务端 Web 模式下启用）
-  const { data: serverUpdate } = useQuery<ServerSystemVersion>({
-    queryKey: ["server-system-version"],
-    queryFn: getServerSystemVersion,
-    enabled: isRelayServer,
-    staleTime: 60_000,
-    retry: false,
-    refetchOnWindowFocus: false,
-  });
-
-  useEffect(() => {
-    if (
-      isRelayServer &&
-      serverUpdate?.has_update &&
-      serverUpdate.latest_version &&
-      safeSessionStorage.get("server-update-dismissed") !== serverUpdate.latest_version
-    ) {
-      setDialogServerUpdate(serverUpdate);
-    }
-  }, [isRelayServer, serverUpdate]);
-
   // 设置页「检查更新」发现新版本 → 强制弹窗（无视本会话已忽略）
   useEffect(() => {
     const onFound = (e: Event) => setDialogUpdate((e as CustomEvent<UpdateCheckResult>).detail);
     window.addEventListener("learnflow:update-found", onFound);
     return () => window.removeEventListener("learnflow:update-found", onFound);
-  }, []);
-
-  // 设置页或外部触发服务端版本更新弹窗
-  useEffect(() => {
-    const onServerFound = (e: Event) =>
-      setDialogServerUpdate((e as CustomEvent<ServerSystemVersion>).detail);
-    window.addEventListener("learnflow:server-update-found", onServerFound);
-    return () => window.removeEventListener("learnflow:server-update-found", onServerFound);
   }, []);
 
   // 全局轻量 Toast 反馈（导出完成、系统提示等）
@@ -419,13 +415,6 @@ export default function Layout() {
     setDialogUpdate(null);
   };
 
-  const closeServerUpdateDialog = () => {
-    if (dialogServerUpdate?.latest_version) {
-      safeSessionStorage.set("server-update-dismissed", dialogServerUpdate.latest_version);
-    }
-    setDialogServerUpdate(null);
-  };
-
   return (
     <div className="flex h-screen bg-gray-50 dark:bg-gray-900">
       {/* 桌面/平板侧栏：进入课程阅读或思维导图画布后隐藏，释放全宽给沉浸式工作台；支持自由折叠 */}
@@ -471,6 +460,15 @@ export default function Layout() {
               <div className="px-1">
                 <RelayStatusBadge />
               </div>
+              {isRelayServer && (
+                <button
+                  type="button"
+                  onClick={handleSwitchKey}
+                  className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
+                >
+                  切换密钥 / 退出
+                </button>
+              )}
             </div>
           </div>
         </aside>
@@ -482,6 +480,8 @@ export default function Layout() {
           open={navOpen}
           onClose={() => setNavOpen(false)}
           onOpenAssistant={openGlobalAssistant}
+          isRelayServer={isRelayServer}
+          onSwitchKey={handleSwitchKey}
         />
       )}
 
@@ -542,12 +542,6 @@ export default function Layout() {
         </main>
       </div>
       {!isRelayServer && <UpdateDialog update={dialogUpdate} onClose={closeUpdateDialog} />}
-      {isRelayServer && (
-        <ServerUpdateDialog
-          update={dialogServerUpdate}
-          onClose={closeServerUpdateDialog}
-        />
-      )}
       {/* 全局 AI 助教抽屉（Ctrl+J / 侧栏入口）：global 会话 */}
       {(assistantOpen || assistantClosing) && (
         <AssistantPanel

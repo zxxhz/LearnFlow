@@ -1,6 +1,5 @@
 // 题库前端共用工具：题型文案、选项展示层乱序（按题库持久化）、答案格式化、时间格式化
 import type { BankExportData, BankQuestion, BankQuestionType } from "../../lib/types";
-export { getAttemptConflictInfo } from "../../lib/api";
 
 export const TYPE_LABEL: Record<string, string> = {
   single: "单选",

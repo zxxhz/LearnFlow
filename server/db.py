@@ -423,17 +423,31 @@ class RelayDatabase:
             );
             CREATE INDEX IF NOT EXISTS idx_docs_course ON documents(course_id);
 
+            CREATE TABLE IF NOT EXISTS bank_courses (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                linked_course_id TEXT DEFAULT '',
+                created_at TEXT,
+                updated_at TEXT,
+                raw_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_bank_courses_linked_course ON bank_courses(linked_course_id);
+
             CREATE TABLE IF NOT EXISTS question_banks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 source_file TEXT DEFAULT '',
                 question_count INTEGER DEFAULT 0,
                 ai_prompt TEXT DEFAULT '',
+                bank_course_id TEXT DEFAULT '',
+                chapter_order INTEGER DEFAULT 0,
                 document_id TEXT DEFAULT '',
                 created_at TEXT,
                 updated_at TEXT,
                 raw_json TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_qbanks_course ON question_banks(bank_course_id);
 
             CREATE TABLE IF NOT EXISTS bank_questions (
                 id TEXT PRIMARY KEY,
@@ -552,6 +566,16 @@ class RelayDatabase:
                 created_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_ai_usage_date ON ai_usage(date);
+
+            -- 云端离线模式下的轻量 AI 助教消息记录（按租户隔离）
+            CREATE TABLE IF NOT EXISTS cloud_messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_msgs_conv ON cloud_messages(conversation_id, created_at);
             """)
 
             # 轻量迁移：create 风格 DDL 不给已存在的表加列，按列名探测补齐（幂等）
@@ -577,75 +601,21 @@ class RelayDatabase:
                 )
 
             cursor.execute("PRAGMA table_info(question_banks)")
-            if "document_id" not in {row[1] for row in cursor.fetchall()}:
+            _qb_cols = {row[1] for row in cursor.fetchall()}
+            if "document_id" not in _qb_cols:
                 cursor.execute(
                     "ALTER TABLE question_banks ADD COLUMN document_id TEXT DEFAULT ''"
                 )
-
-            # v0.5.5 一次性数据修复：撤回历史误触重答流水（marker 门控，幂等）
-            self._revoke_misclick_double_submissions(cursor)
-
-    def _revoke_misclick_double_submissions(self, cursor) -> None:
-        """撤回「误触提交后退出重进重答」产生的错误流水（与桌面端 core/db.py 同签名同阈值）。
-
-        Web 端刷题走服务端原生引擎，同样受恢复草稿重复提交 bug 影响。签名：同题
-        「连续错误段 + 紧随正确收尾」总跨度 ≤ 10 分钟；一次性执行后落 sync_metadata
-        标记，此后错题重刷等正常场景的快速答对绝不误撤。除 is_revoked 列外同步改写
-        raw_json，使下次客户端 pull 时标记一并携带回桌面端。
-        """
-        key = "v0.5.5_revoke_misclick_double_submissions"
-        if cursor.execute("SELECT 1 FROM sync_metadata WHERE key = ?", (key,)).fetchone():
-            return
-
-        rows = cursor.execute(
-            "SELECT id, question_id, is_correct, created_at, raw_json FROM bank_attempts "
-            "ORDER BY question_id, created_at"
-        ).fetchall()
-        by_q: dict = {}
-        for aid, qid, ok, ts, raw in rows:
-            by_q.setdefault(qid, []).append((aid, int(ok or 0), ts, raw))
-
-        to_revoke: list[tuple[str, str]] = []  # (id, 新 raw_json)
-        for seq in by_q.values():
-            i = 0
-            while i < len(seq):
-                if seq[i][1] == 0:  # 连续错误段起点
-                    j = i
-                    while j < len(seq) and seq[j][1] == 0:
-                        j += 1
-                    if j < len(seq) and seq[j][1] == 1:  # 紧随正确收尾
-                        try:
-                            span = (
-                                datetime.fromisoformat(seq[j][2]) - datetime.fromisoformat(seq[i][2])
-                            ).total_seconds()
-                        except ValueError:
-                            span = -1.0  # 时间戳畸形宁可漏放不可误撤
-                        if 0 <= span <= 600:
-                            for k in range(i, j):
-                                aid, _, _, raw = seq[k]
-                                try:
-                                    doc = json.loads(raw) if raw else {}
-                                except Exception:
-                                    doc = {}
-                                doc["is_revoked"] = True
-                                to_revoke.append((aid, json.dumps(doc, ensure_ascii=False)))
-                    i = j
-                else:
-                    i += 1
-
-        for aid, raw in to_revoke:
+            if "bank_course_id" not in _qb_cols:
+                cursor.execute(
+                    "ALTER TABLE question_banks ADD COLUMN bank_course_id TEXT DEFAULT ''"
+                )
+            if "chapter_order" not in _qb_cols:
+                cursor.execute(
+                    "ALTER TABLE question_banks ADD COLUMN chapter_order INTEGER DEFAULT 0"
+                )
             cursor.execute(
-                "UPDATE bank_attempts SET is_revoked = 1, raw_json = ? WHERE id = ?",
-                (raw, aid),
-            )
-        cursor.execute(
-            "INSERT OR REPLACE INTO sync_metadata (key, value, updated_at) VALUES (?, ?, ?)",
-            (key, "done", datetime.now(timezone.utc).isoformat()),
-        )
-        if to_revoke:
-            logging.getLogger(__name__).info(
-                "数据修复：已撤回 %d 条误触重答流水（签名：错误 → 10 分钟内同题答对）",
-                len(to_revoke),
+                "CREATE INDEX IF NOT EXISTS idx_qbanks_course ON question_banks(bank_course_id)"
             )
 
     async def init_db(self):
@@ -698,6 +668,7 @@ class RelayDatabase:
         counts = {
             "courses": 0,
             "documents": 0,
+            "bank_courses": 0,
             "banks": 0,
             "bank_questions": 0,
             "bank_attempts": 0,
@@ -754,6 +725,79 @@ class RelayDatabase:
                         cursor.execute(
                             "UPDATE question_banks SET document_id = '', updated_at = ?, raw_json = ? WHERE id = ?",
                             (new_ts, json.dumps(raw_b, ensure_ascii=False), row["id"]),
+                        )
+
+            def _unbind_banks_from_bank_courses(bc_ids: list[str], now: str) -> None:
+                """题库课程删除后解除下属题库归属，并同步刷新 version 与 raw_json。"""
+                if not bc_ids:
+                    return
+                for i in range(0, len(bc_ids), 500):
+                    ch = bc_ids[i : i + 500]
+                    ph = ",".join("?" * len(ch))
+                    cursor.execute(
+                        "SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, "
+                        f"updated_at, raw_json FROM question_banks WHERE bank_course_id IN ({ph})",
+                        ch,
+                    )
+                    for row in cursor.fetchall():
+                        raw_b = _parse_json_obj(row["raw_json"])
+                        prev_ts = max(
+                            str(row["updated_at"] or ""),
+                            str(raw_b.get("updated_at") or ""),
+                        )
+                        new_ts = _bump_version(prev_ts, now)
+                        if not raw_b:
+                            raw_b = {
+                                "id": row["id"],
+                                "name": row["name"] or "未命名题库",
+                                "source_file": row["source_file"] or "",
+                                "question_count": int(row["question_count"] or 0),
+                                "ai_prompt": row["ai_prompt"] or "",
+                                "document_id": row["document_id"] or "",
+                                "created_at": row["created_at"] or now,
+                                "updated_at": new_ts,
+                            }
+                        raw_b["bank_course_id"] = ""
+                        raw_b["chapter_order"] = 0
+                        raw_b["updated_at"] = new_ts
+                        cursor.execute(
+                            "UPDATE question_banks SET bank_course_id = '', chapter_order = 0, "
+                            "updated_at = ?, raw_json = ? WHERE id = ?",
+                            (new_ts, json.dumps(raw_b, ensure_ascii=False), row["id"]),
+                        )
+
+            def _unbind_bank_courses_from_courses(course_ids: list[str], now: str) -> None:
+                """学习课程删除后解除题库课程的 linked_course_id，并刷新 version 与 raw_json。"""
+                if not course_ids:
+                    return
+                for i in range(0, len(course_ids), 500):
+                    ch = course_ids[i : i + 500]
+                    ph = ",".join("?" * len(ch))
+                    cursor.execute(
+                        "SELECT id, name, description, created_at, updated_at, raw_json "
+                        f"FROM bank_courses WHERE linked_course_id IN ({ph})",
+                        ch,
+                    )
+                    for row in cursor.fetchall():
+                        raw_bc = _parse_json_obj(row["raw_json"])
+                        prev_ts = max(
+                            str(row["updated_at"] or ""),
+                            str(raw_bc.get("updated_at") or ""),
+                        )
+                        new_ts = _bump_version(prev_ts, now)
+                        if not raw_bc:
+                            raw_bc = {
+                                "id": row["id"],
+                                "name": row["name"] or "未命名题库课程",
+                                "description": row["description"] or "",
+                                "created_at": row["created_at"] or now,
+                                "updated_at": new_ts,
+                            }
+                        raw_bc["linked_course_id"] = ""
+                        raw_bc["updated_at"] = new_ts
+                        cursor.execute(
+                            "UPDATE bank_courses SET linked_course_id = '', updated_at = ?, raw_json = ? WHERE id = ?",
+                            (new_ts, json.dumps(raw_bc, ensure_ascii=False), row["id"]),
                         )
 
             def _fetch_existing_ts(table: str, ids: list[str]) -> dict[str, str]:
@@ -926,6 +970,63 @@ class RelayDatabase:
                 )
                 counts["documents"] += 1
 
+            # 2.5 Bank Courses
+            bank_courses_in = payload.get("bank_courses") or []
+            bank_courses_in = [
+                bc for bc in bank_courses_in if str(bc.get("id") or "") not in _tomb_ids
+            ]
+            _existing_bc_raw = _fetch_existing_raw(
+                "bank_courses", [str(bc["id"]) for bc in bank_courses_in if bc.get("id")]
+            )
+            for bc in bank_courses_in:
+                bc_id = bc.get("id")
+                if not bc_id:
+                    continue
+                incoming_bc_ts = str(bc.get("updated_at") or "")
+                existing_bc_ts = _existing_bc_raw.get(str(bc_id), ("", 0))[0]
+                if existing_bc_ts and (not incoming_bc_ts or incoming_bc_ts < existing_bc_ts):
+                    counts["bank_courses_skipped_stale"] = (
+                        counts.get("bank_courses_skipped_stale", 0) + 1
+                    )
+                    continue
+                effective_bc_ts = incoming_bc_ts or now_str
+                if "linked_course_id" in bc and bc.get("linked_course_id") is not None:
+                    eff_linked_id = str(bc.get("linked_course_id") or "")[:32]
+                elif str(bc_id) in _existing_bc_raw:
+                    lrow = cursor.execute(
+                        "SELECT linked_course_id FROM bank_courses WHERE id = ?", (str(bc_id),)
+                    ).fetchone()
+                    eff_linked_id = str(lrow[0] or "")[:32] if lrow else ""
+                else:
+                    eff_linked_id = ""
+                if eff_linked_id and eff_linked_id in _tomb_ids:
+                    eff_linked_id = ""
+                raw_bc = dict(bc)
+                raw_bc["updated_at"] = effective_bc_ts
+                raw_bc["linked_course_id"] = eff_linked_id
+                cursor.execute(
+                    """
+                    INSERT INTO bank_courses (id, name, description, linked_course_id, created_at, updated_at, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        linked_course_id = excluded.linked_course_id,
+                        updated_at = excluded.updated_at,
+                        raw_json = excluded.raw_json
+                    """,
+                    (
+                        bc_id,
+                        bc.get("name", "未命名题库课程"),
+                        bc.get("description", ""),
+                        eff_linked_id,
+                        bc.get("created_at", now_str),
+                        effective_bc_ts,
+                        json.dumps(raw_bc, ensure_ascii=False),
+                    ),
+                )
+                counts["bank_courses"] += 1
+
             # 3. Question Banks
             banks = payload.get("banks") or payload.get("question_banks") or []
             # 墓碑先行过滤（v0.5.8 体检 P1；P2-3 起全集前置见函数开头）
@@ -945,17 +1046,33 @@ class RelayDatabase:
                     counts["banks_skipped_stale"] = counts.get("banks_skipped_stale", 0) + 1
                     continue
                 effective_b_ts = incoming_b_ts or now_str
-                # 旧客户端同版本推送可能缺少 document_id 字段：缺字段/None 保留云端现有挂靠，
-                # 仅显式提供（含空串）才覆盖，避免旧快照误解绑章节题库。
+                # 旧客户端同版本推送可能缺少 bank_course_id / chapter_order / document_id 字段：
+                # 缺字段/None 保留云端现有值，仅显式提供（含空串）才覆盖。
+                existing_cols = None
+                if str(bid) in _existing_bank_raw:
+                    existing_cols = cursor.execute(
+                        "SELECT document_id, bank_course_id, chapter_order FROM question_banks WHERE id = ?",
+                        (str(bid),),
+                    ).fetchone()
                 if "document_id" in b and b.get("document_id") is not None:
                     effective_doc_id = str(b.get("document_id") or "")[:32]
-                elif str(bid) in _existing_bank_raw:
-                    doc_row = cursor.execute(
-                        "SELECT document_id FROM question_banks WHERE id = ?", (str(bid),)
-                    ).fetchone()
-                    effective_doc_id = str(doc_row[0] or "")[:32] if doc_row else ""
                 else:
-                    effective_doc_id = ""
+                    effective_doc_id = str(existing_cols[0] or "")[:32] if existing_cols else ""
+                if "bank_course_id" in b and b.get("bank_course_id") is not None:
+                    effective_bc_id = str(b.get("bank_course_id") or "")[:32]
+                else:
+                    effective_bc_id = str(existing_cols[1] or "")[:32] if existing_cols else ""
+                if "chapter_order" in b and b.get("chapter_order") is not None:
+                    try:
+                        effective_order = max(0, int(b.get("chapter_order") or 0))
+                    except (TypeError, ValueError):
+                        effective_order = 0
+                else:
+                    effective_order = int(existing_cols[2] or 0) if existing_cols else 0
+                if effective_bc_id and effective_bc_id in _tomb_ids:
+                    effective_bc_id = ""
+                if not effective_bc_id:
+                    effective_order = 0
                 # 离线旧设备可能携带已删除章节的 document_id 且版本较新、未带墓碑：
                 # 写入前核对已有章节/课程删除记录（墓碑），命中则强制解绑，避免重新挂靠已删章节。
                 # 仅当存在删除记录才解绑：章节尚未上传云端的正常挂靠不应被误清。
@@ -971,15 +1088,19 @@ class RelayDatabase:
                 raw_b = dict(b)
                 raw_b["updated_at"] = effective_b_ts
                 raw_b["document_id"] = effective_doc_id
+                raw_b["bank_course_id"] = effective_bc_id
+                raw_b["chapter_order"] = effective_order
                 cursor.execute(
                     """
-                    INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at, raw_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, document_id, created_at, updated_at, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         source_file = excluded.source_file,
                         question_count = excluded.question_count,
                         ai_prompt = excluded.ai_prompt,
+                        bank_course_id = excluded.bank_course_id,
+                        chapter_order = excluded.chapter_order,
                         document_id = excluded.document_id,
                         updated_at = excluded.updated_at,
                         raw_json = excluded.raw_json
@@ -990,6 +1111,8 @@ class RelayDatabase:
                         b.get("source_file", ""),
                         b.get("question_count", 0),
                         b.get("ai_prompt", ""),
+                        effective_bc_id,
+                        effective_order,
                         effective_doc_id,
                         b.get("created_at", now_str),
                         effective_b_ts,
@@ -1087,6 +1210,11 @@ class RelayDatabase:
                 for t in (payload.get("tombstones") or [])
                 if isinstance(t, dict) and t.get("kind") == "bank" and t.get("object_id")
             ]
+            bc_tombs = [
+                str(t.get("object_id"))
+                for t in (payload.get("tombstones") or [])
+                if isinstance(t, dict) and t.get("kind") == "bank_course" and t.get("object_id")
+            ]
             c_tombs = [
                 str(t.get("object_id"))
                 for t in (payload.get("tombstones") or [])
@@ -1125,6 +1253,10 @@ class RelayDatabase:
                 cursor.execute(f"DELETE FROM bank_questions WHERE bank_id IN ({ph})", chunk)
                 cursor.execute(f"DELETE FROM question_banks WHERE id IN ({ph})", chunk)
                 cursor.execute(f"DELETE FROM mistakes WHERE bank_id IN ({ph})", chunk)
+            for chunk in _tomb_chunks(bc_tombs):
+                ph = ",".join("?" * len(chunk))
+                _unbind_banks_from_bank_courses([str(x) for x in chunk], now_str)
+                cursor.execute(f"DELETE FROM bank_courses WHERE id IN ({ph})", chunk)
             # 课程/文档/导图/划线域真删（v0.5.8 全量体检 P1-3）：此前这些域只 upsert
             # 不删，删除语义传不到云端，云端 Web 视图与统计永久失真
             for chunk in _tomb_chunks(c_tombs):
@@ -1143,6 +1275,8 @@ class RelayDatabase:
                 # 章节删除（含课程整删）后解除题库挂靠：同步刷新 raw_json 与版本号，
                 # 否则拉取仍从旧 raw_json 读到 document_id，列表与同步结果不一致
                 _unbind_banks_from_documents(course_doc_ids, now_str)
+                # 学习课程删除后解除题库课程的 linked_course_id
+                _unbind_bank_courses_from_courses([str(x) for x in chunk], now_str)
                 # 课程删除同时为下属文档补记墓碑：后续离线设备带旧 document_id 推送时
                 # 能识别该章节已删除，不会重新挂靠
                 for _di in range(0, len(course_doc_ids), 500):
@@ -1568,12 +1702,41 @@ class RelayDatabase:
                 d_dict["course_id"] = r["course_id"]
                 documents.append(d_dict)
 
-            # banks（issue 20：回传云端版本号；raw_json 可能缺少 updated_at 列值）
-            cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
-            banks = []
+            # bank_courses
+            cursor.execute(
+                "SELECT id, name, description, linked_course_id, created_at, updated_at, raw_json "
+                "FROM bank_courses ORDER BY created_at DESC"
+            )
+            bank_courses_out = []
             pull_now = _now_iso()
             for r in cursor.fetchall():
+                col_linked = str(r["linked_course_id"] or "")
+                bc_dict = _parse_json_obj(r["raw_json"])
+                if not bc_dict:
+                    bc_dict = {
+                        "id": r["id"],
+                        "name": r["name"] or "未命名题库课程",
+                        "description": r["description"] or "",
+                        "created_at": r["created_at"] or pull_now,
+                    }
+                prev_bc_ts = max(
+                    str(r["updated_at"] or ""),
+                    str(bc_dict.get("updated_at") or ""),
+                )
+                if bc_dict.get("linked_course_id") != col_linked:
+                    bc_dict["linked_course_id"] = col_linked
+                    bc_dict["updated_at"] = _bump_iso_version(prev_bc_ts, pull_now)
+                elif not bc_dict.get("updated_at") and r["updated_at"]:
+                    bc_dict["updated_at"] = r["updated_at"]
+                bank_courses_out.append(bc_dict)
+
+            # banks（issue 20：回传云端版本号；raw_json 可能缺少 updated_at 列值）
+            cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, document_id, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
+            banks = []
+            for r in cursor.fetchall():
                 col_doc = str(r["document_id"] or "")
+                col_bc = str(r["bank_course_id"] or "")
+                col_order = int(r["chapter_order"] or 0)
                 if r["raw_json"]:
                     try:
                         b_dict = json.loads(r["raw_json"])
@@ -1596,13 +1759,18 @@ class RelayDatabase:
                     str(r["updated_at"] or ""),
                     str(b_dict.get("updated_at") or ""),
                 )
-                # 列是权威来源：历史数据 column 已清空但 raw_json 残留旧 document_id，
-                # pull 以列为准（已在独立写事务修复 raw_json + 版本）；此处不再于
-                # 只读快照中执行 UPDATE，避免并发写后触发 SQLITE_BUSY_SNAPSHOT。
+                changed_col = False
                 if b_dict.get("document_id") != col_doc:
-                    new_ts = _bump_iso_version(prev_ts, pull_now)
                     b_dict["document_id"] = col_doc
-                    b_dict["updated_at"] = new_ts
+                    changed_col = True
+                if b_dict.get("bank_course_id") != col_bc:
+                    b_dict["bank_course_id"] = col_bc
+                    changed_col = True
+                if int(b_dict.get("chapter_order") or 0) != col_order:
+                    b_dict["chapter_order"] = col_order
+                    changed_col = True
+                if changed_col:
+                    b_dict["updated_at"] = _bump_iso_version(prev_ts, pull_now)
                 elif not b_dict.get("updated_at") and r["updated_at"]:
                     b_dict["updated_at"] = r["updated_at"]
                 banks.append(b_dict)
@@ -1723,6 +1891,7 @@ class RelayDatabase:
             "synced_at": last_sync or _now_iso(),
             "courses": courses,
             "documents": documents,
+            "bank_courses": bank_courses_out,
             "banks": banks,
             "question_banks": banks,
             "bank_questions": bank_questions,
@@ -2057,53 +2226,244 @@ class RelayDatabase:
     async def list_chapter_options(self) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.list_chapter_options_sync)
 
-    def list_banks_sync(self, document_id: Optional[str] = None) -> list[dict[str, Any]]:
-        doc_filter = (document_id or "").strip()
+    def _bank_course_name_map(
+        self, conn: sqlite3.Connection, bc_ids: list[str]
+    ) -> dict[str, str]:
+        ids = list({str(x) for x in bc_ids if x})
+        if not ids:
+            return {}
+        out: dict[str, str] = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, name FROM bank_courses WHERE id IN ({ph})", chunk
+            ).fetchall():
+                out[str(r["id"])] = r["name"] or ""
+        return out
+
+    def _linked_course_title_map(
+        self, conn: sqlite3.Connection, course_ids: list[str]
+    ) -> dict[str, str]:
+        ids = list({str(x) for x in course_ids if x})
+        if not ids:
+            return {}
+        out: dict[str, str] = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, title FROM courses WHERE id IN ({ph})", chunk
+            ).fetchall():
+                out[str(r["id"])] = r["title"] or ""
+        return out
+
+    @staticmethod
+    def _empty_bank_stats() -> dict[str, Any]:
+        return {
+            "question_count": 0,
+            "answered": 0,
+            "new_count": 0,
+            "attempts": 0,
+            "correct": 0,
+            "accuracy": 0,
+            "wrong_count": 0,
+            "by_type": {},
+            "mastered_count": 0,
+            "key_count": 0,
+            "favorite_count": 0,
+            "slain_count": 0,
+        }
+
+    def list_linked_course_options_sync(self) -> list[dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, title, status FROM courses "
+                "WHERE COALESCE(status, '') != 'archived' ORDER BY title, id"
+            ).fetchall()
+            return [
+                {
+                    "course_id": str(r["id"]),
+                    "course_title": r["title"] or "",
+                    "status": r["status"] or "",
+                }
+                for r in rows
+            ]
+
+    async def list_linked_course_options(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_linked_course_options_sync)
+
+    def _compute_multi_bank_stats_sync(self, bank_ids: list[str]) -> dict[str, Any]:
+        ids = list({str(x) for x in bank_ids if x})
+        if not ids:
+            return self._empty_bank_stats()
+        placeholders = ",".join("?" * len(ids))
+
+        def _dedup_key(qtype: str, title: str, options: Any, answer: str) -> tuple:
+            norm_title = " ".join((title or "").split())
+            norm_opts: tuple = ()
+            if qtype not in ("judge", "essay") and options:
+                try:
+                    raw_opts = json.loads(options) if isinstance(options, str) else options
+                    if isinstance(raw_opts, list):
+                        norm_opts = tuple(" ".join(str(o).split()) for o in raw_opts if str(o).strip())
+                except Exception:
+                    norm_opts = (" ".join(str(options).split()),)
+            return (qtype, norm_title, norm_opts, " ".join((answer or "").split()))
+
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(is_correct), 0) FROM bank_attempts "
+                f"WHERE bank_id IN ({placeholders}) AND is_revoked = 0",
+                ids,
+            )
+            t_row = cur.fetchone()
+            total_attempts = int((t_row[0] if t_row else 0) or 0)
+            correct_attempts = int((t_row[1] if t_row else 0) or 0)
+
+            cur.execute(
+                f"SELECT question_id, is_correct, is_doubtful FROM ("
+                f"  SELECT question_id, is_correct, is_doubtful,"
+                f"         ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn"
+                f"  FROM bank_attempts WHERE bank_id IN ({placeholders}) AND is_revoked = 0"
+                f") WHERE rn = 1",
+                ids,
+            )
+            latest = {str(r[0]): (int(r[1] or 0), int(r[2] or 0)) for r in cur.fetchall()}
+
+            cur.execute(
+                f"SELECT id, qtype, title, options, answer, is_favorite, is_key, is_slain "
+                f"FROM bank_questions WHERE bank_id IN ({placeholders})",
+                ids,
+            )
+            qs = cur.fetchall()
+
+            cur.execute(
+                f"SELECT question_id, is_correct, is_doubtful FROM bank_attempts "
+                f"WHERE bank_id IN ({placeholders}) AND is_revoked = 0 "
+                f"ORDER BY created_at DESC, id DESC",
+                ids,
+            )
+            attempt_rows = [
+                (str(r[0]), 1 if (int(r[1] or 0) and not int(r[2] or 0)) else 0)
+                for r in cur.fetchall()
+            ]
+            thr_row = cur.execute(
+                "SELECT value FROM server_meta WHERE key = ?",
+                (self._BANK_MASTERY_THRESHOLD_KEY,),
+            ).fetchone()
+            threshold = self._coerce_mastery_threshold(thr_row[0] if thr_row else None)
+
+        mastered_ids: set[str] = set()
+        streak: dict[str, int] = {}
+        broken: set[str] = set()
+        for qid_a, ok_a in attempt_rows:
+            if qid_a in mastered_ids or qid_a in broken:
+                continue
+            if ok_a:
+                n = streak.get(qid_a, 0) + 1
+                streak[qid_a] = n
+                if n >= threshold:
+                    mastered_ids.add(qid_a)
+            else:
+                broken.add(qid_a)
+
+        by_type: dict[str, dict[str, int]] = {}
+        fp_by_id: dict[str, tuple] = {}
+        key_count = favorite_count = slain_count = 0
+        wrong_count = correct_latest = 0
+        for qid, qtype, title, options, answer, is_fav, is_key, is_slain in qs:
+            sqid = str(qid)
+            entry = by_type.setdefault(qtype, {"total": 0, "wrong": 0})
+            entry["total"] += 1
+            last = latest.get(sqid)
+            if last:
+                if last[0] == 0 or last[1] == 1:
+                    wrong_count += 1
+                    entry["wrong"] += 1
+                else:
+                    correct_latest += 1
+            fp_by_id[sqid] = _dedup_key(qtype, title, options, answer)
+            favorite_count += 1 if is_fav else 0
+            key_count += 1 if is_key else 0
+            slain_count += 1 if is_slain else 0
+
+        question_count = len(qs)
+        answered = len(latest)
+        new_count = question_count
+        if question_count and answered:
+            answered_fp = {fp_by_id[qid] for qid in latest if qid in fp_by_id}
+            new_count = len({k for k in fp_by_id.values() if k not in answered_fp})
+
+        return {
+            "question_count": question_count,
+            "answered": answered,
+            "new_count": new_count,
+            "attempts": total_attempts,
+            "correct": correct_latest,
+            "accuracy": round(correct_attempts / total_attempts * 100, 1)
+            if total_attempts
+            else 0,
+            "wrong_count": wrong_count,
+            "by_type": by_type,
+            "mastered_count": sum(1 for q in qs if str(q[0]) in mastered_ids),
+            "key_count": key_count,
+            "favorite_count": favorite_count,
+            "slain_count": slain_count,
+        }
+
+    def list_banks_sync(
+        self,
+        document_id: Optional[str] = None,
+        bank_course_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        doc_filter = (document_id or "").strip() if document_id is not None else None
+        bc_filter = (bank_course_id or "").strip() if bank_course_id is not None else None
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            if doc_filter:
-                cursor.execute(
-                    """
-                    SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at
-                    FROM question_banks WHERE document_id = ? ORDER BY created_at DESC
-                    """,
-                    (doc_filter,),
-                )
-            else:
-                cursor.execute(
-                    """
-                    SELECT id, name, source_file, question_count, ai_prompt, document_id, created_at, updated_at
-                    FROM question_banks ORDER BY created_at DESC
-                    """
-                )
+            clauses: list[str] = []
+            params: list[Any] = []
+            if doc_filter is not None and doc_filter != "":
+                clauses.append("document_id = ?")
+                params.append(doc_filter)
+            if bc_filter is not None:
+                clauses.append("bank_course_id = ?")
+                params.append(bc_filter)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            cursor.execute(
+                f"""
+                SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, document_id, created_at, updated_at
+                FROM question_banks {where_sql}
+                ORDER BY chapter_order ASC, created_at DESC
+                """,
+                params,
+            )
             rows = [dict(r) for r in cursor.fetchall()]
             chapter_map = self._chapter_info_map(conn, [r.get("document_id") or "" for r in rows])
+            bc_name_map = self._bank_course_name_map(
+                conn, [r.get("bank_course_id") or "" for r in rows]
+            )
         for r in rows:
             r["document_id"] = str(r.get("document_id") or "")
+            r["bank_course_id"] = str(r.get("bank_course_id") or "")
+            r["bank_course_name"] = bc_name_map.get(r["bank_course_id"], "")
+            r["chapter_order"] = int(r.get("chapter_order") or 0)
             info = chapter_map.get(r["document_id"], {})
             r["document_title"] = info.get("document_title", "")
             r["course_title"] = info.get("course_title", "")
             r["chapter_label"] = info.get("chapter_label", "")
         stats_map = self._compute_bank_stats_sync([r["id"] for r in rows])
         for r in rows:
-            r["stats"] = stats_map.get(r["id"]) or {
-                "question_count": 0,
-                "answered": 0,
-                "new_count": 0,
-                "attempts": 0,
-                "correct": 0,
-                "accuracy": 0,
-                "wrong_count": 0,
-                "by_type": {},
-                "mastered_count": 0,
-                "key_count": 0,
-                "favorite_count": 0,
-                "slain_count": 0,
-            }
+            r["stats"] = stats_map.get(r["id"]) or self._empty_bank_stats()
         return rows
 
-    async def list_banks(self, document_id: Optional[str] = None) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self.list_banks_sync, document_id)
+    async def list_banks(
+        self,
+        document_id: Optional[str] = None,
+        bank_course_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_banks_sync, document_id, bank_course_id)
 
     def get_bank_sync(self, bank_id: str) -> Optional[dict[str, Any]]:
         with self._get_connection() as conn:
@@ -2114,22 +2474,587 @@ class RelayDatabase:
                 return None
             d = dict(row)
             d["document_id"] = str(d.get("document_id") or "")
+            d["bank_course_id"] = str(d.get("bank_course_id") or "")
+            d["chapter_order"] = int(d.get("chapter_order") or 0)
+            d["bank_course_name"] = self._bank_course_name_map(
+                conn, [d["bank_course_id"]]
+            ).get(d["bank_course_id"], "")
             info = self._chapter_info_map(conn, [d["document_id"]]).get(d["document_id"], {})
             d["document_title"] = info.get("document_title", "")
             d["course_title"] = info.get("course_title", "")
             d["chapter_label"] = info.get("chapter_label", "")
         stats_map = self._compute_bank_stats_sync([bank_id])
-        d["stats"] = stats_map.get(bank_id) or {
-            "question_count": 0,
-            "answered": 0,
-            "new_count": 0,
-            "attempts": 0,
-            "correct": 0,
-            "accuracy": 0,
-            "wrong_count": 0,
-            "by_type": {},
-        }
+        d["stats"] = stats_map.get(bank_id) or self._empty_bank_stats()
         return d
+
+    def _hydrate_bank_course_sync(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> dict[str, Any]:
+        cid = str(row["id"])
+        linked_id = str(row["linked_course_id"] or "")
+        linked_title = self._linked_course_title_map(conn, [linked_id]).get(linked_id, "")
+        ch_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, "
+                "chapter_order, document_id, created_at, updated_at "
+                "FROM question_banks WHERE bank_course_id = ? "
+                "ORDER BY chapter_order ASC, created_at ASC",
+                (cid,),
+            ).fetchall()
+        ]
+        ch_ids = [r["id"] for r in ch_rows]
+        ch_stats = self._compute_bank_stats_sync(ch_ids)
+        doc_map = self._chapter_info_map(conn, [r.get("document_id") or "" for r in ch_rows])
+        chapters = []
+        for r in ch_rows:
+            doc_id = str(r.get("document_id") or "")
+            info = doc_map.get(doc_id, {})
+            chapters.append(
+                {
+                    "id": r["id"],
+                    "name": r["name"] or "",
+                    "source_file": r["source_file"] or "",
+                    "question_count": int(r["question_count"] or 0),
+                    "ai_prompt": r["ai_prompt"] or "",
+                    "created_at": r["created_at"] or "",
+                    "bank_course_id": cid,
+                    "bank_course_name": row["name"] or "",
+                    "chapter_order": int(r["chapter_order"] or 0),
+                    "document_id": doc_id,
+                    "document_title": info.get("document_title", ""),
+                    "course_title": info.get("course_title", ""),
+                    "chapter_label": info.get("chapter_label", ""),
+                    "stats": ch_stats.get(r["id"]) or self._empty_bank_stats(),
+                }
+            )
+        return {
+            "id": cid,
+            "name": row["name"] or "",
+            "description": row["description"] or "",
+            "linked_course_id": linked_id,
+            "linked_course_title": linked_title,
+            "chapter_count": len(chapters),
+            "created_at": row["created_at"] or "",
+            "updated_at": row["updated_at"] or "",
+            "stats": self._compute_multi_bank_stats_sync(ch_ids),
+            "chapters": chapters,
+        }
+
+    def list_bank_courses_sync(
+        self, linked_course_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        with self._get_connection() as conn:
+            if linked_course_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM bank_courses WHERE linked_course_id = ? ORDER BY created_at DESC",
+                    (linked_course_id.strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM bank_courses ORDER BY created_at DESC"
+                ).fetchall()
+            return [self._hydrate_bank_course_sync(conn, r) for r in rows]
+
+    async def list_bank_courses(
+        self, linked_course_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_bank_courses_sync, linked_course_id)
+
+    def get_bank_course_sync(self, course_id: str) -> Optional[dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM bank_courses WHERE id = ?", (course_id,)
+            ).fetchone()
+            if not row:
+                return None
+            return self._hydrate_bank_course_sync(conn, row)
+
+    async def get_bank_course(self, course_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self.get_bank_course_sync, course_id)
+
+    def create_bank_course_sync(
+        self,
+        name: str,
+        description: str = "",
+        linked_course_id: str = "",
+        course_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()[:200]
+        if not clean_name:
+            raise ValueError("题库课程名称不能为空")
+        cid = (course_id or uuid.uuid4().hex).strip()[:32]
+        clean_desc = (description or "").strip()[:1000]
+        clean_linked = (linked_course_id or "").strip()[:32]
+        now_str = _now_iso()
+        with self._get_connection() as conn:
+            if clean_linked:
+                if conn.execute(
+                    "SELECT 1 FROM sync_tombstones WHERE object_id = ? AND kind = 'course'",
+                    (clean_linked,),
+                ).fetchone():
+                    raise ValueError("关联的学习课程已删除")
+            raw_bc = {
+                "id": cid,
+                "name": clean_name,
+                "description": clean_desc,
+                "linked_course_id": clean_linked,
+                "created_at": now_str,
+                "updated_at": now_str,
+            }
+            conn.execute(
+                "INSERT INTO bank_courses (id, name, description, linked_course_id, created_at, updated_at, raw_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid, clean_name, clean_desc, clean_linked, now_str, now_str, json.dumps(raw_bc, ensure_ascii=False)),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM bank_courses WHERE id = ?", (cid,)).fetchone()
+            return self._hydrate_bank_course_sync(conn, row)
+
+    async def create_bank_course(
+        self,
+        name: str,
+        description: str = "",
+        linked_course_id: str = "",
+        course_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.create_bank_course_sync, name, description, linked_course_id, course_id
+        )
+
+    def update_bank_course_sync(
+        self,
+        course_id: str,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        linked_course_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM bank_courses WHERE id = ?", (course_id,)
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            raw_bc = _parse_json_obj(row["raw_json"])
+            prev_ts = str(row["updated_at"] or raw_bc.get("updated_at") or "")
+            new_ts = _bump_iso_version(prev_ts, _now_iso())
+            new_name = row["name"]
+            new_desc = row["description"] or ""
+            new_linked = row["linked_course_id"] or ""
+            if name is not None:
+                cand = str(name).strip()[:200]
+                if not cand:
+                    conn.rollback()
+                    raise ValueError("题库课程名称不能为空")
+                new_name = cand
+            if description is not None:
+                new_desc = str(description).strip()[:1000]
+            if linked_course_id is not None:
+                cand_linked = str(linked_course_id).strip()[:32]
+                if cand_linked and conn.execute(
+                    "SELECT 1 FROM sync_tombstones WHERE object_id = ? AND kind = 'course'",
+                    (cand_linked,),
+                ).fetchone():
+                    conn.rollback()
+                    raise ValueError("关联的学习课程已删除")
+                new_linked = cand_linked
+            raw_bc.update(
+                {
+                    "id": course_id,
+                    "name": new_name,
+                    "description": new_desc,
+                    "linked_course_id": new_linked,
+                    "updated_at": new_ts,
+                }
+            )
+            conn.execute(
+                "UPDATE bank_courses SET name = ?, description = ?, linked_course_id = ?, updated_at = ?, raw_json = ? WHERE id = ?",
+                (new_name, new_desc, new_linked, new_ts, json.dumps(raw_bc, ensure_ascii=False), course_id),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM bank_courses WHERE id = ?", (course_id,)).fetchone()
+            return self._hydrate_bank_course_sync(conn, updated)
+
+    async def update_bank_course(
+        self,
+        course_id: str,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        linked_course_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self.update_bank_course_sync, course_id, name, description, linked_course_id
+        )
+
+    def delete_bank_course_sync(self, course_id: str, delete_banks: bool = False) -> bool:
+        now_str = _now_iso()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id FROM bank_courses WHERE id = ?", (course_id,)
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            child_rows = conn.execute(
+                "SELECT * FROM question_banks WHERE bank_course_id = ?", (course_id,)
+            ).fetchall()
+            if delete_banks:
+                child_ids = [str(r["id"]) for r in child_rows]
+                for i in range(0, len(child_ids), 500):
+                    ch = child_ids[i : i + 500]
+                    ph = ",".join("?" * len(ch))
+                    qids = [
+                        str(q[0])
+                        for q in conn.execute(
+                            f"SELECT id FROM bank_questions WHERE bank_id IN ({ph})", ch
+                        ).fetchall()
+                    ]
+                    for j in range(0, len(qids), 500):
+                        qch = qids[j : j + 500]
+                        conn.executemany(
+                            "INSERT INTO sync_tombstones (object_id, kind, deleted_at) VALUES (?, 'bank_question', ?) "
+                            "ON CONFLICT(object_id) DO NOTHING",
+                            [(qid, now_str) for qid in qch],
+                        )
+                    conn.executemany(
+                        "INSERT INTO sync_tombstones (object_id, kind, deleted_at) VALUES (?, 'bank', ?) "
+                        "ON CONFLICT(object_id) DO NOTHING",
+                        [(bid, now_str) for bid in ch],
+                    )
+                    conn.execute(f"DELETE FROM bank_attempts WHERE bank_id IN ({ph})", ch)
+                    conn.execute(f"DELETE FROM bank_questions WHERE bank_id IN ({ph})", ch)
+                    conn.execute(f"DELETE FROM mistakes WHERE bank_id IN ({ph})", ch)
+                    conn.execute(f"DELETE FROM question_banks WHERE id IN ({ph})", ch)
+            else:
+                for crow in child_rows:
+                    raw_b = _parse_json_obj(crow["raw_json"])
+                    new_ts = _bump_iso_version(
+                        max(str(crow["updated_at"] or ""), str(raw_b.get("updated_at") or "")),
+                        now_str,
+                    )
+                    raw_b["bank_course_id"] = ""
+                    raw_b["chapter_order"] = 0
+                    raw_b["updated_at"] = new_ts
+                    conn.execute(
+                        "UPDATE question_banks SET bank_course_id = '', chapter_order = 0, updated_at = ?, raw_json = ? WHERE id = ?",
+                        (new_ts, json.dumps(raw_b, ensure_ascii=False), crow["id"]),
+                    )
+            conn.execute(
+                "INSERT INTO sync_tombstones (object_id, kind, deleted_at) VALUES (?, 'bank_course', ?) "
+                "ON CONFLICT(object_id) DO NOTHING",
+                (course_id, now_str),
+            )
+            conn.execute("DELETE FROM bank_courses WHERE id = ?", (course_id,))
+            conn.commit()
+            return True
+
+    async def delete_bank_course(self, course_id: str, delete_banks: bool = False) -> bool:
+        return await asyncio.to_thread(self.delete_bank_course_sync, course_id, delete_banks)
+
+    def reorder_bank_course_chapters_sync(
+        self, course_id: str, bank_ids: list[str]
+    ) -> Optional[dict[str, Any]]:
+        now_str = _now_iso()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            c_row = conn.execute(
+                "SELECT * FROM bank_courses WHERE id = ?", (course_id,)
+            ).fetchone()
+            if not c_row:
+                conn.rollback()
+                return None
+            rows = conn.execute(
+                "SELECT * FROM question_banks WHERE bank_course_id = ? "
+                "ORDER BY chapter_order ASC, created_at ASC",
+                (course_id,),
+            ).fetchall()
+            by_id = {str(r["id"]): r for r in rows}
+            seen: set[str] = set()
+            ordered = []
+            for bid in bank_ids:
+                s = str(bid or "").strip()
+                if s in by_id and s not in seen:
+                    seen.add(s)
+                    ordered.append(by_id[s])
+            for r in rows:
+                if str(r["id"]) not in seen:
+                    ordered.append(r)
+            for idx, r in enumerate(ordered, start=1):
+                if int(r["chapter_order"] or 0) == idx:
+                    continue
+                raw_b = _parse_json_obj(r["raw_json"])
+                new_ts = _bump_iso_version(
+                    max(str(r["updated_at"] or ""), str(raw_b.get("updated_at") or "")),
+                    now_str,
+                )
+                raw_b["chapter_order"] = idx
+                raw_b["updated_at"] = new_ts
+                conn.execute(
+                    "UPDATE question_banks SET chapter_order = ?, updated_at = ?, raw_json = ? WHERE id = ?",
+                    (idx, new_ts, json.dumps(raw_b, ensure_ascii=False), r["id"]),
+                )
+            conn.commit()
+            return self._hydrate_bank_course_sync(conn, c_row)
+
+    async def reorder_bank_course_chapters(
+        self, course_id: str, bank_ids: list[str]
+    ) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self.reorder_bank_course_chapters_sync, course_id, bank_ids
+        )
+
+    def get_bank_course_stats_sync(self, course_id: str) -> Optional[dict[str, Any]]:
+        with self._get_connection() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM bank_courses WHERE id = ?", (course_id,)
+            ).fetchone():
+                return None
+            ids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT id FROM question_banks WHERE bank_course_id = ?", (course_id,)
+                ).fetchall()
+            ]
+        return self._compute_multi_bank_stats_sync(ids)
+
+    async def get_bank_course_stats(self, course_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self.get_bank_course_stats_sync, course_id)
+
+    def get_bank_course_images_sync(
+        self, course_id: str, question_ids: list[str]
+    ) -> dict[str, list[str]]:
+        if not question_ids:
+            return {}
+        with self._get_connection() as conn:
+            b_ids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT id FROM question_banks WHERE bank_course_id = ?", (course_id,)
+                ).fetchall()
+            ]
+            if not b_ids:
+                return {}
+            b_ph = ",".join("?" * len(b_ids))
+            q_ph = ",".join("?" * len(question_ids))
+            rows = conn.execute(
+                f"SELECT id, images FROM bank_questions WHERE bank_id IN ({b_ph}) AND id IN ({q_ph})",
+                [*b_ids, *question_ids],
+            )
+            return {qid: _sanitize_images_update(_images_to_list(raw)) for qid, raw in rows}
+
+    async def get_bank_course_images(
+        self, course_id: str, question_ids: list[str]
+    ) -> dict[str, list[str]]:
+        return await asyncio.to_thread(
+            self.get_bank_course_images_sync, course_id, question_ids
+        )
+
+    def draw_bank_course_round_sync(
+        self,
+        course_id: str,
+        mode: str,
+        size: int,
+        bank_ids: Optional[list[str]] = None,
+    ) -> tuple[list[dict[str, Any]], int, Optional[dict[str, Any]]]:
+        with self._get_connection() as conn:
+            c_row = conn.execute(
+                "SELECT * FROM bank_courses WHERE id = ?", (course_id,)
+            ).fetchone()
+            if not c_row:
+                return [], 0, None
+            ch_rows = conn.execute(
+                "SELECT id, name FROM question_banks WHERE bank_course_id = ? "
+                "ORDER BY chapter_order ASC, created_at ASC",
+                (course_id,),
+            ).fetchall()
+            course_meta = {"id": course_id, "name": c_row["name"] or ""}
+            if not ch_rows:
+                return [], 0, course_meta
+            name_map = {str(r["id"]): (r["name"] or "") for r in ch_rows}
+            all_ids = [str(r["id"]) for r in ch_rows]
+            if bank_ids:
+                allowed = set(all_ids)
+                want = set(str(x) for x in bank_ids if x)
+                selected_ids = [bid for bid in all_ids if bid in want and bid in allowed]
+                if not selected_ids:
+                    return [], 0, course_meta
+            else:
+                selected_ids = all_ids
+            order_map = {bid: i for i, bid in enumerate(selected_ids)}
+            ph = ",".join("?" * len(selected_ids))
+            raw_rows = conn.execute(
+                f"SELECT id, bank_id, seq, qtype, title, options, answer, analysis, difficulty, "
+                f"images, knowledge_point_id, is_favorite, is_key, is_slain, created_at, raw_json "
+                f"FROM bank_questions WHERE bank_id IN ({ph}) ORDER BY seq ASC",
+                selected_ids,
+            ).fetchall()
+            all_questions = []
+            for r in raw_rows:
+                d = dict(r)
+                if d.get("raw_json"):
+                    try:
+                        raw_d = json.loads(d["raw_json"])
+                        for k in ("answer_raw", "explanation", "ai_explanation"):
+                            if k in raw_d and not d.get(k):
+                                d[k] = raw_d[k]
+                        for k in ("is_favorite", "is_key", "is_slain"):
+                            if k in raw_d:
+                                d[k] = bool(raw_d[k])
+                        if "images" in raw_d:
+                            d["images"] = raw_d["images"]
+                        if "knowledge_point_id" in raw_d:
+                            d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
+                    except Exception:
+                        pass
+                d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
+                d["images"] = _images_to_list(d.get("images"))
+                if not d.get("explanation") and d.get("analysis"):
+                    d["explanation"] = d["analysis"]
+                try:
+                    d["options"] = json.loads(d["options"]) if isinstance(d["options"], str) else (d["options"] or [])
+                except Exception:
+                    d["options"] = []
+                all_questions.append(d)
+            all_questions.sort(key=lambda q: (order_map.get(str(q["bank_id"]), 999999), int(q.get("seq") or 0)))
+
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT question_id, is_correct, is_doubtful, created_at FROM ("
+                f"  SELECT question_id, is_correct, is_doubtful, created_at,"
+                f"         ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn"
+                f"  FROM bank_attempts WHERE bank_id IN ({ph}) AND is_revoked = 0"
+                f") WHERE rn = 1",
+                selected_ids,
+            )
+            latest = {str(r[0]): (int(r[1] or 0), int(r[2] or 0), r[3]) for r in cur.fetchall()}
+
+        def _dedup_key(q: dict) -> tuple:
+            norm_title = " ".join((q.get("title") or "").split())
+            norm_opts = ()
+            if q.get("qtype") not in ("judge", "essay") and q.get("options"):
+                norm_opts = tuple(" ".join(str(o).split()) for o in q["options"] if str(o).strip())
+            return (q.get("qtype"), norm_title, norm_opts, " ".join((q.get("answer") or "").split()))
+
+        if mode == "wrong":
+            candidates = [
+                q for q in all_questions
+                if latest.get(q["id"]) and (latest[q["id"]][0] == 0 or latest[q["id"]][1] == 1)
+            ]
+        elif mode == "essay":
+            candidates = [q for q in all_questions if q.get("qtype") == "essay"]
+        elif mode == "today_wrong":
+            today_local = datetime.now().astimezone().date()
+            candidates = []
+            for q in all_questions:
+                info = latest.get(q["id"])
+                if not info or not (info[0] == 0 or info[1] == 1):
+                    continue
+                try:
+                    ts = str(info[2] or "").replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(ts)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt.astimezone().date() == today_local:
+                        candidates.append(q)
+                except (TypeError, ValueError):
+                    continue
+        elif mode == "new":
+            attempted_ids = set(latest.keys())
+            attempted_keys = {_dedup_key(q) for q in all_questions if q["id"] in attempted_ids}
+            candidates = [
+                q for q in all_questions
+                if q["id"] not in attempted_ids and _dedup_key(q) not in attempted_keys
+            ]
+        else:
+            candidates = all_questions
+
+        seen = set()
+        unique_candidates = []
+        for q in candidates:
+            k = _dedup_key(q)
+            if k not in seen:
+                seen.add(k)
+                unique_candidates.append(q)
+
+        pool_size = len(unique_candidates)
+        if not unique_candidates:
+            return [], 0, course_meta
+        if size and pool_size > size:
+            picked = random.sample(unique_candidates, size)
+        else:
+            picked = list(unique_candidates)
+            random.shuffle(picked)
+
+        is_recite = mode == "recite"
+        outs = []
+        for q in picked:
+            is_passed = bool(latest.get(q["id"]) and latest[q["id"]][0] == 1)
+            item = {
+                "id": q["id"],
+                "seq": q.get("seq", 0),
+                "qtype": q.get("qtype", "single"),
+                "title": q.get("title", ""),
+                "options": q.get("options", []),
+                "difficulty": q.get("difficulty", ""),
+                "images": q.get("images", []),
+                "knowledge_point_id": q.get("knowledge_point_id", ""),
+                "is_favorite": bool(q.get("is_favorite", False)),
+                "is_key": bool(q.get("is_key", False)),
+                "is_slain": bool(q.get("is_slain", False)),
+                "ai_explanation": (q.get("ai_explanation") or "") if is_passed else "",
+                "bank_id": str(q.get("bank_id") or ""),
+                "bank_name": name_map.get(str(q.get("bank_id") or ""), ""),
+            }
+            if is_recite:
+                item["answer"] = q.get("answer") or ""
+                item["answer_raw"] = q.get("answer_raw") or ""
+                item["explanation"] = q.get("explanation") or ""
+            outs.append(item)
+        return outs, pool_size, course_meta
+
+    async def draw_bank_course_round(
+        self,
+        course_id: str,
+        mode: str,
+        size: int,
+        bank_ids: Optional[list[str]] = None,
+    ) -> tuple[list[dict[str, Any]], int, Optional[dict[str, Any]]]:
+        return await asyncio.to_thread(
+            self.draw_bank_course_round_sync, course_id, mode, size, bank_ids
+        )
+
+    def get_bank_course_wrong_questions_sync(
+        self, course_id: str, group: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        norm_group = (group or "unmastered").strip().lower()
+        with self._get_connection() as conn:
+            ch_rows = conn.execute(
+                "SELECT id, name FROM question_banks WHERE bank_course_id = ? "
+                "ORDER BY chapter_order ASC, created_at ASC",
+                (course_id,),
+            ).fetchall()
+            if not ch_rows:
+                return []
+            bank_ids = [str(r["id"]) for r in ch_rows]
+            name_map = {str(r["id"]): (r["name"] or "") for r in ch_rows}
+        out: list[dict[str, Any]] = []
+        for bid in bank_ids:
+            items = self.get_bank_wrong_questions_sync(bid, group=norm_group)
+            for it in items:
+                it["bank_id"] = bid
+                it["bank_name"] = name_map.get(bid, "")
+                out.append(it)
+        return out
+
+    async def get_bank_course_wrong_questions(
+        self, course_id: str, group: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self.get_bank_course_wrong_questions_sync, course_id, group
+        )
 
     async def get_bank(self, bank_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self.get_bank_sync, bank_id)
@@ -2246,59 +3171,110 @@ class RelayDatabase:
     async def count_bank_wrong_questions(self) -> int:
         return await asyncio.to_thread(self.count_bank_wrong_questions_sync)
 
-    def get_bank_wrong_questions_sync(self, bank_id: str) -> list[dict[str, Any]]:
+    def get_bank_wrong_questions_sync(self, bank_id: str, group: Optional[str] = None) -> list[dict[str, Any]]:
         """云端错题池：与桌面端同口径——每题最近一次作答「未通过或存疑」才算错题（v0.5.1 体检 P1）。
 
-        此前直接 JOIN 永不清理的 mistakes 表：历史失败行永存、exercise 来源塌缩为 None_None，
-        且与 _compute_bank_stats_sync 的统计口径互相矛盾。改为从 bank_attempts 窗口函数现算。
+        支持按 group 过滤：all / unmastered / mastered / key / favorite / slain。
         兼容回退：若该题库尚无 bank_attempts 作答流水，回退读取历史 mistakes 记录。
         """
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT q.*, s.wrong_count, s.last_attempt_at
-                FROM bank_questions q
-                JOIN (
-                    SELECT question_id,
-                           SUM(CASE WHEN is_correct = 0 THEN 1 ELSE 0 END) AS wrong_count,
-                           MAX(created_at) AS last_attempt_at
-                    FROM bank_attempts
-                    WHERE bank_id = ? AND is_revoked = 0
-                    GROUP BY question_id
-                ) s ON s.question_id = q.id
-                JOIN (
-                    SELECT question_id, is_correct, is_doubtful,
-                           ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn
-                    FROM bank_attempts
-                    WHERE bank_id = ? AND is_revoked = 0
-                ) a ON a.question_id = q.id AND a.rn = 1
-                WHERE q.bank_id = ? AND (a.is_correct = 0 OR a.is_doubtful = 1)
-                ORDER BY s.last_attempt_at DESC
-                """,
-                (bank_id, bank_id, bank_id),
-            )
-            rows = cursor.fetchall()
-            if not rows:
-                # issue 22 兼容回退：仅当该题库在 bank_attempts 中没有任何行（含已撤回）
-                # 时才读旧表；有流水但全被撤回时按 bank_attempts 口径结果（空/清零）。
-                cursor.execute(
-                    "SELECT 1 FROM bank_attempts WHERE bank_id = ? LIMIT 1",
+        norm_group = (group or "").strip().lower()
+        mastered_ids: set[str] = set()
+        if norm_group in ("mastered", "unmastered"):
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT value FROM server_meta WHERE key = ?",
+                    (self._BANK_MASTERY_THRESHOLD_KEY,),
+                )
+                thr_row = cur.fetchone()
+                threshold = self._coerce_mastery_threshold(thr_row[0] if thr_row else None)
+                cur.execute(
+                    "SELECT question_id, is_correct, is_doubtful FROM bank_attempts "
+                    "WHERE bank_id = ? AND is_revoked = 0 ORDER BY created_at DESC, id DESC",
                     (bank_id,),
                 )
-                has_attempts = cursor.fetchone() is not None
-                if not has_attempts:
+                streak: dict[str, int] = {}
+                broken: set[str] = set()
+                for qid_a, ok_a, doubtful_a in cur.fetchall():
+                    if qid_a in mastered_ids or qid_a in broken:
+                        continue
+                    if int(ok_a or 0) and not int(doubtful_a or 0):
+                        n = streak.get(qid_a, 0) + 1
+                        streak[qid_a] = n
+                        if n >= threshold:
+                            mastered_ids.add(qid_a)
+                    else:
+                        broken.add(qid_a)
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if norm_group in ("key", "favorite", "slain", "mastered"):
+                # 标记/已掌握分组从全题库读取（可能含已答对的收藏/重点题）
+                cursor.execute(
+                    """
+                    SELECT q.*,
+                           COALESCE(s.wrong_count, 0) AS wrong_count,
+                           COALESCE(s.last_attempt_at, q.created_at) AS last_attempt_at
+                    FROM bank_questions q
+                    LEFT JOIN (
+                        SELECT question_id,
+                               SUM(CASE WHEN is_correct = 0 THEN 1 ELSE 0 END) AS wrong_count,
+                               MAX(created_at) AS last_attempt_at
+                        FROM bank_attempts
+                        WHERE bank_id = ? AND is_revoked = 0
+                        GROUP BY question_id
+                    ) s ON s.question_id = q.id
+                    WHERE q.bank_id = ?
+                    ORDER BY last_attempt_at DESC
+                    """,
+                    (bank_id, bank_id),
+                )
+                rows = cursor.fetchall()
+            else:
+                cursor.execute(
+                    """
+                    SELECT q.*, s.wrong_count, s.last_attempt_at
+                    FROM bank_questions q
+                    JOIN (
+                        SELECT question_id,
+                               SUM(CASE WHEN is_correct = 0 THEN 1 ELSE 0 END) AS wrong_count,
+                               MAX(created_at) AS last_attempt_at
+                        FROM bank_attempts
+                        WHERE bank_id = ? AND is_revoked = 0
+                        GROUP BY question_id
+                    ) s ON s.question_id = q.id
+                    JOIN (
+                        SELECT question_id, is_correct, is_doubtful,
+                               ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn
+                        FROM bank_attempts
+                        WHERE bank_id = ? AND is_revoked = 0
+                    ) a ON a.question_id = q.id AND a.rn = 1
+                    WHERE q.bank_id = ? AND (a.is_correct = 0 OR a.is_doubtful = 1)
+                    ORDER BY s.last_attempt_at DESC
+                    """,
+                    (bank_id, bank_id, bank_id),
+                )
+                rows = cursor.fetchall()
+                if not rows:
+                    # issue 22 兼容回退：仅当该题库在 bank_attempts 中没有任何行（含已撤回）
+                    # 时才读旧表；有流水但全被撤回时按 bank_attempts 口径结果（空/清零）。
                     cursor.execute(
-                        """
-                        SELECT q.*, m.wrong_count, m.last_attempt_at
-                        FROM mistakes m
-                        JOIN bank_questions q ON m.question_id = q.id
-                        WHERE m.bank_id = ?
-                        ORDER BY m.last_attempt_at DESC
-                        """,
+                        "SELECT 1 FROM bank_attempts WHERE bank_id = ? LIMIT 1",
                         (bank_id,),
                     )
-                    rows = cursor.fetchall()
+                    has_attempts = cursor.fetchone() is not None
+                    if not has_attempts:
+                        cursor.execute(
+                            """
+                            SELECT q.*, m.wrong_count, m.last_attempt_at
+                            FROM mistakes m
+                            JOIN bank_questions q ON m.question_id = q.id
+                            WHERE m.bank_id = ?
+                            ORDER BY m.last_attempt_at DESC
+                            """,
+                            (bank_id,),
+                        )
+                        rows = cursor.fetchall()
 
             res = []
             for r in rows:
@@ -2309,12 +3285,20 @@ class RelayDatabase:
                         for k in ("answer_raw", "explanation", "ai_explanation"):
                             if k in raw_d and not d.get(k):
                                 d[k] = raw_d[k]
+                        for k in ("is_favorite", "is_key", "is_slain"):
+                            if k in raw_d:
+                                d[k] = bool(raw_d[k])
+                            else:
+                                d[k] = bool(d.get(k, False))
                         if "images" in raw_d:
                             d["images"] = raw_d["images"]
                         if "knowledge_point_id" in raw_d:
                             d["knowledge_point_id"] = str(raw_d.get("knowledge_point_id") or "")
                     except Exception:
                         pass
+                else:
+                    for k in ("is_favorite", "is_key", "is_slain"):
+                        d[k] = bool(d.get(k, False))
                 d["knowledge_point_id"] = str(d.get("knowledge_point_id") or "")
                 d["images"] = _images_to_list(d.get("images"))
                 if not d.get("explanation") and d.get("analysis"):
@@ -2323,11 +3307,22 @@ class RelayDatabase:
                     d["options"] = json.loads(d["options"])
                 except Exception:
                     pass
+                qid = str(d.get("id") or "")
+                if norm_group == "key" and not d.get("is_key"):
+                    continue
+                if norm_group == "favorite" and not d.get("is_favorite"):
+                    continue
+                if norm_group == "slain" and not d.get("is_slain"):
+                    continue
+                if norm_group == "mastered" and qid not in mastered_ids:
+                    continue
+                if norm_group == "unmastered" and qid in mastered_ids:
+                    continue
                 res.append(d)
             return res
 
-    async def get_bank_wrong_questions(self, bank_id: str) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self.get_bank_wrong_questions_sync, bank_id)
+    async def get_bank_wrong_questions(self, bank_id: str, group: Optional[str] = None) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.get_bank_wrong_questions_sync, bank_id, group)
 
     def list_mindmaps_sync(self) -> list[dict[str, Any]]:
         with self._get_connection() as conn:
@@ -3285,8 +4280,10 @@ class RelayDatabase:
         ai_prompt: Optional[str] = None,
         question_count: Optional[int] = None,
         document_id: Optional[str] = None,
+        bank_course_id: Optional[str] = None,
+        chapter_order: Optional[int] = None,
     ) -> bool:
-        """更新题库名称/提示词/题量等元数据并刷新版本号（issue 20）。
+        """更新题库名称/提示词/题量/所属课程/顺序等元数据并刷新版本号（issue 20）。
 
         版本号（updated_at）单调严格递增，保证网页端修改后能经 pull 回传桌面端，
         且旧快照不能覆盖新值。
@@ -3322,6 +4319,28 @@ class RelayDatabase:
                 changes["ai_prompt"] = str(ai_prompt)
             if question_count is not None:
                 changes["question_count"] = int(question_count)
+            if bank_course_id is not None:
+                new_bc_id = str(bank_course_id).strip()[:32]
+                if new_bc_id:
+                    tomb_bc = cursor.execute(
+                        "SELECT 1 FROM sync_tombstones WHERE object_id = ? AND kind = 'bank_course'",
+                        (new_bc_id,),
+                    ).fetchone()
+                    if tomb_bc is not None:
+                        conn.rollback()
+                        raise ValueError("题库课程已删除，无法移入")
+                changes["bank_course_id"] = new_bc_id
+                if not new_bc_id:
+                    changes["chapter_order"] = 0
+                elif chapter_order is None and new_bc_id != str(row["bank_course_id"] or ""):
+                    mx = cursor.execute(
+                        "SELECT COALESCE(MAX(chapter_order), 0) FROM question_banks WHERE bank_course_id = ?",
+                        (new_bc_id,),
+                    ).fetchone()
+                    changes["chapter_order"] = int((mx[0] if mx else 0) or 0) + 1
+            if chapter_order is not None:
+                eff_bc = changes.get("bank_course_id", str(row["bank_course_id"] or ""))
+                changes["chapter_order"] = max(0, int(chapter_order)) if eff_bc else 0
             if document_id is not None:
                 new_doc_id = str(document_id).strip()[:32]
                 if new_doc_id:
@@ -3349,13 +4368,17 @@ class RelayDatabase:
             new_name_val = changes.get("name", row["name"])
             new_prompt_val = changes.get("ai_prompt", row["ai_prompt"] or "")
             new_count_val = changes.get("question_count", row["question_count"] or 0)
+            new_bc_val = changes.get("bank_course_id", row["bank_course_id"] or "")
+            new_order_val = changes.get("chapter_order", int(row["chapter_order"] or 0))
             new_doc_val = changes.get("document_id", row["document_id"] or "")
             cursor.execute(
-                "UPDATE question_banks SET name = ?, ai_prompt = ?, question_count = ?, document_id = ?, raw_json = ?, updated_at = ? WHERE id = ?",
+                "UPDATE question_banks SET name = ?, ai_prompt = ?, question_count = ?, bank_course_id = ?, chapter_order = ?, document_id = ?, raw_json = ?, updated_at = ? WHERE id = ?",
                 (
                     new_name_val,
                     new_prompt_val,
                     new_count_val,
+                    new_bc_val,
+                    new_order_val,
                     new_doc_val,
                     json.dumps(raw_d, ensure_ascii=False),
                     now_str,
@@ -3372,6 +4395,8 @@ class RelayDatabase:
         ai_prompt: Optional[str] = None,
         question_count: Optional[int] = None,
         document_id: Optional[str] = None,
+        bank_course_id: Optional[str] = None,
+        chapter_order: Optional[int] = None,
     ) -> bool:
         return await asyncio.to_thread(
             self.update_bank_metadata_sync,
@@ -3380,6 +4405,8 @@ class RelayDatabase:
             ai_prompt,
             question_count,
             document_id,
+            bank_course_id,
+            chapter_order,
         )
 
     def update_bank_prompt_sync(self, bank_id: str, ai_prompt: str) -> bool:
@@ -3545,6 +4572,346 @@ class RelayDatabase:
             "window_days": days,
             "note": "仅统计当前账号通过本服务端云端大模型产生的调用；本地节点与连接测试不计入。",
         }
+
+    # ---------------- 云端离线模式：助教消息 / 标注 / 搜索 / 仪表盘 ----------------
+    def list_cloud_messages_sync(self, conversation_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return []
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, conversation_id, role, content, created_at "
+                "FROM cloud_messages WHERE conversation_id = ? "
+                "ORDER BY created_at ASC LIMIT ?",
+                (cid, max(1, min(int(limit or 50), 200))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    async def list_cloud_messages(self, conversation_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_cloud_messages_sync, conversation_id, limit)
+
+    def add_cloud_message_sync(self, conversation_id: str, role: str, content: str) -> dict[str, Any]:
+        cid = str(conversation_id or "").strip()
+        mid = f"cm_{uuid.uuid4().hex[:16]}"
+        ts = _now_iso()
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO cloud_messages (id, conversation_id, role, content, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (mid, cid, str(role), str(content), ts),
+            )
+        return {
+            "id": mid,
+            "conversation_id": cid,
+            "role": str(role),
+            "content": str(content),
+            "created_at": ts,
+        }
+
+    async def add_cloud_message(self, conversation_id: str, role: str, content: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.add_cloud_message_sync, conversation_id, role, content)
+
+    def list_annotations_for_doc_sync(self, document_id: str) -> list[dict[str, Any]]:
+        doc_id = str(document_id or "").strip()
+        if not doc_id:
+            return []
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, document_id, color, note, anchor, status, created_at, updated_at, raw_json "
+                "FROM annotations WHERE document_id = ? ORDER BY created_at ASC",
+                (doc_id,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            raw = _parse_json_obj(r["raw_json"])
+            anchor = _parse_json_obj(r["anchor"])
+            if not anchor and isinstance(raw.get("anchor"), dict):
+                anchor = raw["anchor"]
+            section_id = str(raw.get("section_id") or anchor.get("section_id") or "")
+            quote = str(raw.get("quote") or anchor.get("quote") or "")
+            prefix = str(raw.get("prefix") or anchor.get("prefix") or "")
+            suffix = str(raw.get("suffix") or anchor.get("suffix") or "")
+            start_offset = int(raw.get("start_offset") if raw.get("start_offset") is not None else anchor.get("start_offset") or 0)
+            end_offset = int(raw.get("end_offset") if raw.get("end_offset") is not None else anchor.get("end_offset") or 0)
+            out.append({
+                "id": str(r["id"]),
+                "document_id": str(r["document_id"]),
+                "version": int(raw.get("version") or 1),
+                "color": str(r["color"] or raw.get("color") or "yellow"),
+                "note": r["note"] if r["note"] is not None else raw.get("note"),
+                "status": str(r["status"] or raw.get("status") or "active"),
+                "section_id": section_id,
+                "quote": quote,
+                "prefix": prefix,
+                "suffix": suffix,
+                "start_offset": start_offset,
+                "end_offset": end_offset,
+                "created_at": str(r["created_at"] or raw.get("created_at") or ""),
+                "updated_at": str(r["updated_at"] or raw.get("updated_at") or ""),
+            })
+        return out
+
+    async def list_annotations_for_doc(self, document_id: str) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_annotations_for_doc_sync, document_id)
+
+    def search_documents_sync(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        q_lower = q.lower()
+        like = f"%{q}%"
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id AS document_id, d.course_id, d.title AS document_title,
+                       d.content, c.title AS course_title
+                FROM documents d
+                JOIN courses c ON d.course_id = c.id
+                WHERE d.title LIKE ? COLLATE NOCASE OR d.content LIKE ? COLLATE NOCASE
+                ORDER BY d.updated_at DESC
+                LIMIT ?
+                """,
+                (like, like, max(1, min(int(limit or 30), 100))),
+            ).fetchall()
+        hits: list[dict[str, Any]] = []
+        for r in rows:
+            content = str(r["content"] or "")
+            idx = content.lower().find(q_lower)
+            if idx >= 0:
+                start = max(0, idx - 45)
+                end = min(len(content), idx + len(q) + 65)
+                before = content[start:idx].replace("\n", " ")
+                match = content[idx : idx + len(q)].replace("\n", " ")
+                after = content[idx + len(q) : end].replace("\n", " ")
+                snippet = f"{'…' if start > 0 else ''}{before}<mark>{match}</mark>{after}{'…' if end < len(content) else ''}"
+            else:
+                title_text = str(r["document_title"] or "")
+                snippet = f"<mark>{q}</mark> · {title_text}"
+            hits.append({
+                "course_id": str(r["course_id"]),
+                "course_title": str(r["course_title"] or ""),
+                "document_id": str(r["document_id"]),
+                "document_title": str(r["document_title"] or ""),
+                "section_id": "",
+                "heading": str(r["document_title"] or ""),
+                "snippet": snippet,
+            })
+        return hits
+
+    async def search_documents(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.search_documents_sync, query, limit)
+
+    def get_dashboard_summary_sync(self) -> dict[str, Any]:
+        today = datetime.now(timezone.utc).date()
+        courses_raw = self.list_courses_sync()
+        courses_out = []
+        for c in courses_raw:
+            docs = c.get("documents") or []
+            total = int(c.get("chapter_count") or len(docs) or 0)
+            done = sum(1 for d in docs if str(d.get("status") or "") in ("done", "ready"))
+            courses_out.append({
+                "id": str(c.get("id") or ""),
+                "title": str(c.get("title") or ""),
+                "status": str(c.get("status") or "draft"),
+                "done_chapters": done,
+                "total_chapters": total,
+                "updated_at": str(c.get("updated_at") or ""),
+            })
+
+        heat_start = (today - timedelta(days=83)).isoformat()
+        study_start = (today - timedelta(days=29)).isoformat()
+        heat_counts: dict[str, int] = {}
+        study_seconds: dict[str, int] = {}
+        llm_summary: Optional[dict[str, Any]] = None
+
+        with self._get_connection() as conn:
+            for r in conn.execute(
+                "SELECT substr(created_at, 1, 10) AS d, COUNT(*) AS cnt "
+                "FROM bank_attempts WHERE is_revoked = 0 AND substr(created_at, 1, 10) >= ? "
+                "GROUP BY d",
+                (heat_start,),
+            ).fetchall():
+                if r["d"]:
+                    heat_counts[str(r["d"])] = heat_counts.get(str(r["d"]), 0) + int(r["cnt"] or 0)
+
+            for r in conn.execute(
+                "SELECT day, seconds FROM study_days WHERE day >= ?",
+                (heat_start,),
+            ).fetchall():
+                day_str = str(r["day"] or "")
+                sec = int(r["seconds"] or 0)
+                if day_str:
+                    study_seconds[day_str] = sec
+                    if sec > 0:
+                        heat_counts[day_str] = heat_counts.get(day_str, 0) + max(1, sec // 300)
+
+            usage_rows = conn.execute(
+                "SELECT scene, SUM(calls) AS calls, SUM(prompt_tokens) AS pt, SUM(completion_tokens) AS ct "
+                "FROM ai_usage WHERE date >= ? GROUP BY scene",
+                (study_start,),
+            ).fetchall()
+            if usage_rows:
+                total_calls = sum(int(r["calls"] or 0) for r in usage_rows)
+                total_pt = sum(int(r["pt"] or 0) for r in usage_rows)
+                total_ct = sum(int(r["ct"] or 0) for r in usage_rows)
+                by_scene_map: dict[str, dict[str, Any]] = {}
+                for r in usage_rows:
+                    sc = "chat" if any(k in str(r["scene"] or "") for k in ("explain", "messages", "ask", "chat", "solve")) else "generation"
+                    b = by_scene_map.setdefault(sc, {"scene": sc, "calls": 0, "tokens": 0})
+                    b["calls"] += int(r["calls"] or 0)
+                    b["tokens"] += int(r["pt"] or 0) + int(r["ct"] or 0)
+                if total_calls > 0:
+                    llm_summary = {
+                        "calls": total_calls,
+                        "prompt_tokens": total_pt,
+                        "completion_tokens": total_ct,
+                        "by_scene": list(by_scene_map.values()),
+                    }
+
+        heatmap = [
+            {"date": (today - timedelta(days=i)).isoformat(), "count": heat_counts.get((today - timedelta(days=i)).isoformat(), 0)}
+            for i in range(83, -1, -1)
+        ]
+        study_days = [
+            {"date": (today - timedelta(days=i)).isoformat(), "minutes": round(study_seconds.get((today - timedelta(days=i)).isoformat(), 0) / 60)}
+            for i in range(29, -1, -1)
+        ]
+        study_minutes_7d = sum(d["minutes"] for d in study_days[-7:])
+        return {
+            "courses": courses_out,
+            "weak_points": [],
+            "heatmap": heatmap,
+            "study_days": study_days,
+            "study_minutes_7d": study_minutes_7d,
+            "llm_usage": llm_summary,
+        }
+
+    async def get_dashboard_summary(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_dashboard_summary_sync)
+
+    def get_bank_heatmap_sync(self, weeks: int = 32) -> dict[str, Any]:
+        w = max(1, min(int(weeks or 32), 52))
+        total_days = w * 7
+        today = datetime.now(timezone.utc).date()
+        today_str = today.isoformat()
+        start_str = (today - timedelta(days=total_days - 1)).isoformat()
+        by_day: dict[str, dict[str, int]] = {}
+        today_wrong_banks: list[dict[str, Any]] = []
+        today_wrong_count = 0
+
+        with self._get_connection() as conn:
+            for r in conn.execute(
+                "SELECT substr(created_at, 1, 10) AS d, "
+                "COUNT(*) AS total, "
+                "SUM(CASE WHEN is_correct = 1 AND is_doubtful = 0 THEN 1 ELSE 0 END) AS correct, "
+                "SUM(CASE WHEN is_correct = 0 OR is_doubtful = 1 THEN 1 ELSE 0 END) AS wrong "
+                "FROM bank_attempts WHERE is_revoked = 0 AND substr(created_at, 1, 10) >= ? "
+                "GROUP BY d",
+                (start_str,),
+            ).fetchall():
+                if r["d"]:
+                    by_day[str(r["d"])] = {
+                        "total": int(r["total"] or 0),
+                        "correct": int(r["correct"] or 0),
+                        "wrong": int(r["wrong"] or 0),
+                    }
+
+            for r in conn.execute(
+                """
+                SELECT a.bank_id, COALESCE(b.name, '') AS bank_name, COUNT(*) AS cnt
+                FROM (
+                    SELECT bank_id, question_id, is_correct, is_doubtful, created_at,
+                           ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY created_at DESC) AS rn
+                    FROM bank_attempts
+                    WHERE is_revoked = 0
+                ) a
+                LEFT JOIN question_banks b ON b.id = a.bank_id
+                WHERE a.rn = 1
+                  AND (a.is_correct = 0 OR a.is_doubtful = 1)
+                  AND substr(a.created_at, 1, 10) = ?
+                GROUP BY a.bank_id
+                ORDER BY cnt DESC
+                """,
+                (today_str,),
+            ).fetchall():
+                cnt = int(r["cnt"] or 0)
+                today_wrong_count += cnt
+                today_wrong_banks.append({
+                    "bank_id": str(r["bank_id"]),
+                    "bank_name": str(r["bank_name"] or "未命名题库"),
+                    "count": cnt,
+                })
+
+        days = []
+        for i in range(total_days - 1, -1, -1):
+            ds = (today - timedelta(days=i)).isoformat()
+            rec = by_day.get(ds) or {"total": 0, "correct": 0, "wrong": 0}
+            days.append({"date": ds, **rec})
+
+        return {
+            "days": days,
+            "today_wrong_count": today_wrong_count,
+            "today_wrong_banks": today_wrong_banks,
+        }
+
+    async def get_bank_heatmap(self, weeks: int = 32) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_bank_heatmap_sync, weeks)
+
+    def get_usage_daily_sync(self, days: int = 30) -> dict[str, Any]:
+        n = max(1, min(int(days or 30), 90))
+        today = datetime.now(timezone.utc).date()
+        start_str = (today - timedelta(days=n - 1)).isoformat()
+        by_day: dict[str, dict[str, Any]] = {}
+        by_model: dict[str, dict[str, Any]] = {}
+
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT date, model, SUM(calls) AS calls, SUM(prompt_tokens) AS pt, SUM(completion_tokens) AS ct "
+                "FROM ai_usage WHERE date >= ? GROUP BY date, model ORDER BY date ASC",
+                (start_str,),
+            ).fetchall()
+
+        for r in rows:
+            ds = str(r["date"] or "")
+            model = str(r["model"] or "未知模型")
+            calls = int(r["calls"] or 0)
+            pt = int(r["pt"] or 0)
+            ct = int(r["ct"] or 0)
+            if ds:
+                db = by_day.setdefault(
+                    ds,
+                    {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0, "estimated_cost": 0.0},
+                )
+                db["calls"] += calls
+                db["prompt_tokens"] += pt
+                db["completion_tokens"] += ct
+            mb = by_model.setdefault(
+                model,
+                {"model": model, "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0, "estimated_cost": 0.0},
+            )
+            mb["calls"] += calls
+            mb["prompt_tokens"] += pt
+            mb["completion_tokens"] += ct
+
+        day_rows = []
+        for i in range(n - 1, -1, -1):
+            ds = (today - timedelta(days=i)).isoformat()
+            rec = by_day.get(ds) or {
+                "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0, "estimated_cost": 0.0
+            }
+            day_rows.append({"date": ds, **rec})
+
+        return {
+            "days": day_rows,
+            "by_model": sorted(by_model.values(), key=lambda x: x["calls"], reverse=True),
+            "cost_estimated": True,
+            "note": "仅统计云端大模型调用（费用暂未按模型单价折算，仅供参考）。",
+            "cache_hit_tokens": 0,
+            "cache_hit_rate": 0,
+        }
+
+    async def get_usage_daily(self, days: int = 30) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_usage_daily_sync, days)
 
 
 class _ScopedRelayDatabase:

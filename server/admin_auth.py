@@ -12,13 +12,13 @@ import struct
 import threading
 import time
 import urllib.parse
-from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import HTTPException, Request, status
 
 from server.admin_db import admin_db
+from server.auth import FailureRateLimiter
 from server.config import settings
 
 ADMIN_COOKIE_NAME = "lf_admin_session"
@@ -223,72 +223,10 @@ def clear_setup_token_cache() -> None:
 
 
 # ---------------- 登录限速 ----------------
-class AdminRateLimiter:
-    """按 (范围, IP, 账号) 限制失败次数。"""
-
-    def __init__(self, max_failures: int = 8, window_seconds: float = 300.0):
-        self.max_failures = max_failures
-        self.window_seconds = window_seconds
-        self._failures: dict[str, deque[float]] = {}
-        self._lock = threading.Lock()
-
-    def _prune(self, q: deque[float], now: float) -> None:
-        cutoff = now - self.window_seconds
-        while q and q[0] < cutoff:
-            q.popleft()
-
-    def is_blocked(self, key: str) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            q = self._failures.get(key)
-            if not q:
-                return False
-            self._prune(q, now)
-            if not q:
-                self._failures.pop(key, None)
-                return False
-            return len(q) >= self.max_failures
-
-    def record_failure(self, key: str) -> None:
-        now = time.monotonic()
-        with self._lock:
-            if len(self._failures) >= 4096 and key not in self._failures:
-                oldest = next(iter(self._failures))
-                self._failures.pop(oldest, None)
-            q = self._failures.setdefault(key, deque())
-            self._prune(q, now)
-            q.append(now)
-
-    def reset(self, key: str) -> None:
-        with self._lock:
-            self._failures.pop(key, None)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._failures.clear()
-
-
-admin_rate_limiter = AdminRateLimiter()
+admin_rate_limiter = FailureRateLimiter(max_failures=8, window_seconds=300.0)
 
 
 # ---------------- FastAPI 依赖 ----------------
-def check_same_origin(request: Request) -> None:
-    """若请求携带 Origin，则必须与当前 Host 同源。"""
-    origin = (request.headers.get("origin") or "").strip()
-    if not origin:
-        return
-    try:
-        parsed = urllib.parse.urlsplit(origin)
-        origin_host = parsed.netloc.lower()
-        req_host = (request.headers.get("host") or "").lower()
-        if not origin_host or not req_host or origin_host != req_host:
-            raise HTTPException(status_code=403, detail="跨源请求被拒绝")
-    except HTTPException:
-        raise
-    except Exception:  # noqa: BLE001
-        raise HTTPException(status_code=403, detail="跨源请求被拒绝")
-
-
 def get_optional_admin_session(request: Request) -> Optional[dict[str, Any]]:
     raw = request.cookies.get(ADMIN_COOKIE_NAME)
     if not raw:
@@ -297,7 +235,7 @@ def get_optional_admin_session(request: Request) -> Optional[dict[str, Any]]:
 
 
 async def require_admin(request: Request) -> dict[str, Any]:
-    """管理端会话依赖；写操作额外校验 CSRF 头与同源。"""
+    """管理端会话依赖；写操作额外校验 CSRF 头。"""
     sess = get_optional_admin_session(request)
     if not sess:
         raise HTTPException(
@@ -308,6 +246,5 @@ async def require_admin(request: Request) -> dict[str, Any]:
         csrf = request.headers.get("x-csrf-token") or ""
         if not csrf or not hmac.compare_digest(csrf, sess["csrf_token"]):
             raise HTTPException(status_code=403, detail="CSRF 校验失败，请刷新管理页面")
-        check_same_origin(request)
     request.state.admin = sess
     return sess

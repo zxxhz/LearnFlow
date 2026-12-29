@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { Modal, Button, Textarea, Input, Spinner, Badge, ModalCancelButton } from "../../components/ui";
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Modal, Button, Textarea, Input, Select, Spinner, ModalCancelButton } from "../../components/ui";
 import { api } from "../../lib/api";
 import type { Bank, ParsedTextQuestionItem } from "../../lib/types";
 
@@ -7,6 +8,7 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onSuccess: (bank: Bank) => void;
+  defaultBankCourseId?: string;
 }
 
 const SAMPLE_TEXT = `1. 下列关于虚拟内存的描述中，错误的是（ ）
@@ -36,13 +38,29 @@ const TYPE_NAME: Record<string, string> = {
   essay: "简答题",
 };
 
-export default function PasteImportModal({ open, onClose, onSuccess }: Props) {
+export default function PasteImportModal({
+  open,
+  onClose,
+  onSuccess,
+  defaultBankCourseId = "",
+}: Props) {
   const [rawText, setRawText] = useState("");
   const [bankTitle, setBankTitle] = useState("");
+  const [bankCourseId, setBankCourseId] = useState(defaultBankCourseId);
   const [isParsing, setIsParsing] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [questions, setQuestions] = useState<ParsedTextQuestionItem[] | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
+  const { data: bankCourses } = useQuery({
+    queryKey: ["bank-courses"],
+    queryFn: () => api.banks.listCourses(),
+    staleTime: 30_000,
+    enabled: open,
+  });
+
+  useEffect(() => {
+    if (open) setBankCourseId(defaultBankCourseId);
+  }, [open, defaultBankCourseId]);
 
   const handleParse = async () => {
     if (!rawText.trim()) {
@@ -70,7 +88,12 @@ export default function PasteImportModal({ open, onClose, onSuccess }: Props) {
     setErrorMsg("");
     setIsImporting(true);
     try {
-      const res = await api.banks.pasteImport(bankTitle.trim() || "剪贴板切题题库", questions);
+      const res = await api.banks.pasteImport(
+        bankTitle.trim() || "剪贴板切题题库",
+        questions,
+        undefined,
+        bankCourseId || undefined,
+      );
       onSuccess(res);
       handleReset();
     } catch (e) {
@@ -149,16 +172,36 @@ export default function PasteImportModal({ open, onClose, onSuccess }: Props) {
           <div className="space-y-4 animate-fadeIn">
             {/* 题库名称与概要统计 */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gray-50 dark:bg-gray-800/60 p-3 rounded-xl border border-gray-200 dark:border-gray-700">
-              <div className="flex-1">
-                <label className="text-xs font-semibold text-gray-700 dark:text-gray-300">
-                  题库名称
-                </label>
-                <Input
-                  value={bankTitle}
-                  onChange={(e) => setBankTitle(e.target.value)}
-                  className="mt-1 text-xs"
-                  placeholder="给切分好的题库起个名字"
-                />
+              <div className="flex-1 space-y-2">
+                <div>
+                  <label className="text-xs font-semibold text-gray-700 dark:text-gray-300">
+                    题库/章节名称
+                  </label>
+                  <Input
+                    value={bankTitle}
+                    onChange={(e) => setBankTitle(e.target.value)}
+                    className="mt-1 text-xs"
+                    placeholder="给切分好的题库起个名字"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-gray-700 dark:text-gray-300">
+                    归属题库课程（可选）
+                  </label>
+                  <Select
+                    value={bankCourseId}
+                    onChange={(e) => setBankCourseId(e.target.value)}
+                    className="mt-1 text-xs"
+                    aria-label="归属题库课程"
+                  >
+                    <option value="">不归入课程（独立题库）</option>
+                    {(bankCourses ?? []).map((c) => (
+                      <option key={c.id} value={c.id}>
+                        📚 {c.name}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
               </div>
               <div className="text-xs text-gray-500 dark:text-gray-400 shrink-0 self-end sm:self-center">
                 共识别出 <span className="font-bold text-brand-600">{questions.length}</span> 道试题

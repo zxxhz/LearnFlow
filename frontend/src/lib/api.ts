@@ -51,6 +51,8 @@ import type {
   BankAnalysis,
   BankAttemptResult,
   BankChapterOption,
+  BankCourse,
+  BankLinkedCourseOption,
   BankExplainSSEEvent,
   BankExportData,
   BankHeatmapOut,
@@ -288,34 +290,6 @@ export class ApiError extends Error {
   }
 }
 
-/** 解析 409 冲突响应中服务端携带的判冲突端记录，避免改查本地记录时掩盖云端冲突。 */
-export function getAttemptConflictInfo(
-  err: unknown,
-): { attempt: BankAttemptResult; source?: string } | null {
-  if (!(err instanceof ApiError) || err.status !== 409) return null;
-  const data = err.data;
-  if (!data || typeof data !== "object") return null;
-  const raw = (data as Record<string, unknown>).conflict;
-  if (!raw || typeof raw !== "object") return null;
-  const c = raw as Partial<BankAttemptResult>;
-  if (typeof c.attempt_id !== "string" || typeof c.passed !== "boolean") return null;
-  const source = (data as Record<string, unknown>).conflict_source;
-  return {
-    attempt: {
-      attempt_id: c.attempt_id,
-      passed: c.passed,
-      is_doubtful: !!c.is_doubtful,
-      user_answer: typeof c.user_answer === "string" ? c.user_answer : undefined,
-      answer: typeof c.answer === "string" ? c.answer : "",
-      correct_answer: typeof c.correct_answer === "string" ? c.correct_answer : "",
-      answer_raw: typeof c.answer_raw === "string" ? c.answer_raw : "",
-      explanation: typeof c.explanation === "string" ? c.explanation : "",
-      ai_explanation: typeof c.ai_explanation === "string" ? c.ai_explanation : undefined,
-    },
-    source: typeof source === "string" ? source : undefined,
-  };
-}
-
 function isHttpStatus(err: unknown, code: number): boolean {
   if (err instanceof ApiError) return err.status === code;
   return err instanceof Error && err.message.includes(String(code));
@@ -355,19 +329,7 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
     throw new ApiError(detail, res.status, payload);
   }
   if (res.status === 204) return undefined as T;
-  const data = (await res.json()) as T;
-  // 兜底：某些中间层（如云端隧道旧版本）会把本地 4xx 错误体以 HTTP 200 包裹返回，
-  // 形如 { detail: "..." }。若不当抛错，错误体会被当业务数据渲染直接崩溃。
-  if (
-    data &&
-    typeof data === "object" &&
-    !Array.isArray(data) &&
-    Object.keys(data as Record<string, unknown>).length === 1 &&
-    typeof (data as Record<string, unknown>).detail === "string"
-  ) {
-    throw new Error((data as Record<string, unknown>).detail as string);
-  }
-  return data;
+  return (await res.json()) as T;
 }
 
 function jsonBody(body: unknown): RequestInit {
@@ -417,11 +379,7 @@ export async function triggerRelaySync(): Promise<RelaySyncResult> {
 }
 
 export async function pullRelayData(): Promise<RelaySyncResult> {
-  try {
-    return await request<RelaySyncResult>("/relay/sync/pull", { method: "POST" });
-  } catch (err: any) {
-    throw err;
-  }
+  return request<RelaySyncResult>("/relay/sync/pull", { method: "POST" });
 }
 
 export async function pushRelayData(): Promise<RelaySyncResult> {
@@ -447,48 +405,14 @@ export async function syncBothRelayData(): Promise<RelaySyncResult> {
 }
 
 export async function getRelayAiMode(): Promise<RelayAiModeResult> {
-  try {
-    return await request<RelayAiModeResult>("/relay/ai-mode");
-  } catch (err: unknown) {
-    if (isHttpStatus(err, 404)) {
-      const cfg = await getRelayConfig();
-      return {
-        ok: true,
-        ai_mode: cfg.ai_mode ?? "auto",
-        effective_ai_mode: cfg.effective_ai_mode,
-        ai_available: cfg.ai_available,
-        ai_unavailable_reason: cfg.ai_unavailable_reason,
-      };
-    }
-    throw err;
-  }
+  return request<RelayAiModeResult>("/relay/ai-mode");
 }
 
 export async function setRelayAiMode(mode: RelayAiMode): Promise<RelayAiModeResult> {
-  try {
-    return await request<RelayAiModeResult>("/relay/ai-mode", {
-      method: "POST",
-      ...jsonBody({ ai_mode: mode }),
-    });
-  } catch (err: unknown) {
-    if (isHttpStatus(err, 405)) {
-      return await request<RelayAiModeResult>("/relay/ai-mode", {
-        method: "PUT",
-        ...jsonBody({ ai_mode: mode }),
-      });
-    }
-    if (isHttpStatus(err, 404)) {
-      const updated = await updateRelayConfig({ ai_mode: mode });
-      return {
-        ok: true,
-        ai_mode: updated.ai_mode ?? mode,
-        effective_ai_mode: updated.effective_ai_mode,
-        ai_available: updated.ai_available,
-        ai_unavailable_reason: updated.ai_unavailable_reason,
-      };
-    }
-    throw err;
-  }
+  return request<RelayAiModeResult>("/relay/ai-mode", {
+    method: "POST",
+    ...jsonBody({ ai_mode: mode }),
+  });
 }
 
 export async function getRelayStatus(): Promise<RelayStatus> {
@@ -506,13 +430,7 @@ export async function triggerServerUpdate(): Promise<ServerUpdateTriggerResult> 
 }
 
 export async function getServerLLMConfig(): Promise<ServerLLMConfig> {
-  try {
-    const res = await request<any>("/relay/server-llm");
-    if (res && res.ok !== false) return res;
-  } catch {
-    /* fallback to direct /relay/ai-mode */
-  }
-  return request<ServerLLMConfig>("/relay/ai-mode");
+  return request<ServerLLMConfig>("/relay/server-llm");
 }
 
 export async function updateServerLLMConfig(data: {
@@ -521,17 +439,10 @@ export async function updateServerLLMConfig(data: {
   server_llm_api_key?: string;
   server_llm_model?: string;
 }): Promise<any> {
-  try {
-    return await request<any>("/relay/server-llm", {
-      method: "POST",
-      ...jsonBody(data),
-    });
-  } catch {
-    return await request<any>("/relay/ai-mode", {
-      method: "POST",
-      ...jsonBody(data),
-    });
-  }
+  return request<any>("/relay/server-llm", {
+    method: "POST",
+    ...jsonBody(data),
+  });
 }
 
 export async function testServerLLMConnection(data: {
@@ -539,17 +450,10 @@ export async function testServerLLMConnection(data: {
   server_llm_api_key?: string;
   server_llm_model?: string;
 }): Promise<ServerLLMTestResult> {
-  try {
-    return await request<ServerLLMTestResult>("/relay/server-llm/test", {
-      method: "POST",
-      ...jsonBody(data),
-    });
-  } catch {
-    return await request<ServerLLMTestResult>("/relay/ai-mode/test", {
-      method: "POST",
-      ...jsonBody(data),
-    });
-  }
+  return request<ServerLLMTestResult>("/relay/server-llm/test", {
+    method: "POST",
+    ...jsonBody(data),
+  });
 }
 
 export const api = {
@@ -792,29 +696,106 @@ export const api = {
       fd.append("file", file);
       return request<BankAnalysis>("/banks/import/analyze", { method: "POST", body: fd });
     },
-    import: (file: File, name?: string, documentId?: string) => {
+    import: (file: File, name?: string, documentId?: string, bankCourseId?: string) => {
       const fd = new FormData();
       fd.append("file", file);
       if (name) fd.append("name", name);
       if (documentId) fd.append("document_id", documentId);
+      if (bankCourseId) fd.append("bank_course_id", bankCourseId);
       return request<Bank>("/banks/import", { method: "POST", body: fd });
     },
-    importBundles: (file: File, documentId?: string) => {
+    importBundles: (
+      file: File,
+      documentId?: string,
+      bankCourseId?: string,
+      newCourseName?: string,
+    ) => {
       const fd = new FormData();
       fd.append("file", file);
       if (documentId) fd.append("document_id", documentId);
-      return request<{ ok: boolean; banks: Bank[]; skipped_total: number }>("/banks/import-bundles", {
-        method: "POST",
-        body: fd,
-      });
+      if (bankCourseId) fd.append("bank_course_id", bankCourseId);
+      if (newCourseName) fd.append("new_course_name", newCourseName);
+      return request<{ ok: boolean; banks: Bank[]; skipped_total: number; bank_course_id?: string }>(
+        "/banks/import-bundles",
+        {
+          method: "POST",
+          body: fd,
+        },
+      );
     },
+    courseOptions: () => request<BankLinkedCourseOption[]>("/banks/course-options"),
+    listCourses: (linkedCourseId?: string) =>
+      request<BankCourse[]>(
+        linkedCourseId !== undefined
+          ? `/banks/courses?linked_course_id=${encodeURIComponent(linkedCourseId)}`
+          : "/banks/courses",
+      ),
+    getCourse: (courseId: string) =>
+      request<BankCourse>(`/banks/courses/${encodeURIComponent(courseId)}`),
+    createCourse: (body: { name: string; description?: string; linked_course_id?: string }) =>
+      request<BankCourse>("/banks/courses", {
+        method: "POST",
+        ...jsonBody(body),
+      }),
+    updateCourse: (
+      courseId: string,
+      body: { name?: string; description?: string; linked_course_id?: string },
+    ) =>
+      request<BankCourse>(`/banks/courses/${encodeURIComponent(courseId)}`, {
+        method: "PATCH",
+        ...jsonBody(body),
+      }),
+    deleteCourse: (courseId: string, deleteBanks = false) =>
+      request<{ ok: boolean }>(
+        `/banks/courses/${encodeURIComponent(courseId)}?delete_banks=${deleteBanks ? "true" : "false"}`,
+        { method: "DELETE" },
+      ),
+    reorderCourse: (courseId: string, bankIds: string[]) =>
+      request<BankCourse>(`/banks/courses/${encodeURIComponent(courseId)}/reorder`, {
+        method: "PUT",
+        ...jsonBody({ bank_ids: bankIds }),
+      }),
+    courseStats: (courseId: string) =>
+      request<BankStats>(`/banks/courses/${encodeURIComponent(courseId)}/stats`),
+    courseRound: (
+      courseId: string,
+      mode: BankRoundMode,
+      size: number,
+      bankIds?: string[],
+    ) =>
+      request<BankRound>(`/banks/courses/${encodeURIComponent(courseId)}/round`, {
+        method: "POST",
+        ...jsonBody({ mode, size, ...(bankIds && bankIds.length > 0 ? { bank_ids: bankIds } : {}) }),
+      }),
+    courseWrong: (courseId: string, group?: BankWrongGroup) =>
+      request<BankWrongQuestion[]>(
+        `/banks/courses/${encodeURIComponent(courseId)}/wrong${group ? `?group=${encodeURIComponent(group)}` : ""}`,
+      ),
+    courseQuestionImages: (courseId: string, questionIds: string[]) =>
+      request<{ images: Record<string, string[]> }>(
+        `/banks/courses/${encodeURIComponent(courseId)}/question-images`,
+        {
+          method: "POST",
+          ...jsonBody({ question_ids: questionIds }),
+        },
+      ),
     chapterOptions: () => request<BankChapterOption[]>("/banks/chapter-options"),
     pasteParse: (text: string) =>
       request<PasteParseResponse>("/banks/paste-parse", { method: "POST", ...jsonBody({ text }) }),
-    pasteImport: (name: string, questions: ParsedTextQuestionItem[], documentId?: string) =>
+    pasteImport: (
+      name: string,
+      questions: ParsedTextQuestionItem[],
+      documentId?: string,
+      bankCourseId?: string,
+    ) =>
       request<Bank>("/banks/paste-import", {
         method: "POST",
-        ...jsonBody({ name, questions, ...(documentId ? { document_id: documentId } : {}) }),
+        ...jsonBody({
+          name,
+          questions,
+          ...(documentId ? { document_id: documentId } : {}),
+          ...(bankCourseId ? { bank_course_id: bankCourseId } : {}),
+        }),
       }),
     addQuestions: (bankId: string, questions: ParsedTextQuestionItem[]) =>
       request<{ ok: boolean; added: number; question_count: number }>(
@@ -851,8 +832,13 @@ export const api = {
         body: fd,
       });
     },
-    list: (documentId?: string) =>
-      request<Bank[]>(documentId ? `/banks?document_id=${encodeURIComponent(documentId)}` : "/banks"),
+    list: (documentId?: string, bankCourseId?: string) => {
+      const sp = new URLSearchParams();
+      if (documentId) sp.set("document_id", documentId);
+      if (bankCourseId !== undefined) sp.set("bank_course_id", bankCourseId);
+      const qs = sp.toString();
+      return request<Bank[]>(qs ? `/banks?${qs}` : "/banks");
+    },
     stats: (id: string) => request<BankStats>(`/banks/${id}/stats`),
     questionImages: (id: string, questionIds: string[]) =>
       request<{ images: Record<string, string[]> }>(`/banks/${encodeURIComponent(id)}/question-images`, {
@@ -935,7 +921,16 @@ export const api = {
         method: "PATCH",
         ...jsonBody({ name }),
       }),
-    update: (id: string, body: { name?: string; ai_prompt?: string; document_id?: string }) =>
+    update: (
+      id: string,
+      body: {
+        name?: string;
+        ai_prompt?: string;
+        document_id?: string;
+        bank_course_id?: string;
+        chapter_order?: number;
+      },
+    ) =>
       request<Bank>(`/banks/${id}`, {
         method: "PATCH",
         ...jsonBody(body),

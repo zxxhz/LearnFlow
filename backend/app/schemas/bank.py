@@ -48,6 +48,7 @@ class BankBundlesImportOut(BaseModel):
     ok: bool = True
     banks: list["BankOut"] = []
     skipped_total: int = 0
+    bank_course_id: str = ""
 
 
 class BankQuestionOut(BaseModel):
@@ -73,6 +74,9 @@ class BankQuestionOut(BaseModel):
     explanation: str = ""
     # 最近一次未撤回作答内容（错题/分组面板展示主观题原始作答与重新自评用）
     last_answer: str = ""
+    # 所属章节题库（跨章节抽轮/错题展示用）
+    bank_id: str = ""
+    bank_name: str = ""
 
 
 class BankWrongQuestionOut(BankQuestionOut):
@@ -173,7 +177,11 @@ class BankQuestionUpdateOut(BaseModel):
 class BankUpdateIn(BaseModel):
     name: str | None = None
     ai_prompt: str | None = None
-    # 挂靠章节：传空串解除挂靠；传章节 document_id 绑定（None 表示不修改）
+    # 所属题库课程：空串移出为独立题库；None 表示不修改
+    bank_course_id: str | None = None
+    # 课内章节顺序（>=0）；None 表示不修改
+    chapter_order: int | None = Field(default=None, ge=0)
+    # 历史兼容字段（旧版挂靠章节）：传空串解除挂靠；None 表示不修改
     document_id: str | None = None
     # 题量修正（同步合并时题库题数与实际行数对齐用；None 不修改）
     question_count: int | None = Field(default=None, ge=0)
@@ -188,9 +196,9 @@ class BankUpdateIn(BaseModel):
             raise ValueError("题库名称不能为空")
         return v[:200]
 
-    @field_validator("document_id")
+    @field_validator("bank_course_id", "document_id")
     @classmethod
-    def _clean_document_id(cls, v):
+    def _clean_id(cls, v):
         if v is None:
             return None
         return v.strip()[:32]
@@ -217,6 +225,7 @@ class PasteParseResponse(BaseModel):
 class PasteImportRequest(BaseModel):
     name: str
     questions: list[ParsedTextQuestionItem]
+    bank_course_id: str | None = None
     document_id: str | None = None
 
 
@@ -251,12 +260,94 @@ class BankOut(BaseModel):
     ai_prompt: str = ""
     created_at: str
     stats: BankStatsOut
-    # 挂靠章节（空串 = 独立题库）；document_title/course_title 为展示用联表信息
+    # 所属题库课程（空串 = 独立题库）
+    bank_course_id: str = ""
+    bank_course_name: str = ""
+    chapter_order: int = 0
+    # 历史兼容字段（旧版章节刷题挂靠）
     document_id: str = ""
     document_title: str = ""
     course_title: str = ""
-    # 挂靠章节的课程/文档状态提示；仅用于展示
     chapter_label: str = ""
+
+
+class BankLinkedCourseOptionOut(BaseModel):
+    """题库课程可选关联的学习课程。"""
+
+    course_id: str
+    course_title: str
+    status: str = ""
+
+
+class BankCourseCreateIn(BaseModel):
+    name: str
+    description: str = ""
+    linked_course_id: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        s = (v or "").strip()
+        if not s:
+            raise ValueError("题库课程名称不能为空")
+        return s[:200]
+
+    @field_validator("description")
+    @classmethod
+    def _clean_desc(cls, v: str) -> str:
+        return (v or "").strip()[:1000]
+
+    @field_validator("linked_course_id")
+    @classmethod
+    def _clean_linked(cls, v: str) -> str:
+        return (v or "").strip()[:32]
+
+
+class BankCourseUpdateIn(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    linked_course_id: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not s:
+            raise ValueError("题库课程名称不能为空")
+        return s[:200]
+
+    @field_validator("description")
+    @classmethod
+    def _clean_desc(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip()[:1000]
+
+    @field_validator("linked_course_id")
+    @classmethod
+    def _clean_linked(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip()[:32]
+
+
+class BankCourseReorderIn(BaseModel):
+    bank_ids: list[str] = Field(default_factory=list)
+
+
+class BankCourseOut(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    linked_course_id: str = ""
+    linked_course_title: str = ""
+    chapter_count: int = 0
+    created_at: str
+    updated_at: str = ""
+    stats: BankStatsOut
+    chapters: list[BankOut] = Field(default_factory=list)
 
 
 class BankChapterOptionOut(BaseModel):
@@ -359,6 +450,12 @@ class BankRoundRequest(BaseModel):
         if self.size > limit:
             raise ValueError(f"size 上限为 {limit}（当前模式：{self.mode}）")
         return self
+
+
+class BankCourseRoundRequest(BankRoundRequest):
+    """跨章节抽轮请求：bank_ids 为空/None 时取课程全部章节。"""
+
+    bank_ids: list[str] | None = None
 
 
 class BankRoundOut(BaseModel):

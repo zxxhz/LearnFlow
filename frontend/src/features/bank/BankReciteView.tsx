@@ -93,6 +93,7 @@ export default function BankReciteView({
             >
               {TYPE_LABEL[current.qtype] ?? current.qtype}
             </Badge>
+            {current.bank_name && <Badge color="blue">📑 {current.bank_name}</Badge>}
             {current.difficulty && <span>难度：{current.difficulty}</span>}
             <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
               <BankMarkButtons question={current} onUpdated={handleMarked} />

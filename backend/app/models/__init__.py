@@ -1,6 +1,6 @@
 from app.models.base import Base
 from app.models.annotation import Annotation
-from app.models.bank import BankAttempt, BankQuestion, QuestionBank, SyncTombstone
+from app.models.bank import BankAttempt, BankCourse, BankQuestion, QuestionBank, SyncTombstone
 from app.models.conversation import Conversation, Message
 from app.models.course import Course
 from app.models.document import Document, Section
@@ -22,6 +22,7 @@ __all__ = [
     "Base",
     "Annotation",
     "BankAttempt",
+    "BankCourse",
     "BankQuestion",
     "QuestionBank",
     "SyncTombstone",

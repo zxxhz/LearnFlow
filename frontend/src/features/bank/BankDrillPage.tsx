@@ -21,7 +21,7 @@ import BankExamView from "./BankExamView";
 import BankAiFillModal from "./BankAiFillModal";
 import BankPrintView from "./BankPrintView";
 import BankQuestionImages from "./BankQuestionImages";
-import { ChapterSelect } from "./BankListPage";
+import { BankCourseSelect } from "./BankListPage";
 import {
   clearExamDraft,
   loadExamDraft,
@@ -29,7 +29,6 @@ import {
 } from "./bankExamDraft";
 import {
   clockText,
-  getAttemptConflictInfo,
   getExamMinutes,
   getExamSize,
   getShuffleEnabled,
@@ -147,18 +146,26 @@ export default function BankDrillPage() {
     queryFn: () => api.banks.list(),
   });
   const bank = banks?.find((b) => b.id === bankId);
-  const { data: chapterOptions } = useQuery({
-    queryKey: ["bank-chapter-options"],
-    queryFn: api.banks.chapterOptions,
+  const { data: bankCourses } = useQuery({
+    queryKey: ["bank-courses"],
+    queryFn: () => api.banks.listCourses(),
     staleTime: 30_000,
   });
   const [bindOpen, setBindOpen] = useState(false);
-  const bindChapter = useMutation({
-    mutationFn: (documentId: string) => api.banks.update(bankId!, { document_id: documentId }),
+  const moveCourse = useMutation({
+    mutationFn: (bankCourseId: string) =>
+      api.banks.update(bankId!, { bank_course_id: bankCourseId }),
     onSuccess: (updated) => {
       setBindOpen(false);
       qc.invalidateQueries({ queryKey: ["banks"] });
-      setToastMsg(updated.document_id ? "已挂靠到章节" : "已解除章节挂靠");
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+      if (bank?.bank_course_id) qc.invalidateQueries({ queryKey: ["bank-course", bank.bank_course_id] });
+      if (updated.bank_course_id) qc.invalidateQueries({ queryKey: ["bank-course", updated.bank_course_id] });
+      setToastMsg(
+        updated.bank_course_id
+          ? `已移入「${updated.bank_course_name || "题库课程"}」`
+          : "已移出为独立题库",
+      );
     },
     onError: (e) => setToastMsg(`❌ ${(e as Error).message}`),
   });
@@ -844,9 +851,22 @@ export default function BankDrillPage() {
   return (
     <div className="mx-auto max-w-5xl p-8">
       <div className="flex items-center justify-between">
-        <Link to="/bank" className="text-xs text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300">
-          ← 题库列表
-        </Link>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs text-gray-400 dark:text-gray-500">
+          <Link to="/bank" className="hover:text-gray-600 dark:hover:text-gray-300">
+            ← 题库列表
+          </Link>
+          {bank.bank_course_id && (
+            <>
+              <span>/</span>
+              <Link
+                to={`/bank/course/${bank.bank_course_id}`}
+                className="font-medium text-brand-600 hover:underline dark:text-brand-400"
+              >
+                📚 {bank.bank_course_name || "所属课程"}
+              </Link>
+            </>
+          )}
+        </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -889,15 +909,17 @@ export default function BankDrillPage() {
       <h1 className="mt-1 text-2xl font-bold text-gray-900 dark:text-gray-100">🎯 {bank.name}</h1>
       <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
         <span>来源：{bank.source_file}</span>
-        {bank.document_id ? (
+        {bank.bank_course_id ? (
           <span className="inline-flex items-center gap-1 rounded-full border border-brand-200 bg-brand-50 px-2 py-0.5 text-brand-700 dark:border-brand-800 dark:bg-brand-950/40 dark:text-brand-300">
-            📖 {bank.course_title} / {bank.chapter_label || bank.document_title}
+            <Link to={`/bank/course/${bank.bank_course_id}`} className="hover:underline">
+              📚 {bank.bank_course_name || "所属课程"}
+            </Link>
             <button
               type="button"
               onClick={() => setBindOpen(true)}
               className="ml-1 text-[11px] underline hover:text-brand-500"
             >
-              更换
+              移动
             </button>
           </span>
         ) : (
@@ -906,7 +928,7 @@ export default function BankDrillPage() {
             onClick={() => setBindOpen(true)}
             className="inline-flex items-center gap-1 rounded-full border border-gray-200 bg-white px-2 py-0.5 text-gray-500 hover:border-brand-400 hover:text-brand-600 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-400"
           >
-            📖 未挂靠章节 · 点击挂靠
+            📚 独立题库 · 点击归入课程
           </button>
         )}
       </p>
@@ -1410,17 +1432,17 @@ export default function BankDrillPage() {
       <Modal
         open={bindOpen}
         onClose={() => setBindOpen(false)}
-        title={`📖 挂靠章节 · ${bank.name}`}
+        title={`📚 归属题库课程 · ${bank.name}`}
         width="max-w-md"
       >
         <p className="mb-3 text-xs text-gray-500 dark:text-gray-400">
-          挂靠后，该题库会在对应课程的章节详情与阅读页出现「章节刷题」入口；选择「不挂靠」则恢复为独立题库。
+          归入题库课程后，本章节会参与该课程的汇总统计与跨章节全课刷题/模考；选择「不归入课程」则恢复为独立题库。
         </p>
-        <ChapterSelect
-          options={chapterOptions ?? []}
-          value={bank.document_id ?? ""}
-          disabled={bindChapter.isPending}
-          onChange={(docId) => bindChapter.mutate(docId)}
+        <BankCourseSelect
+          courses={bankCourses ?? []}
+          value={bank.bank_course_id ?? ""}
+          disabled={moveCourse.isPending}
+          onChange={(cid) => moveCourse.mutate(cid)}
         />
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="secondary" onClick={() => setBindOpen(false)}>
@@ -1588,9 +1610,7 @@ function WrongQuestionItem({
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         try {
-          const conflictInfo = getAttemptConflictInfo(e);
-          const persisted =
-            conflictInfo?.attempt ?? (await api.banks.getAttempt(attemptId, curQuestion.id));
+          const persisted = await api.banks.getAttempt(attemptId, curQuestion.id);
           if (persisted.passed === selfPassed) {
             clearAttemptId(regradeAttemptIdsRef.current, curQuestion.id);
             onRegraded?.(curQuestion.id, persisted);

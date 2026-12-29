@@ -21,7 +21,6 @@ import {
   TYPE_LABEL,
   answerLetters,
   correctAnswerLabel,
-  getAttemptConflictInfo,
   orderedOptions,
 } from "./bankUtils";
 
@@ -83,12 +82,14 @@ const GROUPS: {
 
 export default function BankWrongPanel({
   bank,
+  courseId,
   shuffle,
   onStartWrong,
   onStartTodayWrong,
   wrongBusy,
 }: {
   bank: Bank;
+  courseId?: string;
   shuffle: boolean;
   onStartWrong: () => void;
   onStartTodayWrong?: () => void;
@@ -99,8 +100,13 @@ export default function BankWrongPanel({
   const activeMeta = GROUPS.find((g) => g.key === group) ?? GROUPS[0];
 
   const wrongQuery = useQuery({
-    queryKey: ["bank-wrong", bank.id, group],
-    queryFn: () => api.banks.wrong(bank.id, group),
+    queryKey: courseId
+      ? ["bank-course-wrong", courseId, group]
+      : ["bank-wrong", bank.id, group],
+    queryFn: () =>
+      courseId
+        ? api.banks.courseWrong(courseId, group)
+        : api.banks.wrong(bank.id, group),
     staleTime: 10_000,
   });
 
@@ -113,11 +119,12 @@ export default function BankWrongPanel({
   const targets = targetsQuery.data ?? [];
   const targetMap = new Map<string, KnowledgePointTarget>(targets.map((t) => [t.id, t]));
 
-  // 本题库按已关联知识点聚合的薄弱报告
+  // 本题库按已关联知识点聚合的薄弱报告（仅单章节题库模式展示）
   const reportQuery = useQuery({
     queryKey: ["bank-knowledge-report", bank.id],
     queryFn: () => api.banks.knowledgeReport(bank.id),
     staleTime: 10_000,
+    enabled: !courseId,
   });
   const reportItems = reportQuery.data?.items ?? [];
 
@@ -141,9 +148,15 @@ export default function BankWrongPanel({
   });
 
   function handleKnowledgeChanged() {
-    qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+    if (courseId) {
+      qc.invalidateQueries({ queryKey: ["bank-course-wrong", courseId] });
+      qc.invalidateQueries({ queryKey: ["bank-course", courseId] });
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+    } else {
+      qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+      qc.invalidateQueries({ queryKey: ["bank-knowledge-report", bank.id] });
+    }
     qc.invalidateQueries({ queryKey: ["banks"] });
-    qc.invalidateQueries({ queryKey: ["bank-knowledge-report", bank.id] });
     qc.invalidateQueries({ queryKey: ["dashboard"] });
   }
 
@@ -178,7 +191,13 @@ export default function BankWrongPanel({
 
   function handleMarked() {
     qc.invalidateQueries({ queryKey: ["banks"] });
-    qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+    if (courseId) {
+      qc.invalidateQueries({ queryKey: ["bank-course-wrong", courseId] });
+      qc.invalidateQueries({ queryKey: ["bank-course", courseId] });
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+    } else {
+      qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+    }
   }
 
   const items = wrongQuery.data ?? [];
@@ -209,21 +228,23 @@ export default function BankWrongPanel({
             ))}
           </Select>
           {saveThreshold.isPending && <Spinner className="h-3 w-3" />}
-          <Button
-            variant="secondary"
-            className="!py-1 text-xs"
-            disabled={aiLink.isPending}
-            onClick={() => aiLink.mutate()}
-            title="AI 自动为尚未关联知识点的错题匹配知识点（每次最多 20 题）"
-          >
-            {aiLink.isPending ? (
-              <>
-                <Spinner className="h-3 w-3" /> AI 关联中…
-              </>
-            ) : (
-              "✨ AI 关联知识点"
-            )}
-          </Button>
+          {!courseId && (
+            <Button
+              variant="secondary"
+              className="!py-1 text-xs"
+              disabled={aiLink.isPending}
+              onClick={() => aiLink.mutate()}
+              title="AI 自动为尚未关联知识点的错题匹配知识点（每次最多 20 题）"
+            >
+              {aiLink.isPending ? (
+                <>
+                  <Spinner className="h-3 w-3" /> AI 关联中…
+                </>
+              ) : (
+                "✨ AI 关联知识点"
+              )}
+            </Button>
+          )}
         </div>
       </div>
 
@@ -314,66 +335,68 @@ export default function BankWrongPanel({
         </div>
       )}
 
-      {/* 本题库薄弱知识点小报告：按已关联错题的知识点聚合 */}
-      <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50/60 p-3 dark:border-gray-700 dark:bg-gray-800/30">
-        <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold text-gray-800 dark:text-gray-200">
-            📊 本题库薄弱知识点
-          </h3>
-          {reportQuery.isFetching && !reportQuery.isLoading && (
-            <Spinner className="h-3 w-3" />
+      {/* 本题库薄弱知识点小报告：按已关联错题的知识点聚合（单章节模式展示） */}
+      {!courseId && (
+        <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50/60 p-3 dark:border-gray-700 dark:bg-gray-800/30">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-gray-800 dark:text-gray-200">
+              📊 本题库薄弱知识点
+            </h3>
+            {reportQuery.isFetching && !reportQuery.isLoading && (
+              <Spinner className="h-3 w-3" />
+            )}
+          </div>
+          {reportQuery.isLoading ? (
+            <div className="flex justify-center py-3">
+              <Spinner className="h-4 w-4" />
+            </div>
+          ) : reportQuery.error ? (
+            <ErrorText>{(reportQuery.error as Error).message}</ErrorText>
+          ) : reportItems.length === 0 ? (
+            <p className="mt-1.5 text-[11px] text-gray-500 dark:text-gray-400">
+              把错题关联到知识点后，这里会按题库错题生成薄弱点报告
+            </p>
+          ) : (
+            <div className="mt-2 space-y-2">
+              {reportItems.map((it) => {
+                const pct = Math.max(0, Math.min(100, it.accuracy));
+                return (
+                  <div
+                    key={it.knowledge_point_id}
+                    className="rounded-lg border border-gray-200 bg-white px-2.5 py-2 text-xs dark:border-gray-700 dark:bg-gray-900"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="truncate font-medium text-gray-800 dark:text-gray-200">
+                        {it.title}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-gray-500 dark:text-gray-400">
+                        错题 {it.wrong} / 已答 {it.answered}（共关联 {it.total_questions} 题）
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
+                        <div
+                          className={`h-full rounded-full ${
+                            it.accuracy >= 80
+                              ? "bg-green-500"
+                              : it.accuracy >= 60
+                                ? "bg-amber-500"
+                                : "bg-red-500"
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <span className="w-16 shrink-0 text-right text-[11px] text-gray-500 dark:text-gray-400">
+                        正确率 {it.accuracy}%
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
-        {reportQuery.isLoading ? (
-          <div className="flex justify-center py-3">
-            <Spinner className="h-4 w-4" />
-          </div>
-        ) : reportQuery.error ? (
-          <ErrorText>{(reportQuery.error as Error).message}</ErrorText>
-        ) : reportItems.length === 0 ? (
-          <p className="mt-1.5 text-[11px] text-gray-500 dark:text-gray-400">
-            把错题关联到知识点后，这里会按题库错题生成薄弱点报告
-          </p>
-        ) : (
-          <div className="mt-2 space-y-2">
-            {reportItems.map((it) => {
-              const pct = Math.max(0, Math.min(100, it.accuracy));
-              return (
-                <div
-                  key={it.knowledge_point_id}
-                  className="rounded-lg border border-gray-200 bg-white px-2.5 py-2 text-xs dark:border-gray-700 dark:bg-gray-900"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="truncate font-medium text-gray-800 dark:text-gray-200">
-                      {it.title}
-                    </span>
-                    <span className="shrink-0 text-[11px] text-gray-500 dark:text-gray-400">
-                      错题 {it.wrong} / 已答 {it.answered}（共关联 {it.total_questions} 题）
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex items-center gap-2">
-                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
-                      <div
-                        className={`h-full rounded-full ${
-                          it.accuracy >= 80
-                            ? "bg-green-500"
-                            : it.accuracy >= 60
-                              ? "bg-amber-500"
-                              : "bg-red-500"
-                        }`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                    <span className="w-16 shrink-0 text-right text-[11px] text-gray-500 dark:text-gray-400">
-                      正确率 {it.accuracy}%
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      )}
 
       <div className="mt-3 space-y-2.5">
         {wrongQuery.isLoading ? (
@@ -467,9 +490,7 @@ function WrongGroupItem({
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         try {
-          const conflictInfo = getAttemptConflictInfo(e);
-          const persisted =
-            conflictInfo?.attempt ?? (await api.banks.getAttempt(attemptId, q.id));
+          const persisted = await api.banks.getAttempt(attemptId, q.id);
           if (persisted.passed === selfPassed) {
             clearAttemptId(regradeAttemptIdsRef.current, q.id);
             onKnowledgeChanged();
@@ -496,6 +517,7 @@ function WrongGroupItem({
         <Badge color={q.qtype === "multi" ? "amber" : q.qtype === "judge" ? "blue" : "gray"}>
           {TYPE_LABEL[q.qtype] ?? q.qtype}
         </Badge>
+        {q.bank_name && <Badge color="blue">📑 {q.bank_name}</Badge>}
         {q.difficulty && <span>难度：{q.difficulty}</span>}
         {q.mastered && <Badge color="green">已掌握</Badge>}
         {q.is_key && <Badge color="purple">重点</Badge>}

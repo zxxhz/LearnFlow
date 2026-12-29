@@ -10,6 +10,7 @@
    - AI 与大模型请求：接入 dispatch_ai_request 统一调度（支持 cloud 云端直出、local 本地隧道与 auto 平滑降级）；
    - 普通非 AI 请求：本地在线时反向代理，本地离线时友好提示。
 """
+import base64
 import contextlib
 import html
 import json
@@ -25,7 +26,7 @@ from typing import Any, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from server.admin_api import router as admin_router
@@ -260,6 +261,16 @@ async def auth_verify(request: Request):
     return resp
 
 
+@app.post("/auth/logout")
+async def auth_logout(request: Request):
+    """清除浏览器端 HttpOnly 访问密钥 Cookie（供 /app 切换密钥/退出使用）。"""
+    resp = JSONResponse({"ok": True})
+    secure = is_https_request(request)
+    resp.delete_cookie("lf_server_token", path="/", samesite="lax", httponly=True, secure=secure)
+    resp.delete_cookie("lf_token", path="/", samesite="lax", httponly=True, secure=secure)
+    return resp
+
+
 # ----------------------------------------------------
 # 3. 智能路由：数据优先从云端 SQLite 查询
 # ----------------------------------------------------
@@ -303,6 +314,15 @@ async def get_document_content(doc_id: str):
     """
     doc = await relay_db.get_document(doc_id)
     if doc and doc.get("content"):
+        blocks: list[Any] = []
+        raw_json = doc.get("raw_json")
+        if raw_json:
+            try:
+                parsed_raw = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                if isinstance(parsed_raw, dict) and isinstance(parsed_raw.get("blocks"), list):
+                    blocks = parsed_raw["blocks"]
+            except Exception:
+                blocks = []
         return {
             "document": {
                 "id": doc["id"],
@@ -316,7 +336,7 @@ async def get_document_content(doc_id: str):
                 "updated_at": doc.get("updated_at", ""),
             },
             "markdown": doc["content"],
-            "blocks": [],  # 云端未存逐段索引，阅读器按整篇 markdown 渲染
+            "blocks": blocks,
         }
     if tunnel_manager.is_worker_online():
         try:
@@ -327,20 +347,417 @@ async def get_document_content(doc_id: str):
     raise HTTPException(status_code=404, detail="章节文档内容不存在")
 
 
-@app.get("/api/banks")
-async def get_banks_list(request: Request):
-    """获取题库列表；?document_id= 过滤挂靠该章节的题库（与桌面端同口径）。"""
-    document_id = request.query_params.get("document_id")
-    banks = await relay_db.list_banks(document_id)
-    if banks:
-        return banks
+@app.get("/api/documents/{doc_id}/annotations")
+async def get_document_annotations(doc_id: str):
     if tunnel_manager.is_worker_online():
         try:
-            status_code, _, body = await tunnel_manager.dispatch_full("GET", "/api/banks")
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/documents/{doc_id}/annotations"
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return await relay_db.list_annotations_for_doc(doc_id)
+
+
+@app.get("/api/documents/{doc_id}/knowledge-points")
+async def get_document_knowledge_points(doc_id: str):
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/documents/{doc_id}/knowledge-points"
+            )
             return Response(content=body, status_code=status_code, media_type="application/json")
         except Exception:
             pass
     return []
+
+
+@app.get("/api/documents/{doc_id}/exercises")
+async def get_document_exercises(doc_id: str):
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/documents/{doc_id}/exercises"
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return []
+
+
+@app.get("/api/documents/{doc_id}/executions")
+async def get_document_executions(doc_id: str):
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/documents/{doc_id}/executions"
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return []
+
+
+@app.get("/api/exercises/wrongbook")
+async def get_exercises_wrongbook():
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/exercises/wrongbook"
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return []
+
+
+@app.get("/api/search")
+async def search_content(request: Request):
+    q = (request.query_params.get("q") or "").strip()
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/search", query_params={"q": q} if q else None
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return {"results": await relay_db.search_documents(q)}
+
+
+@app.get("/api/dashboard/summary")
+async def get_dashboard_summary():
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/dashboard/summary"
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return await relay_db.get_dashboard_summary()
+
+
+@app.get("/api/dashboard/bank-heatmap")
+async def get_dashboard_bank_heatmap(weeks: int = 32):
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/dashboard/bank-heatmap", query_params={"weeks": str(weeks)}
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return await relay_db.get_bank_heatmap(weeks)
+
+
+@app.get("/api/dashboard/usage-daily")
+async def get_dashboard_usage_daily(days: int = 30):
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/dashboard/usage-daily", query_params={"days": str(days)}
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return await relay_db.get_usage_daily(days)
+
+
+@app.get("/api/banks")
+async def get_banks_list(request: Request):
+    """获取题库列表；支持 ?bank_course_id= 与兼容 ?document_id=。"""
+    document_id = (request.query_params.get("document_id") or "").strip() or None
+    raw_bc = request.query_params.get("bank_course_id")
+    bank_course_id = raw_bc.strip() if raw_bc is not None else None
+    banks = await relay_db.list_banks(document_id, bank_course_id=bank_course_id)
+    if banks:
+        return banks
+    if tunnel_manager.is_worker_online():
+        try:
+            qp: dict[str, str] = {}
+            if document_id:
+                qp["document_id"] = document_id
+            if bank_course_id is not None:
+                qp["bank_course_id"] = bank_course_id
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET",
+                "/api/banks",
+                query_params=qp or None,
+            )
+            return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return []
+
+
+@app.get("/api/banks/course-options")
+async def get_bank_course_options():
+    """题库课程可选关联的学习课程（须先于 /api/banks/{bank_id}）。"""
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/banks/course-options"
+            )
+            if 200 <= status_code < 300:
+                return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return await relay_db.list_linked_course_options()
+
+
+@app.get("/api/banks/courses")
+async def list_bank_courses_proxy(request: Request):
+    """题库课程列表（支持 ?linked_course_id=）。"""
+    linked_course_id = request.query_params.get("linked_course_id")
+    if tunnel_manager.is_worker_online():
+        try:
+            qp = (
+                {"linked_course_id": linked_course_id.strip()}
+                if linked_course_id is not None
+                else None
+            )
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET", "/api/banks/courses", query_params=qp
+            )
+            if 200 <= status_code < 300:
+                return Response(content=body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return await relay_db.list_bank_courses(
+        linked_course_id=linked_course_id.strip() if linked_course_id is not None else None
+    )
+
+
+@app.post("/api/banks/courses")
+async def create_bank_course_proxy(request: Request):
+    body = await _read_json_dict(request)
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "POST", "/api/banks/courses", body=json.dumps(body).encode("utf-8")
+            )
+            if 200 <= status_code < 300:
+                try:
+                    data = json.loads(resp_body.decode("utf-8") or "{}")
+                    await relay_db.create_bank_course(
+                        name=data.get("name") or body.get("name") or "",
+                        description=data.get("description") or body.get("description") or "",
+                        linked_course_id=data.get("linked_course_id") or body.get("linked_course_id") or "",
+                        course_id=data.get("id") or None,
+                    )
+                except Exception as e:
+                    logger.warning("新建题库课程云端备份失败: %s", e)
+            return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("新建题库课程隧道转发失败，回退云端: %s", e)
+    try:
+        return await relay_db.create_bank_course(
+            name=str(body.get("name") or ""),
+            description=str(body.get("description") or ""),
+            linked_course_id=str(body.get("linked_course_id") or ""),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.get("/api/banks/courses/{course_id}")
+async def get_bank_course_proxy(course_id: str):
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}"
+            )
+            if status_code != 404:
+                return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    c = await relay_db.get_bank_course(course_id)
+    if not c:
+        raise HTTPException(status_code=404, detail="题库课程不存在")
+    return c
+
+
+@app.patch("/api/banks/courses/{course_id}")
+async def update_bank_course_proxy(course_id: str, request: Request):
+    body = await _read_json_dict(request)
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "PATCH",
+                f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}",
+                body=json.dumps(body).encode("utf-8"),
+            )
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.update_bank_course(
+                        course_id,
+                        name=body.get("name") if "name" in body else None,
+                        description=body.get("description") if "description" in body else None,
+                        linked_course_id=body.get("linked_course_id") if "linked_course_id" in body else None,
+                    )
+                except Exception as e:
+                    logger.warning("更新题库课程云端备份失败: %s", e)
+            return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("更新题库课程隧道转发失败，回退云端: %s", e)
+    try:
+        c = await relay_db.update_bank_course(
+            course_id,
+            name=body.get("name") if "name" in body else None,
+            description=body.get("description") if "description" in body else None,
+            linked_course_id=body.get("linked_course_id") if "linked_course_id" in body else None,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not c:
+        raise HTTPException(status_code=404, detail="题库课程不存在")
+    return c
+
+
+@app.delete("/api/banks/courses/{course_id}")
+async def delete_bank_course_proxy(course_id: str, request: Request):
+    raw_del = (request.query_params.get("delete_banks") or "").strip().lower()
+    delete_banks = raw_del in ("1", "true", "yes")
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "DELETE",
+                f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}",
+                query_params={"delete_banks": "true" if delete_banks else "false"},
+            )
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.delete_bank_course(course_id, delete_banks=delete_banks)
+                except Exception as e:
+                    logger.warning("删除题库课程云端备份失败: %s", e)
+            return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("删除题库课程隧道转发失败，回退云端: %s", e)
+    ok = await relay_db.delete_bank_course(course_id, delete_banks=delete_banks)
+    if not ok:
+        raise HTTPException(status_code=404, detail="题库课程不存在")
+    return {"ok": True}
+
+
+@app.put("/api/banks/courses/{course_id}/reorder")
+async def reorder_bank_course_proxy(course_id: str, request: Request):
+    body = await _read_json_dict(request)
+    bank_ids = body.get("bank_ids") if isinstance(body.get("bank_ids"), list) else []
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "PUT",
+                f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}/reorder",
+                body=json.dumps({"bank_ids": bank_ids}).encode("utf-8"),
+            )
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.reorder_bank_course_chapters(course_id, bank_ids)
+                except Exception as e:
+                    logger.warning("章节排序云端备份失败: %s", e)
+            return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("章节排序隧道转发失败，回退云端: %s", e)
+    c = await relay_db.reorder_bank_course_chapters(course_id, bank_ids)
+    if not c:
+        raise HTTPException(status_code=404, detail="题库课程不存在")
+    return c
+
+
+@app.get("/api/banks/courses/{course_id}/stats")
+async def get_bank_course_stats_proxy(course_id: str):
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}/stats"
+            )
+            if status_code != 404:
+                return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    st = await relay_db.get_bank_course_stats(course_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="题库课程不存在")
+    return st
+
+
+@app.post("/api/banks/courses/{course_id}/question-images")
+async def course_question_images_proxy(
+    course_id: str,
+    question_ids: list[str] = Body(embed=True, min_length=1, max_length=50),
+):
+    if tunnel_manager.is_worker_online():
+        try:
+            code, _, data = await tunnel_manager.dispatch_full(
+                "POST",
+                f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}/question-images",
+                body=json.dumps({"question_ids": question_ids}).encode("utf-8"),
+            )
+            if code not in (404, 405):
+                return Response(content=data, status_code=code, media_type="application/json")
+        except Exception as e:
+            logger.warning("全课模考配图转发失败，回退云端: %s", e)
+    return {"images": await relay_db.get_bank_course_images(course_id, question_ids)}
+
+
+@app.post("/api/banks/courses/{course_id}/round")
+async def draw_bank_course_round_proxy(course_id: str, request: Request):
+    body = await _read_json_dict(request)
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "POST",
+                f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}/round",
+                body=json.dumps(body).encode("utf-8"),
+            )
+            return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("全课抽题转发失败，回退云端原生抽题: %s", e)
+    mode = str(body.get("mode") or "all")
+    size = int(body.get("size") or 20)
+    bank_ids = body.get("bank_ids") if isinstance(body.get("bank_ids"), list) else None
+    questions, pool_size, course = await relay_db.draw_bank_course_round(
+        course_id, mode, size, bank_ids=bank_ids
+    )
+    if not course:
+        raise HTTPException(status_code=404, detail="题库课程不存在")
+    if not questions:
+        if mode == "wrong":
+            detail = "所选章节错题池为空"
+        elif mode == "today_wrong":
+            detail = "今日错题为空，去刷题或重刷历史错题吧"
+        elif mode == "new":
+            detail = "所选章节新题已全部刷完（可切换【做题模式】综合复习）"
+        elif mode == "essay":
+            detail = "所选章节暂无简答/主观题"
+        else:
+            detail = "所选章节暂无题目"
+        raise HTTPException(status_code=400, detail=detail)
+    return {
+        "bank_id": f"course:{course_id}",
+        "mode": mode,
+        "questions": questions,
+        "wrong_pool_size": pool_size,
+    }
+
+
+@app.get("/api/banks/courses/{course_id}/wrong")
+async def get_bank_course_wrong_proxy(course_id: str, request: Request):
+    group = (request.query_params.get("group") or "").strip() or None
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "GET",
+                f"/api/banks/courses/{urllib.parse.quote(course_id, safe='')}/wrong",
+                query_params={"group": group} if group else None,
+            )
+            if status_code != 404:
+                return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception:
+            pass
+    return await relay_db.get_bank_course_wrong_questions(course_id, group=group)
 
 
 @app.get("/api/banks/chapter-options")
@@ -433,69 +850,15 @@ async def polish_bank_prompt(request: Request):
 
 @app.post("/api/banks/attempts")
 async def submit_bank_attempt(body: BankAttemptRequest):
-    """提交作答并即时判分（服务端独立运行直接判题落库，离线与多端同步全闭环）。"""
-    def _conflict_response(
-        conflict: Optional[dict[str, Any]],
-        source: str,
-        detail: str = "该作答已按原自评结果落库，如需改评请重新提交",
-    ) -> JSONResponse:
-        """409 显式携带判冲突端记录及来源，避免客户端改查另一端时掩盖双端评分差异。"""
-        content: dict[str, Any] = {
-            "detail": detail,
-            "conflict_source": source,
-        }
-        if isinstance(conflict, dict) and conflict:
-            content["conflict"] = conflict
-        return JSONResponse(status_code=409, content=content)
-
-    # 转发本地前先查云端同 attempt_id 记录：跨端同 ID 已按相反自评落库时直接报 409，
-    # 避免本地按新结果写入后才在备份阶段被云端静默保留旧结果。
-    if body.attempt_id and body.self_passed is not None:
-        try:
-            existing = await relay_db.get_bank_attempt(body.attempt_id.strip(), body.question_id)
-        except AttemptConflictError as e:
-            return _conflict_response(None, "cloud", str(e))
-        except LookupError:
-            existing = None
-        if existing is not None:
-            q = await relay_db.get_question_by_id(body.question_id)
-            if (
-                q is not None
-                and str(q.get("qtype") or "") == "essay"
-                and bool(existing.get("passed")) != bool(body.self_passed)
-            ):
-                return _conflict_response(existing, "cloud")
-
-    # 云端原生（本地节点离线）：按同一 attempt_id 幂等落库；判分以云端结果为准
-    def _submit_cloud() -> dict[str, Any]:
-        return relay_db.submit_bank_attempt(
-            body.question_id,
-            body.content,
-            body.is_doubtful,
-            attempt_id=body.attempt_id,
-            created_at=None,
-            self_passed=body.self_passed,
-        )
-
+    """提交作答并即时判分（本地在线优先本地执行并备份云端，否则云端原生判分）。"""
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "POST", "/api/banks/attempts", body=json.dumps(body.model_dump()).encode("utf-8")
             )
-            # 仅本地成功时云端备份落库（保证离线与双向同步数据一致）
             if 200 <= status_code < 300:
                 try:
-                    # issue 07：贯穿同一作答 ID，并保存本地权威判分结果（不重新判分）
                     await _backup_attempt_to_cloud(body, resp_body, status_code)
-                except AttemptConflictError as e:
-                    conflict = None
-                    try:
-                        conflict = await relay_db.get_bank_attempt(
-                            str(body.attempt_id or "").strip(), body.question_id
-                        )
-                    except Exception:
-                        pass
-                    return _conflict_response(conflict, "cloud", str(e))
                 except Exception as e:
                     logger.warning("作答云端备份落库失败（不影响本地结果）: %s", e)
             return Response(content=resp_body, status_code=status_code, media_type="application/json")
@@ -505,17 +868,16 @@ async def submit_bank_attempt(body: BankAttemptRequest):
             logger.warning("作答隧道转发本地失败，回退云端判分: %s", e)
 
     try:
-        result = await _submit_cloud()
-        return result
+        return await relay_db.submit_bank_attempt(
+            body.question_id,
+            body.content,
+            body.is_doubtful,
+            attempt_id=body.attempt_id,
+            created_at=None,
+            self_passed=body.self_passed,
+        )
     except AttemptConflictError as e:
-        conflict = None
-        try:
-            conflict = await relay_db.get_bank_attempt(
-                str(body.attempt_id or "").strip(), body.question_id
-            )
-        except Exception:
-            pass
-        return _conflict_response(conflict, "cloud", str(e))
+        raise HTTPException(status_code=409, detail=str(e))
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
@@ -624,14 +986,19 @@ async def get_bank_detail(bank_id: str):
 
 
 @app.get("/api/banks/{bank_id}/wrong")
-async def get_bank_wrong(bank_id: str):
-    """获取题库错题列表。"""
-    wrongs = await relay_db.get_bank_wrong_questions(bank_id)
+async def get_bank_wrong(bank_id: str, request: Request):
+    """获取题库错题列表（支持 ?group= 分组过滤并透传至本地节点）。"""
+    group = (request.query_params.get("group") or "").strip() or None
+    wrongs = await relay_db.get_bank_wrong_questions(bank_id, group=group)
     if wrongs:
         return wrongs
     if tunnel_manager.is_worker_online():
         try:
-            status_code, _, body = await tunnel_manager.dispatch_full("GET", f"/api/banks/{bank_id}/wrong")
+            status_code, _, body = await tunnel_manager.dispatch_full(
+                "GET",
+                f"/api/banks/{bank_id}/wrong",
+                query_params={"group": group} if group else None,
+            )
             return Response(content=body, status_code=status_code, media_type="application/json")
         except Exception:
             pass
@@ -843,18 +1210,19 @@ async def update_bank_question(question_id: str, request: Request):
 
 @app.patch("/api/banks/{bank_id}")
 async def update_bank(bank_id: str, request: Request):
-    """更新题库名称或自定义 AI 提示词（issue 20：元数据变更刷新云端版本号）。"""
+    """更新题库名称/提示词/所属题库课程/章节顺序（issue 20：元数据变更刷新云端版本号）。"""
     body = await _read_json_dict(request)
     if "document_id" in body and body.get("document_id"):
         binding_err = await relay_db.bank_document_binding_error(str(body.get("document_id")))
         if binding_err:
             raise HTTPException(status_code=409, detail=binding_err)
+    _meta_keys = ("ai_prompt", "name", "document_id", "bank_course_id", "chapter_order", "question_count")
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
                 "PATCH", f"/api/banks/{bank_id}", body=json.dumps(body).encode("utf-8")
             )
-            if 200 <= status_code < 300 and any(k in body for k in ("ai_prompt", "name", "document_id")):
+            if 200 <= status_code < 300 and any(k in body for k in _meta_keys):
                 try:
                     await relay_db.update_bank_metadata(
                         bank_id,
@@ -862,6 +1230,8 @@ async def update_bank(bank_id: str, request: Request):
                         ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
                         question_count=body.get("question_count") if "question_count" in body else None,
                         document_id=body.get("document_id") if "document_id" in body else None,
+                        bank_course_id=body.get("bank_course_id") if "bank_course_id" in body else None,
+                        chapter_order=body.get("chapter_order") if "chapter_order" in body else None,
                     )
                 except Exception as e:
                     logger.warning("题库元数据云端备份失败（不影响本地结果）: %s", e)
@@ -869,7 +1239,7 @@ async def update_bank(bank_id: str, request: Request):
         except Exception as e:
             logger.warning("题库更新隧道转发本地失败，回退云端: %s", e)
 
-    if "ai_prompt" in body or "name" in body or "document_id" in body or "question_count" in body:
+    if any(k in body for k in _meta_keys):
         try:
             ok = await relay_db.update_bank_metadata(
                 bank_id,
@@ -877,6 +1247,8 @@ async def update_bank(bank_id: str, request: Request):
                 ai_prompt=body.get("ai_prompt") if "ai_prompt" in body else None,
                 question_count=body.get("question_count") if "question_count" in body else None,
                 document_id=body.get("document_id") if "document_id" in body else None,
+                bank_course_id=body.get("bank_course_id") if "bank_course_id" in body else None,
+                chapter_order=body.get("chapter_order") if "chapter_order" in body else None,
             )
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
@@ -959,6 +1331,38 @@ async def get_mindmap_detail(mindmap_id: str):
     raise HTTPException(status_code=404, detail="思维导图不存在")
 
 
+def _build_cloud_settings_payload() -> dict[str, Any]:
+    cfg = get_current_llm_config()
+    prefs: dict[str, Any] = {
+        "chapter_length": 3000,
+        "exercises_per_kp": 3,
+        "highlight_colors": {},
+        "auto_highlight": False,
+        "adhd_mode": "off",
+    }
+    try:
+        stored = relay_db.get_user_settings_sync().get("cloud_preferences", "")
+        if stored:
+            parsed = json.loads(stored)
+            if isinstance(parsed, dict):
+                prefs.update(parsed)
+    except Exception:
+        pass
+    return {
+        "llm": {
+            "base_url": cfg["base_url"],
+            "model": cfg["model"],
+            "api_key": "",
+        },
+        "scenes": {
+            "generation": {"base_url": "", "api_key": "", "model": ""},
+            "chat": {"base_url": "", "api_key": "", "model": ""},
+            "task": {"base_url": "", "api_key": "", "model": ""},
+        },
+        "preferences": prefs,
+    }
+
+
 @app.get("/api/settings")
 async def get_server_settings():
     """获取系统设置。
@@ -975,21 +1379,236 @@ async def get_server_settings():
         except Exception:
             pass
 
-    cfg = get_current_llm_config()
+    return _build_cloud_settings_payload()
+
+
+@app.put("/api/settings")
+async def update_server_settings(request: Request):
+    """更新系统设置：本地在线转发本地；离线时将学习偏好持久化到云端租户库。"""
+    body = await _read_json_dict(request)
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "PUT", "/api/settings", body=json.dumps(body).encode("utf-8")
+            )
+            if status_code < 400:
+                return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("PUT /api/settings 转发本地失败，回退云端保存偏好: %s", e)
+
+    prefs_in = body.get("preferences")
+    if isinstance(prefs_in, dict):
+        current = _build_cloud_settings_payload()["preferences"]
+        current.update(prefs_in)
+        relay_db.set_user_settings_sync(
+            {"cloud_preferences": json.dumps(current, ensure_ascii=False)}
+        )
+    return _build_cloud_settings_payload()
+
+
+# ----------------------------------------------------
+# 3.0.5 云端离线 AI 助教会话与拍照解题
+# ----------------------------------------------------
+@app.post("/api/assistant/session")
+async def assistant_session(request: Request):
+    body = await _read_json_dict(request)
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "POST", "/api/assistant/session", body=json.dumps(body).encode("utf-8")
+            )
+            if status_code < 500:
+                return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("assistant/session 转发本地失败，回退云端会话: %s", e)
+    context_type = str(body.get("context_type") or "global").strip() or "global"
+    context_id = str(body.get("context_id") or "global").strip() or "global"
     return {
-        "llm": {
-            "base_url": cfg["base_url"],
-            "model": cfg["model"],
-        },
-        "scenes": {},
-        "preferences": {
-            "chapter_length": 3000,
-            "exercises_per_kp": 3,
-            "highlight_colors": {},
-            "auto_highlight": False,
-            "adhd_mode": "off",
-        },
+        "conversation_id": f"cloud:{context_type}:{context_id}",
+        "context_type": context_type,
+        "context_id": context_id,
     }
+
+
+@app.get("/api/conversations/{conv_id}/messages")
+async def list_conversation_messages(conv_id: str):
+    if tunnel_manager.is_worker_online() and not conv_id.startswith("cloud:"):
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "GET", f"/api/conversations/{urllib.parse.quote(conv_id, safe='')}/messages"
+            )
+            if status_code < 500:
+                return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("messages 查询转发本地失败，回退云端: %s", e)
+    return await relay_db.list_cloud_messages(conv_id)
+
+
+@app.post("/api/conversations/{conv_id}/messages/stream")
+async def stream_conversation_message(conv_id: str, request: Request):
+    body = await _read_json_dict(request)
+    content = str(body.get("content") or "").strip()
+    scene = body.get("scene") if isinstance(body.get("scene"), dict) else {}
+    cfg = get_current_llm_config()
+    mode = (cfg.get("ai_mode") or "auto").lower()
+
+    if not conv_id.startswith("cloud:") and mode in ("local", "auto") and tunnel_manager.is_worker_online():
+        raw_bytes = json.dumps(body).encode("utf-8")
+
+        async def _worker_conv_gen():
+            emitted = False
+            try:
+                async for chunk in tunnel_manager.dispatch_request(
+                    method="POST",
+                    path=f"/api/conversations/{urllib.parse.quote(conv_id, safe='')}/messages/stream",
+                    headers=dict(request.headers),
+                    body=raw_bytes,
+                ):
+                    emitted = True
+                    yield chunk
+                return
+            except (WorkerOfflineError, WorkerRequestTimeoutError) as e:
+                logger.warning("助教流转发本地异常: %s", e)
+                if emitted or mode == "local" or not cfg.get("configured"):
+                    msg = "本地节点流式中途中断，请重试。" if emitted else "本地节点调用失败，请稍后重试。"
+                    yield f"data: {json.dumps({'type': 'error', 'detail': msg}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    return
+
+        return StreamingResponse(_worker_conv_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+    if not content:
+        raise HTTPException(status_code=400, detail="提问内容不能为空")
+    if mode == "local" and not tunnel_manager.is_worker_online():
+        raise HTTPException(status_code=503, detail="本地 AI 节点未连接，当前设置为「强制本地模式 (local)」")
+    if not cfg.get("configured"):
+        raise HTTPException(status_code=400, detail="当前账号尚未配置云端大模型，请在设置中配置云端 API Key")
+
+    async def _cloud_conv_gen():
+        history_rows = await relay_db.list_cloud_messages(conv_id, limit=20)
+        user_msg = await relay_db.add_cloud_message(conv_id, "user", content)
+        yield f"data: {json.dumps({'type': 'user_ack', 'message': user_msg}, ensure_ascii=False)}\n\n"
+
+        sys_prompt = "你是 LearnFlow 智能学习导师，用清晰、循序渐进的中文解答问题，支持 Markdown 与 LaTeX 公式。"
+        context_parts: list[str] = []
+        selected_text = str(scene.get("selected_text") or "").strip()
+        if selected_text:
+            context_parts.append(f"【划选原文】\n{selected_text[:1500]}")
+        doc_id = str(scene.get("document_id") or "").strip()
+        if doc_id:
+            doc = await relay_db.get_document(doc_id)
+            if doc and doc.get("content"):
+                context_parts.append(f"【当前章节：《{doc.get('title') or ''}》节选】\n{str(doc['content'])[:2500]}")
+        bq_id = str(scene.get("bank_question_id") or "").strip()
+        if bq_id:
+            q = await relay_db.get_question_by_id(bq_id)
+            if q:
+                context_parts.append(f"【当前题目】\n{q.get('title') or ''}\n答案：{q.get('answer') or ''}\n解析：{q.get('explanation') or ''}")
+        if context_parts:
+            sys_prompt += "\n\n以下是当前学习现场上下文：\n" + "\n\n".join(context_parts)
+
+        msgs: list[dict[str, Any]] = [
+            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+            for m in history_rows
+            if m.get("role") in ("user", "assistant") and m.get("content")
+        ]
+        msgs.append({"role": "user", "content": content})
+
+        acc: list[str] = []
+        try:
+            async for delta in server_llm_service.stream_chat(
+                msgs, system_prompt=sys_prompt, scene=f"/api/conversations/{conv_id}/messages/stream"
+            ):
+                acc.append(delta)
+                yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            logger.error("云端助教流异常: %s", exc)
+            yield f"data: {json.dumps({'type': 'error', 'detail': '云端大模型服务调用失败，请检查配置后重试'}, ensure_ascii=False)}\n\n"
+            return
+
+        full = "".join(acc).strip()
+        saved = await relay_db.add_cloud_message(conv_id, "assistant", full or "（无内容）")
+        yield f"data: {json.dumps({'type': 'done', 'message_id': saved['id'], 'content': saved['content']}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_cloud_conv_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@app.post("/api/solve/photo")
+async def solve_photo_endpoint(request: Request):
+    """拍照解题：本地在线透传原始 multipart；离线时解析图片并用云端视觉模型流式解答。"""
+    cfg = get_current_llm_config()
+    mode = (cfg.get("ai_mode") or "auto").lower()
+
+    if mode in ("local", "auto") and tunnel_manager.is_worker_online():
+        raw_body = await _read_limited_body(request, settings.max_proxy_body_bytes)
+        headers = dict(request.headers)
+
+        async def _worker_solve_gen():
+            emitted = False
+            try:
+                async for chunk in tunnel_manager.dispatch_request(
+                    method="POST",
+                    path="/api/solve/photo",
+                    headers=headers,
+                    body=raw_body,
+                ):
+                    emitted = True
+                    yield chunk
+                return
+            except (WorkerOfflineError, WorkerRequestTimeoutError) as e:
+                logger.warning("solve/photo 转发本地异常: %s", e)
+                if emitted or mode == "local" or not cfg.get("configured"):
+                    msg = "本地节点流式中途中断，请重试。" if emitted else "本地节点调用失败，请稍后重试。"
+                    yield f"data: {json.dumps({'type': 'error', 'detail': msg}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    return
+
+        return StreamingResponse(_worker_solve_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+    if mode == "local" and not tunnel_manager.is_worker_online():
+        raise HTTPException(status_code=503, detail="本地 AI 节点未连接，当前设置为「强制本地模式 (local)」")
+    if not cfg.get("configured"):
+        raise HTTPException(status_code=400, detail="当前账号尚未配置云端大模型，请在设置中配置支持视觉能力的云端模型 API Key")
+
+    form = await request.form()
+    hint = str(form.get("hint") or "").strip()
+    parts: list[dict[str, Any]] = []
+    prompt_text = "请识别图片中的题目，给出清晰的分步解析、推导过程和最终答案（使用 Markdown 与 LaTeX 公式）。"
+    if hint:
+        prompt_text += f"\n补充说明：{hint}"
+    parts.append({"type": "text", "text": prompt_text})
+
+    image_count = 0
+    for item in form.getlist("images"):
+        if not hasattr(item, "read"):
+            continue
+        data = await item.read()
+        if not data:
+            continue
+        if len(data) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="单张图片不能超过 10MB")
+        mime = getattr(item, "content_type", None) or "image/jpeg"
+        b64 = base64.b64encode(data).decode("ascii")
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        image_count += 1
+        if image_count >= 3:
+            break
+
+    if image_count == 0:
+        raise HTTPException(status_code=400, detail="请至少上传一张题目图片")
+
+    async def _cloud_solve_gen():
+        try:
+            async for delta in server_llm_service.stream_chat(
+                [{"role": "user", "content": parts}],
+                system_prompt="你是一位擅长归纳解题思路的理科与通识名师，请严谨、通俗地分步讲解题目。",
+                scene="/api/solve/photo",
+            ):
+                yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
+            yield 'data: {"type": "done"}\n\n'
+        except Exception as exc:
+            logger.error("云端拍照解题流异常: %s", exc)
+            yield f"data: {json.dumps({'type': 'error', 'detail': '云端模型调用失败（请确认所选模型支持图片视觉输入）'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_cloud_solve_gen(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 # ----------------------------------------------------
@@ -1297,9 +1916,15 @@ _HOME_PAGE_SCRIPT = """(function () {
         var done = Math.hypot(tx - x, ty - y) < 0.003;
         if (done) { x = tx; y = ty; }
         var angle = Math.hypot(x, y);
-        card.style.transform = angle
-            ? 'perspective(640px) rotate3d(' + x + ',' + y + ',0,' + angle + 'deg)'
-            : '';
+        if (angle) {
+            card.style.transform = 'perspective(640px) rotate3d(' + x + ',' + y + ',0,' + angle + 'deg)';
+            card.style.setProperty('--sx', (50 + y * 4.5).toFixed(2) + '%');
+            card.style.setProperty('--sy', (36 - x * 4.5).toFixed(2) + '%');
+        } else {
+            card.style.transform = '';
+            card.style.removeProperty('--sx');
+            card.style.removeProperty('--sy');
+        }
         id = done ? 0 : requestAnimationFrame(animate);
     }
 
@@ -1344,6 +1969,8 @@ _HOME_PAGE_SCRIPT = """(function () {
         cancelAnimationFrame(id);
         id = 0; x = y = tx = ty = 0;
         card.style.transform = '';
+        card.style.removeProperty('--sx');
+        card.style.removeProperty('--sy');
     }
 
     measure();
@@ -1404,16 +2031,30 @@ def _render_blank_homepage(nonce: str = "") -> str:
         :root {{ color-scheme: light; }}
         * {{ box-sizing: border-box; }}
         html, body {{ margin: 0; padding: 0; }}
+        ::selection {{ background: rgba(79, 70, 229, 0.14); color: #1e1b4b; }}
         body {{
             min-height: 100vh;
             min-height: 100dvh;
+            position: relative;
             display: grid;
             place-items: center;
             padding-bottom: 72px;
             overflow: hidden;
-            background: radial-gradient(ellipse 52% 48% at 50% 53%, #f1f7ff, white);
+            background: radial-gradient(ellipse 68% 58% at 50% 48%, #f4f7ff 0%, #fafcff 50%, #ffffff 100%);
             color: #0f172a;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }}
+        body::before {{
+            content: "";
+            position: fixed;
+            inset: 0;
+            background-image: radial-gradient(rgba(15, 23, 42, 0.036) 1px, transparent 1px);
+            background-size: 24px 24px;
+            mask-image: radial-gradient(ellipse 62% 58% at 50% 48%, #000 0%, transparent 74%);
+            -webkit-mask-image: radial-gradient(ellipse 62% 58% at 50% 48%, #000 0%, transparent 74%);
+            pointer-events: none;
+            z-index: 0;
         }}
         .lf-stage {{
             width: min(480px, 86vw, 135vh);
@@ -1422,26 +2063,30 @@ def _render_blank_homepage(nonce: str = "") -> str:
             isolation: isolate;
             container-type: inline-size;
             border-radius: clamp(16px, 6vw, 34px);
+            z-index: 1;
         }}
         .lf-stage::after {{
             content: "";
             position: absolute;
             inset: 10% 5% 2%;
-            background: rgba(37, 78, 140, .12);
+            background: rgba(59, 91, 219, 0.08);
             filter: blur(14px);
             pointer-events: none;
             border-radius: inherit;
             z-index: -1;
-            box-shadow: 0 12px 24px #20497d17, 0 24px 48px #2854a321,
-                        0 42px 85px #568eff24;
+            box-shadow:
+                0 12px 28px rgba(15, 23, 42, 0.07),
+                0 28px 56px rgba(59, 91, 219, 0.10),
+                0 46px 88px rgba(79, 70, 229, 0.08);
         }}
         .lf-stage::before {{
             content: "";
             position: absolute;
-            inset: 110% 10% -19%;
+            inset: 94% 14% -12%;
             border-radius: 50%;
-            background: #21458152;
-            filter: blur(17px);
+            background: rgba(15, 23, 42, 0.14);
+            filter: blur(18px);
+            pointer-events: none;
             z-index: -1;
         }}
         .lf-card {{
@@ -1450,25 +2095,43 @@ def _render_blank_homepage(nonce: str = "") -> str:
             inset: 0;
             display: grid;
             place-items: center;
-            border: 1px solid #dfe6ef;
+            overflow: hidden;
+            border: 1px solid rgba(203, 213, 225, 0.85);
             border-radius: inherit;
-            background: linear-gradient(145deg, #fff 12%, #f9fbff 56%, #edf5ff);
+            background: linear-gradient(155deg, #ffffff 10%, #fbfcff 58%, #f1f5ff 100%);
             transform-origin: 50% 50%;
-            box-shadow: inset 0 2px 2px white, inset 0 -3px 5px #b6cced30;
-            font: 800 min(62px, 11vw, 17vh)/1.2 "Segoe UI", system-ui, sans-serif;
+            box-shadow:
+                inset 0 1px 0 rgba(255, 255, 255, 0.98),
+                inset 0 -2px 6px rgba(99, 102, 241, 0.06);
+            font: 800 min(62px, 11vw, 17vh)/1.2 "Segoe UI", system-ui, -apple-system, sans-serif;
             font-size: 13cqw;
-            letter-spacing: -.055em;
+            letter-spacing: -0.045em;
+        }}
+        .lf-card::before {{
+            content: "";
+            position: absolute;
+            inset: 0;
+            border-radius: inherit;
+            background: radial-gradient(
+                circle at var(--sx, 50%) var(--sy, 36%),
+                rgba(255, 255, 255, 0.85) 0%,
+                rgba(255, 255, 255, 0) 58%
+            );
+            pointer-events: none;
         }}
         .lf-title {{
+            position: relative;
             margin: 0;
-            padding-inline: .06em;
-            background: linear-gradient(105deg, #247bf8 4%, #495ff5 50%, #8044ed 98%);
+            padding-inline: 0.06em;
+            background: linear-gradient(108deg, #2563eb 4%, #4f46e5 52%, #6366f1 98%);
             background-clip: text;
             -webkit-background-clip: text;
             color: transparent;
             -webkit-text-fill-color: transparent;
         }}
         @media (forced-colors: active) {{
+            .lf-card {{ border-color: CanvasText; background: Canvas; }}
+            .lf-card::before {{ display: none; }}
             .lf-title {{ color: CanvasText; -webkit-text-fill-color: CanvasText; }}
         }}
         .filing {{
@@ -1482,6 +2145,7 @@ def _render_blank_homepage(nonce: str = "") -> str:
             color: #64748b;
             font-size: 12px;
             line-height: 1.8;
+            font-variant-numeric: tabular-nums;
             overflow-wrap: anywhere;
             z-index: 3;
         }}
@@ -1490,9 +2154,13 @@ def _render_blank_homepage(nonce: str = "") -> str:
             text-decoration: none;
             margin: 0 4px;
             display: inline-block;
+            border-radius: 4px;
+            text-underline-offset: 3px;
+            transition: color 0.15s ease;
         }}
-        .filing a:hover {{ color: #1d4ed8; text-decoration: underline; }}
-        .filing .sep {{ margin: 0 8px; color: #94a3b8; }}
+        .filing a:hover {{ color: #4f46e5; text-decoration: underline; }}
+        .filing a:focus-visible {{ outline: 2px solid #4f46e5; outline-offset: 2px; }}
+        .filing .sep {{ margin: 0 8px; color: #cbd5e1; }}
         @media (max-width: 420px) {{
             body {{ padding-bottom: 76px; }}
             .lf-stage {{ width: min(86vw, 135vh); }}
@@ -1524,31 +2192,6 @@ def _render_app_unavailable_page() -> str:
 <body style="font-family: sans-serif; padding: 32px;">前端页面尚未构建，请重新构建服务端镜像后访问 /app/。</body></html>"""
 
 
-# issue 26：从构建产物 index.html 推断 Vite base（"/app/" 或 "/"），
-# 兼容根路径部署与 /app/ 子路径部署（Docker 以 VITE_BASE=/app/ 构建）。
-_SPA_BASE_RE = re.compile(
-    r"""(?:src|href)\s*=\s*["']([^"']*?)(?:assets/|manifest\.webmanifest|favicon\.ico|favicon\.svg|icons/)""",
-    re.IGNORECASE,
-)
-
-
-def _detect_spa_base(static_root: Path) -> Optional[str]:
-    """从构建产物 index.html 推断 Vite 基路径："/"、"/app/" 等；无法判断返回 None。"""
-    index_html = static_root / "index.html"
-    try:
-        head = index_html.read_text(encoding="utf-8", errors="ignore")[:20000]
-    except Exception:
-        return None
-    m = _SPA_BASE_RE.search(head)
-    if m:
-        prefix = m.group(1) or "/"
-        if not prefix.startswith("/"):
-            prefix = "/" + prefix
-        base = "/" + prefix.strip("/")
-        return base if base == "/" else base + "/"
-    return None
-
-
 def _spa_file_response(target: Path, static_root: Path, url_path: str) -> Optional[FileResponse]:
     """在 static_root 内安全定位静态文件并返回响应（越界 403，缺失 None）。"""
     try:
@@ -1573,22 +2216,7 @@ def _spa_file_response(target: Path, static_root: Path, url_path: str) -> Option
 
 @app.get("/", include_in_schema=False)
 async def serve_public_homepage():
-    """公开首页：白色背景 LearnFlow 悬浮卡片 + 底部备案号（登录后的 /app 与管理后台不显示备案信息）。
-
-    issue 26：若前端构建基路径为 "/"（根路径部署），根路径直接返回 SPA index；
-    只有 /app/ 基路径构建（默认 Docker 部署）时 "/" 才是公开白色备案页。
-    """
-    try:
-        static_root = settings.static_dir.resolve()
-        index_html = static_root / "index.html"
-        if _detect_spa_base(static_root) == "/" and index_html.is_file():
-            return FileResponse(
-                index_html, media_type="text/html", headers={"Cache-Control": "no-cache"}
-            )
-    except HTTPException:
-        raise
-    except Exception:
-        pass
+    """公开首页：白色背景 LearnFlow 悬浮卡片 + 底部备案号。"""
     nonce = secrets.token_urlsafe(16)
     return HTMLResponse(
         content=_render_blank_homepage(nonce),
@@ -1602,18 +2230,6 @@ async def serve_public_homepage():
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon_empty():
-    """issue 26：根路径构建时优先返回静态目录的 favicon.ico，缺失再 204。"""
-    try:
-        static_root = settings.static_dir.resolve()
-        icon = static_root / "favicon.ico"
-        if (
-            _detect_spa_base(static_root) == "/"
-            and icon.is_file()
-            and icon.resolve().is_relative_to(static_root)
-        ):
-            return FileResponse(icon, media_type="image/x-icon")
-    except Exception:
-        pass
     return Response(status_code=204)
 
 
@@ -1649,6 +2265,13 @@ async def serve_admin_ui(rest: str = ""):
 
 
 @app.get("/app", include_in_schema=False)
+async def redirect_app_trailing_slash(request: Request):
+    """无尾斜杠 /app 统一重定向到 /app/，确保落在 Service Worker scope 内。"""
+    qs = request.url.query
+    target = f"/app/?{qs}" if qs else "/app/"
+    return RedirectResponse(url=target, status_code=307)
+
+
 @app.get("/app/", include_in_schema=False)
 @app.get("/app/{static_file:path}", include_in_schema=False)
 async def serve_app_spa(static_file: str = ""):
@@ -1677,43 +2300,6 @@ async def serve_app_spa(static_file: str = ""):
             index_html, media_type="text/html", headers={"Cache-Control": "no-cache"}
         )
     return HTMLResponse(content=_render_app_unavailable_page(), status_code=503)
-
-
-@app.get("/{full_path:path}", include_in_schema=False)
-async def serve_root_spa_fallback(full_path: str = ""):
-    """根路径构建（VITE_BASE=/）时的静态资源与 SPA 兜底（issue 26）。
-
-    - 构建基路径为 /app/ 时：根路径不提供 SPA，未匹配路由 404（/ 仍是公开空白首页）；
-    - 构建基路径为 / 时：静态资源按静态目录返回（越界 403、assets 缺失 404），
-      其余前端路由回退 index.html。API 与管理后台路径不走此兜底。
-    """
-    if full_path == "api" or full_path.startswith("api/"):
-        raise HTTPException(status_code=404, detail="Not Found")
-    if full_path == "admin" or full_path.startswith("admin/"):
-        raise HTTPException(status_code=404, detail="Not Found")
-    if full_path.startswith("ws/"):
-        raise HTTPException(status_code=404, detail="Not Found")
-
-    static_root = settings.static_dir.resolve()
-    if _detect_spa_base(static_root) != "/":
-        raise HTTPException(status_code=404, detail="Not Found")
-
-    if full_path:
-        candidate = static_root / full_path
-        try:
-            resp = _spa_file_response(candidate, static_root, "/" + full_path)
-        except HTTPException:
-            raise
-        if resp is not None:
-            return resp
-        if full_path.startswith(("assets/", "icons/")):
-            raise HTTPException(status_code=404, detail="Not Found")
-    index_html = static_root / "index.html"
-    if index_html.is_file():
-        return FileResponse(
-            index_html, media_type="text/html", headers={"Cache-Control": "no-cache"}
-        )
-    raise HTTPException(status_code=404, detail="Not Found")
 
 
 def run():

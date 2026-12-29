@@ -17,12 +17,21 @@ const PRECACHE_URLS = [
   BASE + "icons/apple-touch-icon.png",
 ];
 
-// 1. 安装时预缓存基础核心资源
+// 1. 安装时预缓存基础核心资源（容错：受鉴权保护的页面返回 401 时跳过，不阻断 SW 安装）
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then((cache) =>
+        Promise.allSettled(
+          PRECACHE_URLS.map((url) =>
+            fetch(url, { credentials: "same-origin" }).then((res) => {
+              if (res && res.ok) return cache.put(url, res);
+              return undefined;
+            })
+          )
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });

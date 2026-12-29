@@ -2,14 +2,17 @@
   "use strict";
 
   var appEl = document.getElementById("app");
+  var dialogEl = document.getElementById("admin-dialog");
   var state = {
     session: null,
     csrf: "",
     view: "overview",
     users: [],
+    userQuery: "",
     siteSettings: null,
   };
 
+  // ---------------- 工具函数 ----------------
   function esc(value) {
     return String(value == null ? "" : value)
       .replace(/&/g, "&amp;")
@@ -19,21 +22,57 @@
       .replace(/'/g, "&#39;");
   }
 
+  var ICONS = {
+    book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
+    overview: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>',
+    users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    site: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/>',
+    shield: '<path d="M12 3l8 4v5c0 5-3.4 8.2-8 9-4.6-.8-8-4-8-9V7l8-4z"/><path d="M9 12l2 2 4-4"/>',
+    system: '<rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/>',
+    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>',
+    external: '<path d="M14 3h7v7"/><path d="M10 14L21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>',
+    plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    chevron: '<polyline points="6 9 12 15 18 9"/>',
+    arrowRight: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="13 6 19 12 13 18"/>',
+    search: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    alert: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12.5"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
+    warn: '<path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+    eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M10.6 10.6a2 2 0 1 0 2.8 2.8"/><path d="M9.9 4.2A10.6 10.6 0 0 1 12 4c6.5 0 10 8 10 8a17.6 17.6 0 0 1-2.8 4"/><path d="M6.6 6.6C3.9 8.5 2 12 2 12s3.5 8 10 8a9.8 9.8 0 0 0 5.4-1.6"/><line x1="2" y1="2" x2="22" y2="22"/>',
+    lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+  };
+
+  function icon(name) {
+    var body = ICONS[name] || "";
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + "</svg>";
+  }
+
+  function brandMarkHtml() {
+    return '<span class="brand-mark" aria-hidden="true">' + icon("book") + "</span>";
+  }
+
   function fmtTime(iso) {
     if (!iso) return "从未使用";
     var d = new Date(iso);
     if (isNaN(d.getTime())) return String(iso);
-    var abs = d.toLocaleString();
     var diff = Date.now() - d.getTime();
+    var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    var abs = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
     var rel = "";
     if (diff >= 0) {
       var sec = Math.floor(diff / 1000);
       if (sec < 60) rel = "刚刚";
       else if (sec < 3600) rel = Math.floor(sec / 60) + " 分钟前";
       else if (sec < 86400) rel = Math.floor(sec / 3600) + " 小时前";
-      else rel = Math.floor(sec / 86400) + " 天前";
+      else if (sec < 86400 * 30) rel = Math.floor(sec / 86400) + " 天前";
     }
-    return abs + (rel ? "（" + rel + "）" : "");
+    return rel ? abs + "（" + rel + "）" : abs;
   }
 
   async function api(path, options) {
@@ -67,7 +106,7 @@
       if (res.status === 401 && state.session) {
         state.session = null;
         state.csrf = "";
-        renderLogin();
+        renderLogin("登录会话已过期，请重新登录");
       }
       throw new Error(typeof detail === "string" ? detail : "请求失败 (HTTP " + res.status + ")");
     }
@@ -93,31 +132,243 @@
     }
   }
 
+  function flashButtonText(btn, label, restoreHtml, delay) {
+    if (!btn) return;
+    if (btn._flashTimer) clearTimeout(btn._flashTimer);
+    btn.innerHTML = icon("check") + "<span>" + esc(label) + "</span>";
+    btn._flashTimer = setTimeout(function () {
+      btn.innerHTML = restoreHtml;
+      btn._flashTimer = null;
+    }, delay || 1800);
+  }
+
+  function downloadTextFile(filename, content) {
+    try {
+      var blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    } catch (e) { /* ignore */ }
+  }
+
   function setAlert(el, msg, kind) {
     if (!el) return;
     if (!msg) {
       el.innerHTML = "";
       return;
     }
-    el.innerHTML = '<div class="alert ' + (kind || "error") + '">' + esc(msg) + "</div>";
+    var k = kind || "error";
+    var ic = k === "ok" ? "check" : k === "warn" ? "warn" : k === "info" ? "info" : "alert";
+    el.innerHTML = '<div class="alert ' + k + '" role="alert">' + icon(ic) + "<span>" + esc(msg) + "</span></div>";
   }
 
-  function showStepError(container, msg, kind) {
-    setAlert(container.querySelector(".form-alert"), msg, kind || "error");
+  function bindPasswordToggles(root) {
+    var btns = (root || document).querySelectorAll("button[data-toggle-pw]");
+    for (var i = 0; i < btns.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var id = btn.getAttribute("data-toggle-pw");
+          var input = document.getElementById(id);
+          if (!input) return;
+          var show = input.type === "password";
+          input.type = show ? "text" : "password";
+          btn.setAttribute("aria-pressed", show ? "true" : "false");
+          btn.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
+          btn.innerHTML = icon(show ? "eyeOff" : "eye");
+          input.focus();
+        });
+      })(btns[i]);
+    }
+  }
+
+  function passwordField(id, labelText, attrs) {
+    return (
+      '<label for="' + id + '">' + esc(labelText) + "</label>" +
+      '<div class="input-wrap">' +
+      '<input id="' + id + '" type="password" ' + (attrs || "") + ">" +
+      '<button type="button" class="toggle-vis" data-toggle-pw="' + id + '" aria-label="显示密码" aria-pressed="false">' +
+      icon("eye") + "</button></div>"
+    );
+  }
+
+  // ---------------- 原生 <dialog> 弹层管理器 ----------------
+  function ensureDialog() {
+    if (!dialogEl) {
+      dialogEl = document.createElement("dialog");
+      dialogEl.id = "admin-dialog";
+      dialogEl.className = "modal-dialog";
+      dialogEl.setAttribute("closedby", "any");
+      dialogEl.setAttribute("aria-labelledby", "admin-dialog-title");
+      document.body.appendChild(dialogEl);
+    }
+    if (!dialogEl._outsideBound) {
+      dialogEl._outsideBound = true;
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        var outside = function (e) {
+          var r = dialogEl.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        var pressedOutside = false;
+        dialogEl.addEventListener("pointerdown", function (e) { pressedOutside = outside(e); });
+        dialogEl.addEventListener("pointerup", function (e) {
+          if (pressedOutside && outside(e) && dialogEl.open) dialogEl.close();
+        });
+      }
+    }
+    return dialogEl;
+  }
+
+  function openConfirmDialog(opts) {
+    return new Promise(function (resolve) {
+      var d = ensureDialog();
+      var confirmClass = opts.danger ? "btn danger" : "btn";
+      var cancelFocus = opts.danger ? " autofocus" : "";
+      var confirmFocus = opts.danger ? "" : " autofocus";
+      d.innerHTML =
+        '<form method="dialog" class="dialog-inner">' +
+        '<h1 id="admin-dialog-title" class="dialog-title">' + esc(opts.title || "确认操作") + "</h1>" +
+        '<p class="dialog-body">' + esc(opts.message || "") + "</p>" +
+        '<div class="dialog-actions">' +
+        '<button type="submit" value="cancel" class="btn secondary"' + cancelFocus + ">取消</button>" +
+        '<button type="submit" value="confirm" class="' + confirmClass + '"' + confirmFocus + ">" + esc(opts.confirmLabel || "确认") + "</button>" +
+        "</div></form>";
+      var onClose = function () {
+        var result = d.returnValue === "confirm";
+        d.returnValue = "";
+        d.removeEventListener("close", onClose);
+        resolve(result);
+      };
+      d.addEventListener("close", onClose);
+      if (typeof d.showModal === "function") d.showModal();
+      else resolve(window.confirm(opts.message || opts.title || "确认操作？"));
+    });
+  }
+
+  function openEditUserDialog(user) {
+    return new Promise(function (resolve) {
+      var d = ensureDialog();
+      d.innerHTML =
+        '<form id="edit-user-form" class="dialog-inner">' +
+        '<h1 id="admin-dialog-title" class="dialog-title">编辑用户</h1>' +
+        '<div id="edit-user-alert"></div>' +
+        '<div class="form-row"><label for="edit-user-name">用户名称</label>' +
+        '<input id="edit-user-name" type="text" maxlength="64" value="' + esc(user.name) + '" required autofocus></div>' +
+        '<div class="form-row"><label for="edit-user-note">备注</label>' +
+        '<input id="edit-user-note" type="text" maxlength="200" value="' + esc(user.note || "") + '" placeholder="设备或用途说明（可留空）"></div>' +
+        '<div class="dialog-actions">' +
+        '<button type="button" id="edit-user-cancel" class="btn secondary">取消</button>' +
+        '<button type="submit" class="btn">保存修改</button>' +
+        "</div></form>";
+      var settled = false;
+      var finish = function (val) {
+        if (settled) return;
+        settled = true;
+        d.removeEventListener("close", onClose);
+        if (d.open) d.close();
+        d.returnValue = "";
+        resolve(val);
+      };
+      var onClose = function () { finish(null); };
+      d.addEventListener("close", onClose);
+      document.getElementById("edit-user-cancel").addEventListener("click", function () { finish(null); });
+      document.getElementById("edit-user-form").addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var name = document.getElementById("edit-user-name").value.trim();
+        var note = document.getElementById("edit-user-note").value.trim();
+        if (!name) {
+          setAlert(document.getElementById("edit-user-alert"), "用户名称不能为空");
+          return;
+        }
+        finish({ name: name, note: note });
+      });
+      if (typeof d.showModal === "function") d.showModal();
+      else finish(null);
+    });
+  }
+
+  // ---------------- 骨架屏（与各视图真实结构一致） ----------------
+  function skeletonOverview() {
+    return (
+      '<div aria-busy="true" aria-label="正在加载概览">' +
+      '<div class="stats">' +
+      '<div class="stat"><div class="skeleton" style="width:52%;height:12px;"></div><div class="skeleton" style="width:36%;height:26px;margin-top:10px;"></div></div>' +
+      '<div class="stat"><div class="skeleton" style="width:58%;height:12px;"></div><div class="skeleton" style="width:36%;height:26px;margin-top:10px;"></div></div>' +
+      '<div class="stat"><div class="skeleton" style="width:62%;height:12px;"></div><div class="skeleton" style="width:32%;height:26px;margin-top:10px;"></div></div>' +
+      '<div class="stat"><div class="skeleton" style="width:54%;height:12px;"></div><div class="skeleton" style="width:54%;height:26px;margin-top:10px;"></div></div>' +
+      "</div>" +
+      '<div class="quick-grid">' +
+      '<div class="quick-item" style="pointer-events:none;"><div class="skeleton" style="width:36px;height:36px;border-radius:10px;flex-shrink:0;"></div><div style="flex:1;"><div class="skeleton" style="width:45%;height:14px;"></div><div class="skeleton" style="width:72%;height:12px;margin-top:6px;"></div></div></div>' +
+      '<div class="quick-item" style="pointer-events:none;"><div class="skeleton" style="width:36px;height:36px;border-radius:10px;flex-shrink:0;"></div><div style="flex:1;"><div class="skeleton" style="width:42%;height:14px;"></div><div class="skeleton" style="width:68%;height:12px;margin-top:6px;"></div></div></div>' +
+      "</div></div>"
+    );
+  }
+
+  function skeletonUsers() {
+    var row =
+      "<tr>" +
+      '<td><div class="skeleton" style="width:88px;height:14px;"></div></td>' +
+      '<td><div class="skeleton" style="width:110px;height:20px;"></div></td>' +
+      '<td><div class="skeleton" style="width:46px;height:14px;"></div></td>' +
+      '<td><div class="skeleton" style="width:128px;height:14px;"></div></td>' +
+      '<td><div class="skeleton" style="width:108px;height:14px;"></div></td>' +
+      '<td><div class="skeleton" style="width:42px;height:14px;"></div></td>' +
+      '<td><div class="skeleton" style="width:140px;height:24px;"></div></td>' +
+      "</tr>";
+    return '<div class="table-wrap" aria-busy="true"><table><thead><tr><th>用户</th><th>Key 前缀</th><th>状态</th><th>最后使用</th><th>创建时间</th><th>节点</th><th>操作</th></tr></thead><tbody>' + row + row + row + "</tbody></table></div>";
+  }
+
+  function skeletonSite() {
+    return (
+      '<div class="card" aria-busy="true">' +
+      '<div class="skeleton" style="width:148px;height:16px;"></div>' +
+      '<div class="form-grid mt-4">' +
+      '<div><div class="skeleton" style="width:72px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
+      '<div><div class="skeleton" style="width:80px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
+      '<div><div class="skeleton" style="width:72px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
+      '<div><div class="skeleton" style="width:80px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
+      "</div></div>"
+    );
+  }
+
+  function skeletonSystem() {
+    return (
+      '<div class="card" aria-busy="true">' +
+      '<div class="skeleton" style="width:168px;height:16px;"></div>' +
+      '<div class="form-grid mt-4">' +
+      '<div class="stat"><div class="skeleton" style="width:56px;height:12px;"></div><div class="skeleton" style="width:80px;height:26px;margin-top:10px;"></div></div>' +
+      '<div class="stat"><div class="skeleton" style="width:56px;height:12px;"></div><div class="skeleton" style="width:80px;height:26px;margin-top:10px;"></div></div>' +
+      "</div>" +
+      '<div class="skeleton mt-4" style="width:164px;height:36px;border-radius:9px;"></div>' +
+      "</div>"
+    );
   }
 
   // ---------------- 登录 / 首次初始化 / 2FA ----------------
-  function renderFatal(message) {
+  function wrapAuth(innerHtml, opts) {
+    opts = opts || {};
     appEl.innerHTML =
-      '<div class="auth-card card">' +
-      '<h1 class="card-title">无法连接管理后台</h1>' +
-      '<div class="alert error">' + esc(message) + "</div>" +
-      '<button class="btn" id="retry-btn">重试</button></div>';
+      '<div class="auth-shell"><div class="auth-wrap' + (opts.wide ? " wide" : "") + '">' +
+      '<div class="auth-brand">' + brandMarkHtml() + "<span>LearnFlow 管理后台</span></div>" +
+      '<section class="auth-card">' + innerHtml + "</section>" +
+      (opts.foot ? '<p class="auth-foot">' + opts.foot + "</p>" : "") +
+      "</div></div>";
+  }
+
+  function renderFatal(message) {
+    wrapAuth(
+      '<div class="auth-head"><h1 class="card-title">无法连接管理后台</h1></div>' +
+      '<div class="alert error" role="alert">' + icon("alert") + "<span>" + esc(message) + "</span></div>" +
+      '<button class="btn full" id="retry-btn">重新连接</button>'
+    );
     document.getElementById("retry-btn").addEventListener("click", boot);
   }
 
   async function boot() {
-    appEl.innerHTML = '<div class="boot">正在加载管理后台…</div>';
     try {
       var sess = await api("/session");
       if (sess.needs_setup) {
@@ -135,28 +386,27 @@
   }
 
   function renderLogin(errorMsg) {
-    appEl.innerHTML =
-      '<div class="auth-card card">' +
-      '<h1 class="card-title">LearnFlow 管理后台</h1>' +
-      '<p class="card-desc">管理员登录 · 密码 + 2FA 二次验证</p>' +
-      '<div class="form-alert">' + (errorMsg ? '<div class="alert error">' + esc(errorMsg) + "</div>" : "") + "</div>" +
+    wrapAuth(
+      '<div class="auth-head"><h1 class="card-title">管理员登录</h1>' +
+      '<p class="card-desc">使用管理员账号和密码登录，随后完成两步验证。</p></div>' +
+      '<div class="form-alert">' + (errorMsg ? '<div class="alert error" role="alert">' + icon("alert") + "<span>" + esc(errorMsg) + "</span></div>" : "") + "</div>" +
       '<form id="login-form">' +
-      '<div class="form-row"><label for="login-username">管理员用户名</label>' +
-      '<input id="login-username" type="text" autocomplete="username" required></div>' +
-      '<div class="form-row"><label for="login-password">密码</label>' +
-      '<input id="login-password" type="password" autocomplete="current-password" required></div>' +
-      '<div class="right"><button class="btn" type="submit" id="login-submit">下一步</button></div>' +
-      "</form>" +
-      '<p class="hint mt-3">仅管理员可登录管理后台；普通用户只持有访问密钥，没有登录权限。</p>' +
-      "</div>";
+      '<div class="form-row"><label for="login-username">用户名</label>' +
+      '<input id="login-username" type="text" autocomplete="username" required autofocus></div>' +
+      '<div class="form-row">' + passwordField("login-password", "密码", 'autocomplete="current-password" required') + "</div>" +
+      '<div class="mt-4"><button class="btn full" type="submit" id="login-submit">继续验证</button></div>' +
+      "</form>",
+      { foot: '普通用户请前往 <a href="/app/">/app/</a> 使用访问密钥进入。' }
+    );
+    bindPasswordToggles(appEl);
     var form = document.getElementById("login-form");
     form.addEventListener("submit", async function (ev) {
       ev.preventDefault();
       var btn = document.getElementById("login-submit");
       btn.disabled = true;
       btn.textContent = "验证中…";
-      var container = form.closest(".card");
-      setAlert(container.querySelector(".form-alert"), "");
+      var alertEl = appEl.querySelector(".form-alert");
+      setAlert(alertEl, "");
       try {
         var res = await api("/login", {
           method: "POST",
@@ -168,30 +418,30 @@
         if (res.step === "totp") {
           renderTotpStep({ pending_token: res.pending_token });
         } else if (res.step === "enroll") {
-          renderEnroll(res, "/login/verify", "绑定 2FA");
+          renderEnroll(res, "/login/verify", "绑定并登录");
         } else {
           renderLogin("服务端返回了未知的登录步骤");
         }
       } catch (e) {
-        setAlert(container.querySelector(".form-alert"), e.message || "登录失败");
+        setAlert(alertEl, e.message || "登录失败");
         btn.disabled = false;
-        btn.textContent = "下一步";
+        btn.textContent = "继续验证";
       }
     });
   }
 
   function renderTotpStep(pending) {
-    appEl.innerHTML =
-      '<div class="auth-card card">' +
-      '<h1 class="card-title">两步验证</h1>' +
-      '<p class="card-desc">请输入验证器 App 中当前的 6 位动态验证码，或输入一个未使用的恢复码。</p>' +
+    wrapAuth(
+      '<div class="auth-head"><h1 class="card-title">两步验证</h1>' +
+      '<p class="card-desc">输入验证器中的 6 位动态码，或使用一个未用过的恢复码。</p></div>' +
       '<div class="form-alert"></div>' +
       '<form id="totp-form">' +
-      '<div class="form-row"><label for="totp-code">验证码 / 恢复码</label>' +
-      '<input id="totp-code" type="text" inputmode="text" autocomplete="one-time-code" placeholder="6 位数字或恢复码" required autofocus></div>' +
-      '<div class="right"><button class="btn secondary" type="button" id="totp-back">返回</button>' +
+      '<div class="form-row"><label for="totp-code">动态码或恢复码</label>' +
+      '<input id="totp-code" class="code-input" type="text" inputmode="text" autocomplete="one-time-code" placeholder="000000" required autofocus></div>' +
+      '<div class="right mt-4"><button class="btn secondary" type="button" id="totp-back">返回登录</button>' +
       '<button class="btn" type="submit" id="totp-submit">验证并登录</button></div>' +
-      "</form></div>";
+      "</form>"
+    );
     document.getElementById("totp-back").addEventListener("click", function () { renderLogin(); });
     var form = document.getElementById("totp-form");
     form.addEventListener("submit", async function (ev) {
@@ -199,8 +449,8 @@
       var btn = document.getElementById("totp-submit");
       btn.disabled = true;
       btn.textContent = "验证中…";
-      var container = form.closest(".card");
-      setAlert(container.querySelector(".form-alert"), "");
+      var alertEl = appEl.querySelector(".form-alert");
+      setAlert(alertEl, "");
       try {
         var res = await api("/login/verify", {
           method: "POST",
@@ -208,7 +458,7 @@
         });
         afterAuthSuccess(res, function () { renderShell(); });
       } catch (e) {
-        setAlert(container.querySelector(".form-alert"), e.message || "验证失败");
+        setAlert(alertEl, e.message || "验证失败");
         btn.disabled = false;
         btn.textContent = "验证并登录";
       }
@@ -226,19 +476,26 @@
   }
 
   function renderRecoveryCodes(codes, onDone) {
-    appEl.innerHTML =
-      '<div class="auth-card wide card">' +
-      '<h1 class="card-title">请立即保存恢复码</h1>' +
-      '<p class="card-desc">这些一次性恢复码用于丢失验证器时登录，<strong>仅显示这一次</strong>，请离线妥善保存。</p>' +
+    var copyHtml = icon("copy") + "<span>复制全部</span>";
+    wrapAuth(
+      '<div class="auth-head"><h1 class="card-title">保存一次性恢复码</h1>' +
+      '<p class="card-desc">丢失验证器时可用这些恢复码登录，<strong>仅显示这一次</strong>，请妥善保存到离线位置。</p></div>' +
       '<div class="recovery-codes">' + codes.map(function (c) { return "<code>" + esc(c) + "</code>"; }).join("") + "</div>" +
-      '<div class="actions"><button class="btn secondary" id="copy-codes">复制全部恢复码</button>' +
-      '<span id="copy-msg" class="hint"></span></div>' +
-      '<div class="mt-4"><label class="hint"><input type="checkbox" id="saved-check"> 我已把恢复码保存到安全位置</label></div>' +
-      '<div class="right mt-3"><button class="btn" id="recovery-continue" disabled>继续</button></div>' +
-      "</div>";
+      '<div class="actions">' +
+      '<button class="btn secondary small" id="copy-codes">' + copyHtml + "</button>" +
+      '<button class="btn secondary small" id="download-codes">' + icon("download") + "<span>下载 .txt</span></button>" +
+      "</div>" +
+      '<div class="divider"></div>' +
+      '<label class="checkbox-row"><input type="checkbox" id="saved-check"><span>我已将恢复码保存到安全位置</span></label>' +
+      '<div class="right mt-4"><button class="btn" id="recovery-continue" disabled>进入管理后台</button></div>',
+      { wide: true }
+    );
     document.getElementById("copy-codes").addEventListener("click", async function () {
       var ok = await copyText(codes.join("\n"));
-      document.getElementById("copy-msg").textContent = ok ? "已复制" : "复制失败，请手动记录";
+      if (ok) flashButtonText(this, "已复制", copyHtml);
+    });
+    document.getElementById("download-codes").addEventListener("click", function () {
+      downloadTextFile("learnflow-admin-recovery-codes.txt", codes.join("\n") + "\n");
     });
     var check = document.getElementById("saved-check");
     var cont = document.getElementById("recovery-continue");
@@ -247,33 +504,31 @@
   }
 
   function renderSetup() {
-    appEl.innerHTML =
-      '<div class="auth-card card">' +
-      '<h1 class="card-title">首次初始化管理员</h1>' +
-      '<p class="card-desc">请输入服务端启动日志中输出的一次性初始化码（或管理员预先配置的 <span class="mono">ADMIN_SETUP_TOKEN</span>），创建管理员账号并绑定 2FA。</p>' +
+    wrapAuth(
+      '<div class="auth-head"><h1 class="card-title">首次初始化管理员</h1>' +
+      '<p class="card-desc">从服务端启动日志获取一次性初始化码（或预先配置的 <span class="mono">ADMIN_SETUP_TOKEN</span>），创建管理员账号。</p></div>' +
       '<div class="form-alert"></div>' +
       '<form id="setup-form">' +
-      '<div class="form-row"><label for="setup-token">一次性初始化码</label>' +
-      '<input id="setup-token" type="password" autocomplete="off" required></div>' +
-      '<div class="form-row"><label for="setup-username">管理员用户名</label>' +
+      '<div class="form-row">' + passwordField("setup-token", "初始化码", 'autocomplete="off" required autofocus') + "</div>" +
+      '<div class="form-row"><label for="setup-username">用户名</label>' +
       '<input id="setup-username" type="text" value="admin" autocomplete="username" required></div>' +
-      '<div class="form-row"><label for="setup-password">设置密码（至少 8 位）</label>' +
-      '<input id="setup-password" type="password" autocomplete="new-password" minlength="8" required></div>' +
-      '<div class="form-row"><label for="setup-password2">确认密码</label>' +
-      '<input id="setup-password2" type="password" autocomplete="new-password" minlength="8" required></div>' +
-      '<div class="right"><button class="btn" type="submit" id="setup-submit">下一步：绑定 2FA</button></div>' +
-      "</form></div>";
+      '<div class="form-row">' + passwordField("setup-password", "密码", 'autocomplete="new-password" minlength="8" placeholder="至少 8 位" required') + "</div>" +
+      '<div class="form-row">' + passwordField("setup-password2", "确认密码", 'autocomplete="new-password" minlength="8" required') + "</div>" +
+      '<div class="mt-4"><button class="btn full" type="submit" id="setup-submit">创建账号并绑定 2FA</button></div>' +
+      "</form>"
+    );
+    bindPasswordToggles(appEl);
     var form = document.getElementById("setup-form");
     form.addEventListener("submit", async function (ev) {
       ev.preventDefault();
       var p1 = document.getElementById("setup-password").value;
       var p2 = document.getElementById("setup-password2").value;
-      var container = form.closest(".card");
-      if (p1 !== p2) { setAlert(container.querySelector(".form-alert"), "两次输入的密码不一致"); return; }
+      var alertEl = appEl.querySelector(".form-alert");
+      if (p1 !== p2) { setAlert(alertEl, "两次输入的密码不一致"); return; }
       var btn = document.getElementById("setup-submit");
       btn.disabled = true;
       btn.textContent = "创建中…";
-      setAlert(container.querySelector(".form-alert"), "");
+      setAlert(alertEl, "");
       try {
         var res = await api("/setup", {
           method: "POST",
@@ -283,48 +538,56 @@
             password: p1,
           },
         });
-        renderEnroll(res, "/setup/verify", "完成初始化并绑定 2FA");
+        renderEnroll(res, "/setup/verify", "完成绑定并进入后台");
       } catch (e) {
-        setAlert(container.querySelector(".form-alert"), e.message || "初始化失败");
+        setAlert(alertEl, e.message || "初始化失败");
         btn.disabled = false;
-        btn.textContent = "下一步：绑定 2FA";
+        btn.textContent = "创建账号并绑定 2FA";
       }
     });
   }
 
   function renderEnroll(enrollData, verifyPath, submitLabel) {
     var qrHtml = enrollData.qr_data_uri
-      ? '<img src="' + esc(enrollData.qr_data_uri) + '" alt="2FA 二维码">'
+      ? '<img src="' + esc(enrollData.qr_data_uri) + '" alt="2FA 二维码" width="176" height="176">'
       : "";
-    appEl.innerHTML =
-      '<div class="auth-card wide card">' +
-      '<h1 class="card-title">绑定 2FA 验证器</h1>' +
-      '<p class="card-desc">使用 Google Authenticator、Microsoft Authenticator、1Password 等验证器 App 扫描二维码；无法扫码则手动录入下方密钥。</p>' +
+    var copySecretHtml = icon("copy") + "<span>复制密钥</span>";
+    var copyUriHtml = icon("copy") + "<span>复制链接</span>";
+    wrapAuth(
+      '<div class="auth-head"><h1 class="card-title">绑定两步验证器</h1>' +
+      '<p class="card-desc">使用支持 TOTP 的验证器扫描二维码；若无法扫码，可手动录入下方密钥。</p></div>' +
       '<div class="form-alert"></div>' +
       '<div class="qr-box">' + qrHtml +
-      '<div><div class="hint">手动录入密钥</div><div class="secret" id="totp-secret">' + esc(enrollData.secret || "") + "</div>" +
-      '<div class="mt-3 actions"><button class="btn secondary small" id="copy-secret">复制密钥</button>' +
-      '<button class="btn secondary small" id="copy-uri">复制 otpauth 链接</button></div></div></div>' +
-      '<div class="mt-3"><label for="enroll-code">输入验证器当前 6 位验证码</label>' +
-      '<input id="enroll-code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" required autofocus></div>' +
-      '<div class="right mt-3"><button class="btn" id="enroll-submit">' + esc(submitLabel || "验证并绑定") + "</button></div>" +
-      "</div>";
-    var container = appEl.firstElementChild;
+      '<div class="qr-meta"><div class="hint" style="margin-top:0;">手动录入密钥</div>' +
+      '<div class="secret" id="totp-secret">' + esc(enrollData.secret || "") + "</div>" +
+      '<div class="mt-3 actions">' +
+      '<button type="button" class="btn secondary small" id="copy-secret">' + copySecretHtml + "</button>" +
+      '<button type="button" class="btn secondary small" id="copy-uri">' + copyUriHtml + "</button>" +
+      "</div></div></div>" +
+      '<form id="enroll-form">' +
+      '<div class="form-row"><label for="enroll-code">验证器当前的 6 位动态码</label>' +
+      '<input id="enroll-code" class="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" required autofocus></div>' +
+      '<div class="mt-4"><button type="submit" class="btn full" id="enroll-submit">' + esc(submitLabel || "验证并绑定") + "</button></div>" +
+      "</form>",
+      { wide: true }
+    );
+    var alertEl = appEl.querySelector(".form-alert");
     document.getElementById("copy-secret").addEventListener("click", async function () {
-      await copyText(enrollData.secret || "");
-      this.textContent = "已复制";
+      var ok = await copyText(enrollData.secret || "");
+      if (ok) flashButtonText(this, "已复制", copySecretHtml);
     });
     document.getElementById("copy-uri").addEventListener("click", async function () {
-      await copyText(enrollData.otpauth_uri || "");
-      this.textContent = "已复制";
+      var ok = await copyText(enrollData.otpauth_uri || "");
+      if (ok) flashButtonText(this, "已复制", copyUriHtml);
     });
-    document.getElementById("enroll-submit").addEventListener("click", async function () {
+    document.getElementById("enroll-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
       var code = document.getElementById("enroll-code").value.trim();
-      if (!code) { setAlert(container.querySelector(".form-alert"), "请输入验证码"); return; }
-      var btn = this;
+      if (!code) { setAlert(alertEl, "请输入 6 位动态码"); return; }
+      var btn = document.getElementById("enroll-submit");
       btn.disabled = true;
       btn.textContent = "验证中…";
-      setAlert(container.querySelector(".form-alert"), "");
+      setAlert(alertEl, "");
       try {
         var res = await api(verifyPath, {
           method: "POST",
@@ -332,44 +595,59 @@
         });
         afterAuthSuccess(res, renderShell);
       } catch (e) {
-        setAlert(container.querySelector(".form-alert"), e.message || "验证失败");
+        setAlert(alertEl, e.message || "验证失败");
         btn.disabled = false;
         btn.textContent = submitLabel || "验证并绑定";
       }
     });
   }
 
-  // ---------------- 管理主界面 ----------------
+  // ---------------- 管理主框架 ----------------
   var NAV_ITEMS = [
-    { id: "overview", label: "概览" },
-    { id: "users", label: "用户与 Key" },
-    { id: "site", label: "备案设置" },
-    { id: "admin", label: "管理员" },
-    { id: "system", label: "系统" },
+    { id: "overview", label: "概览", icon: "overview" },
+    { id: "users", label: "用户与密钥", icon: "users" },
+    { id: "site", label: "备案设置", icon: "site" },
+    { id: "admin", label: "管理员安全", icon: "shield" },
+    { id: "system", label: "系统更新", icon: "system" },
   ];
+
+  function goView(viewId) {
+    state.view = viewId;
+    renderShell();
+  }
 
   function renderShell() {
     appEl.innerHTML =
-      '<div class="topbar">' +
-      '<div class="brand">LearnFlow 管理后台<small>中转节点管理</small></div>' +
-      '<div class="topbar-right"><span>管理员：' + esc(state.session ? state.session.username : "") + "</span>" +
-      '<button class="btn secondary small" id="logout-btn">退出登录</button></div></div>' +
-      '<nav class="nav">' + NAV_ITEMS.map(function (n) {
-        return '<button data-view="' + n.id + '" class="' + (state.view === n.id ? "active" : "") + '">' + esc(n.label) + "</button>";
-      }).join("") + "</nav>" +
-      '<div id="view-root"></div>';
+      '<div class="topbar-wrap">' +
+      '<header class="topbar">' +
+      '<div class="brand">' + brandMarkHtml() + '<span>LearnFlow</span><small>管理后台</small></div>' +
+      '<div class="topbar-right">' +
+      '<a class="topbar-link" href="/app/" target="_blank" rel="noopener noreferrer">' + icon("external") + '<span class="link-text">用户端</span></a>' +
+      '<span class="admin-chip" title="当前登录管理员">' + icon("user") + "<span>" + esc(state.session ? state.session.username : "") + "</span></span>" +
+      '<button type="button" class="btn secondary small" id="logout-btn">' + icon("logout") + "<span>退出</span></button>" +
+      "</div></header>" +
+      '<div class="nav-bar"><nav class="nav" aria-label="后台导航">' + NAV_ITEMS.map(function (n) {
+        var active = state.view === n.id;
+        return (
+          '<button type="button" data-view="' + n.id + '"' +
+          (active ? ' class="active" aria-current="page"' : "") +
+          ">" + icon(n.icon) + "<span>" + esc(n.label) + "</span></button>"
+        );
+      }).join("") + "</nav></div></div>" +
+      '<main class="main-shell" id="view-root"></main>';
+
     document.getElementById("logout-btn").addEventListener("click", async function () {
       try { await api("/logout", { method: "POST" }); } catch (e) { /* ignore */ }
       state.session = null;
       state.csrf = "";
       state.users = [];
+      state.userQuery = "";
       renderLogin();
     });
-    var navButtons = document.querySelectorAll(".nav button[data-view]");
+    var navButtons = appEl.querySelectorAll(".nav button[data-view]");
     for (var i = 0; i < navButtons.length; i++) {
       navButtons[i].addEventListener("click", function () {
-        state.view = this.getAttribute("data-view");
-        renderShell();
+        goView(this.getAttribute("data-view"));
       });
     }
     var root = document.getElementById("view-root");
@@ -380,64 +658,102 @@
     else renderOverview(root);
   }
 
+  // ---------------- 概览 ----------------
   function renderOverview(root) {
-    root.innerHTML = '<div class="boot">正在加载概览…</div>';
+    root.innerHTML =
+      '<div class="page-head"><div><h1 class="page-title">运行概览</h1></div></div>' +
+      skeletonOverview();
     api("/overview").then(function (data) {
+      if (state.view !== "overview") return;
       root.innerHTML =
+        '<div class="page-head"><div><h1 class="page-title">运行概览</h1></div></div>' +
         '<div class="stats">' +
-        '<div class="stat"><div class="label">用户总数</div><div class="value">' + esc(data.user_count) + "</div></div>" +
-        '<div class="stat"><div class="label">启用中用户</div><div class="value">' + esc(data.enabled_user_count) + "</div></div>" +
-        '<div class="stat"><div class="label">在线中继节点 (Worker)</div><div class="value">' + esc(data.workers_online) + "</div></div>" +
-        '<div class="stat"><div class="label">服务端版本</div><div class="value">' + esc(data.server_version) + "</div></div></div>" +
-        '<div class="card"><h2 class="card-title">管理后台说明</h2>' +
-        '<p class="card-desc">管理后台只负责中转节点管理（用户/key、备案信息、管理员安全与在线更新）。<br>' +
-        "每个用户可独立配置自己的云端大模型 API 与 Key，并查看自己的 AI 用量；这些内容<strong>不会</strong>在管理后台展示。<br>" +
-        '普通用户访问入口为 <a href="/app/" target="_blank" rel="noopener">/app/</a>（需要访问 key）；对外公开首页为 <a href="/" target="_blank" rel="noopener">/</a>。</p></div>';
+        '<button type="button" class="stat clickable" data-go="users"><div class="label">用户总数</div><div class="value">' + esc(data.user_count) + "</div></button>" +
+        '<button type="button" class="stat clickable" data-go="users"><div class="label">启用中用户</div><div class="value">' + esc(data.enabled_user_count) + "</div></button>" +
+        '<div class="stat"><div class="label">在线中继节点</div><div class="value">' + esc(data.workers_online) + "</div></div>" +
+        '<button type="button" class="stat clickable" data-go="system"><div class="label">服务端版本</div><div class="value">v' + esc(String(data.server_version || "").replace(/^v/, "")) + "</div></button>" +
+        "</div>" +
+        '<div class="quick-grid">' +
+        '<button type="button" class="quick-item" data-go="users"><span class="quick-icon">' + icon("users") + '</span><span class="quick-text"><span class="quick-title">管理用户与密钥</span><span class="quick-desc">新增用户、启停账号或重新生成密钥</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></button>" +
+        '<button type="button" class="quick-item" data-go="site"><span class="quick-icon">' + icon("site") + '</span><span class="quick-text"><span class="quick-title">公开首页备案信息</span><span class="quick-desc">配置 ICP 与公安备案号及跳转链接</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></button>" +
+        '<a class="quick-item" href="/app/" target="_blank" rel="noopener noreferrer"><span class="quick-icon">' + icon("external") + '</span><span class="quick-text"><span class="quick-title">打开用户端 /app/</span><span class="quick-desc">需要有效访问密钥进入</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></a>" +
+        '<a class="quick-item" href="/" target="_blank" rel="noopener noreferrer"><span class="quick-icon">' + icon("book") + '</span><span class="quick-text"><span class="quick-title">查看公开首页 /</span><span class="quick-desc">检查悬浮卡片与底部备案展示</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></a>" +
+        "</div>" +
+        '<div class="privacy-note">' + icon("shield") + "<span>每位用户的云端大模型配置与 AI 用量均相互隔离且仅本人可见，管理后台不会读取或展示。</span></div>";
+
+      var goBtns = root.querySelectorAll("[data-go]");
+      for (var i = 0; i < goBtns.length; i++) {
+        goBtns[i].addEventListener("click", function () {
+          goView(this.getAttribute("data-go"));
+        });
+      }
     }).catch(function (e) {
-      root.innerHTML = '<div class="card"><div class="alert error">' + esc(e.message) + "</div></div>";
+      if (state.view !== "overview") return;
+      root.innerHTML =
+        '<div class="page-head"><div><h1 class="page-title">运行概览</h1></div></div>' +
+        '<div class="card"><div class="alert error" role="alert">' + icon("alert") + "<span>" + esc(e.message) + "</span></div>" +
+        '<button type="button" class="btn secondary small" id="retry-overview">重试</button></div>';
+      document.getElementById("retry-overview").addEventListener("click", function () { renderOverview(root); });
     });
   }
 
+  // ---------------- 用户与密钥 ----------------
   function renderKeyBox(container, key, note) {
+    if (!container) return;
+    var copyHtml = icon("copy") + "<span>复制密钥</span>";
     container.innerHTML =
       '<div class="key-reveal">' +
-      '<div class="alert warn" style="margin-bottom:8px;">' + esc(note || "完整密钥仅本次显示，请立即复制保存") + "</div>" +
+      '<div class="key-reveal-title">' + icon("warn") + "<span>" + esc(note || "完整密钥仅本次显示，请立即复制保存") + "</span></div>" +
       '<div class="key" id="revealed-key">' + esc(key) + "</div>" +
-      '<div class="actions"><button class="btn secondary small" id="copy-key-btn">复制密钥</button>' +
-      '<button class="btn secondary small" id="hide-key-btn">收起</button></div></div>';
-    document.getElementById("copy-key-btn").addEventListener("click", async function () {
+      '<div class="actions">' +
+      '<button type="button" class="btn small" id="copy-key-btn">' + copyHtml + "</button>" +
+      '<button type="button" class="btn secondary small" id="hide-key-btn">收起</button>' +
+      "</div></div>";
+    container.querySelector("#copy-key-btn").addEventListener("click", async function () {
       var ok = await copyText(key);
-      this.textContent = ok ? "已复制" : "复制失败";
+      if (ok) flashButtonText(this, "已复制", copyHtml);
     });
-    document.getElementById("hide-key-btn").addEventListener("click", function () { container.innerHTML = ""; });
+    container.querySelector("#hide-key-btn").addEventListener("click", function () {
+      container.innerHTML = "";
+    });
   }
 
   function renderUsers(root) {
     root.innerHTML =
-      '<div class="card"><h2 class="card-title">添加用户 / Key</h2>' +
-      '<p class="card-desc">用户只用访问 key（类似大模型 API key），没有登录管理后台的权限。留空自定义密钥则由服务端随机生成。</p>' +
+      '<div class="page-head"><div><h1 class="page-title">用户与密钥</h1></div></div>' +
+      '<details class="card card-details" id="create-user-details" open>' +
+      '<summary><span class="summary-left">' + icon("plus") + '<span>添加新用户</span></span><span class="summary-chevron">' + icon("chevron") + "</span></summary>" +
+      '<div class="details-body">' +
       '<div class="form-alert" id="user-form-alert"></div>' +
       '<form id="create-user-form">' +
       '<div class="form-grid">' +
-      '<div><label for="new-user-name">用户名称 *</label><input id="new-user-name" type="text" maxlength="64" placeholder="例如：小明" required></div>' +
-      '<div><label for="new-user-note">备注（可选）</label><input id="new-user-note" type="text" maxlength="200" placeholder="用途/设备说明"></div>' +
+      '<div><label for="new-user-name">名称 *</label><input id="new-user-name" type="text" maxlength="64" placeholder="例如：小明" required></div>' +
+      '<div><label for="new-user-note">备注</label><input id="new-user-note" type="text" maxlength="200" placeholder="设备或用途说明（选填）"></div>' +
       "</div>" +
-      '<div class="mt-3"><label for="new-user-key">自定义密钥（可选，留空随机生成）</label>' +
-      '<input id="new-user-key" type="text" maxlength="128" autocomplete="off" placeholder="留空推荐；自定义需 16-128 位字母/数字/下划线/点/波浪线/短横线">' +
-      '<div class="hint">默认生成 lfk_ 开头的高强度随机密钥，数据库只保存哈希。</div></div>' +
-      '<div class="right mt-3"><button class="btn" type="submit" id="create-user-btn">创建用户并生成 Key</button></div>' +
+      '<div class="mt-3"><label for="new-user-key">自定义密钥（选填）</label>' +
+      '<input id="new-user-key" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="留空自动生成 lfk_ 随机密钥">' +
+      '<div class="hint">自定义需 16–128 位字母、数字或 <span class="mono">. _ ~ -</span>；数据库仅保存哈希。</div></div>' +
+      '<div class="right mt-3"><button class="btn" type="submit" id="create-user-btn">' + icon("plus") + "<span>创建并生成密钥</span></button></div>" +
       "</form>" +
       '<div id="created-key-box" class="mt-3"></div>' +
-      "</div>" +
-      '<div class="card"><div class="actions" style="justify-content:space-between;margin-bottom:10px;">' +
-      '<div><h2 class="card-title" style="margin:0;">用户列表</h2><p class="card-desc" style="margin:2px 0 0;">最后使用时间由该用户任意 API / Worker 鉴权请求刷新</p></div>' +
-      '<button class="btn secondary small" id="refresh-users-btn">刷新</button></div>' +
-      '<div id="users-table"><div class="boot">正在加载用户列表…</div></div></div>';
+      "</div></details>" +
+      '<div class="card">' +
+      '<div class="card-head">' +
+      '<h2 class="card-title">用户列表</h2>' +
+      '<div class="toolbar">' +
+      '<div class="search-wrap">' + icon("search") + '<input id="user-search" type="search" value="' + esc(state.userQuery) + '" placeholder="筛选名称、备注或 Key" aria-label="筛选用户"></div>' +
+      '<button type="button" class="btn secondary small" id="refresh-users-btn">' + icon("refresh") + "<span>刷新</span></button>" +
+      "</div></div>" +
+      '<div id="rotate-key-box"></div>' +
+      '<div id="user-action-alert"></div>' +
+      '<div id="users-table">' + skeletonUsers() + "</div>" +
+      "</div>";
 
     var form = document.getElementById("create-user-form");
     form.addEventListener("submit", async function (ev) {
       ev.preventDefault();
       var btn = document.getElementById("create-user-btn");
+      var origHtml = btn.innerHTML;
       btn.disabled = true;
       btn.textContent = "创建中…";
       setAlert(document.getElementById("user-form-alert"), "");
@@ -456,8 +772,14 @@
         setAlert(document.getElementById("user-form-alert"), e.message || "创建失败");
       } finally {
         btn.disabled = false;
-        btn.textContent = "创建用户并生成 Key";
+        btn.innerHTML = origHtml;
       }
+    });
+
+    document.getElementById("user-search").addEventListener("input", function () {
+      state.userQuery = this.value;
+      var container = document.getElementById("users-table");
+      if (container) renderUsersTable(container);
     });
     document.getElementById("refresh-users-btn").addEventListener("click", loadUsersTable);
     loadUsersTable();
@@ -466,47 +788,74 @@
   async function loadUsersTable() {
     var container = document.getElementById("users-table");
     if (!container) return;
-    container.innerHTML = '<div class="boot">正在加载用户列表…</div>';
+    container.innerHTML = skeletonUsers();
     try {
       var res = await api("/users");
       state.users = res.users || [];
+      var details = document.getElementById("create-user-details");
+      if (details && state.users.length > 0 && !document.getElementById("created-key-box").innerHTML) {
+        details.open = false;
+      }
       renderUsersTable(container);
     } catch (e) {
-      container.innerHTML = '<div class="alert error">' + esc(e.message || "加载失败") + "</div>";
+      container.innerHTML = '<div class="alert error" role="alert">' + icon("alert") + "<span>" + esc(e.message || "加载失败") + "</span></div>";
     }
   }
 
   function renderUsersTable(container) {
     if (!state.users.length) {
-      container.innerHTML = '<p class="muted">暂无用户，请先在上方创建。</p>';
+      container.innerHTML = '<div class="empty-state">' + icon("users") + "<p>还没有用户，先在上方添加一个账号并生成密钥。</p></div>";
       return;
     }
-    var rows = state.users.map(function (u) {
+    var q = (state.userQuery || "").trim().toLowerCase();
+    var list = q
+      ? state.users.filter(function (u) {
+          return (
+            String(u.name || "").toLowerCase().indexOf(q) >= 0 ||
+            String(u.note || "").toLowerCase().indexOf(q) >= 0 ||
+            String(u.key_prefix || "").toLowerCase().indexOf(q) >= 0
+          );
+        })
+      : state.users;
+
+    if (!list.length) {
+      container.innerHTML = '<div class="empty-state">' + icon("search") + '<p>没有匹配「' + esc(state.userQuery) + "」的用户。</p></div>";
+      return;
+    }
+
+    var rows = list.map(function (u) {
       var status = u.enabled
-        ? '<span class="badge ok">启用</span>'
-        : '<span class="badge off">已禁用</span>';
+        ? '<span class="status-inline"><span class="dot ok"></span>启用</span>'
+        : '<span class="badge danger">已禁用</span>';
       var worker = u.worker_online
-        ? '<span class="badge ok">在线</span>'
-        : '<span class="badge off">离线</span>';
-      return "<tr>" +
-        '<td class="wrap"><strong>' + esc(u.name) + "</strong>" + (u.note ? '<div class="hint">' + esc(u.note) + "</div>" : "") + "</td>" +
-        '<td><span class="mono">' + esc(u.key_prefix) + "</span></td>" +
-        "<td>" + status + "</td>" +
-        '<td class="wrap">' + esc(fmtTime(u.last_used_at)) + (u.last_used_ip ? '<div class="hint">' + esc(u.last_used_ip) + "</div>" : "") + "</td>" +
-        "<td>" + esc(fmtTime(u.created_at)) + "</td>" +
-        "<td>" + worker + "</td>" +
-        '<td><div class="actions">' +
-        '<button class="btn secondary small" data-action="edit" data-id="' + esc(u.id) + '">编辑</button>' +
-        '<button class="btn secondary small" data-action="toggle" data-id="' + esc(u.id) + '">' + (u.enabled ? "禁用" : "启用") + "</button>" +
-        '<button class="btn secondary small" data-action="rotate" data-id="' + esc(u.id) + '">重新生成 Key</button>' +
-        "</div></td></tr>";
+        ? '<span class="status-inline"><span class="dot ok"></span>在线</span>'
+        : '<span class="status-inline muted"><span class="dot idle"></span>离线</span>';
+      var toggleBtn = u.enabled
+        ? '<button type="button" class="btn danger-outline small" data-action="toggle" data-id="' + esc(u.id) + '">禁用</button>'
+        : '<button type="button" class="btn secondary small" data-action="toggle" data-id="' + esc(u.id) + '">启用</button>';
+      return (
+        "<tr>" +
+        '<td class="wrap" data-label="用户"><div class="cell-val"><div class="user-name">' + esc(u.name) + "</div>" +
+        (u.note ? '<div class="user-note">' + esc(u.note) + "</div>" : "") + "</div></td>" +
+        '<td data-label="Key 前缀"><span class="key-chip">' + esc(u.key_prefix) + "</span></td>" +
+        '<td data-label="状态">' + status + "</td>" +
+        '<td class="wrap" data-label="最后使用"><div class="cell-val"><div>' + esc(fmtTime(u.last_used_at)) + "</div>" +
+        (u.last_used_ip ? '<div class="user-note mono">' + esc(u.last_used_ip) + "</div>" : "") + "</div></td>" +
+        '<td data-label="创建时间" style="white-space:nowrap;">' + esc(fmtTime(u.created_at)) + "</td>" +
+        '<td data-label="节点">' + worker + "</td>" +
+        '<td data-label="操作"><div class="actions">' +
+        '<button type="button" class="btn secondary small" data-action="edit" data-id="' + esc(u.id) + '">编辑</button>' +
+        toggleBtn +
+        '<button type="button" class="btn secondary small" data-action="rotate" data-id="' + esc(u.id) + '">重置密钥</button>' +
+        "</div></td></tr>"
+      );
     }).join("");
+
     container.innerHTML =
-      '<div id="rotate-key-box"></div>' +
-      '<div id="user-action-alert"></div>' +
-      '<div class="table-wrap"><table><thead><tr>' +
-      "<th>用户</th><th>Key 掩码</th><th>状态</th><th>最后使用时间</th><th>创建时间</th><th>中继节点</th><th>操作</th>" +
+      '<div class="table-wrap" tabindex="0" role="region" aria-label="用户列表"><table><thead><tr>' +
+      "<th>用户</th><th>Key 前缀</th><th>状态</th><th>最后使用</th><th>创建时间</th><th>节点</th><th>操作</th>" +
       "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+
     var buttons = container.querySelectorAll("button[data-action]");
     for (var i = 0; i < buttons.length; i++) {
       buttons[i].addEventListener("click", handleUserAction);
@@ -524,61 +873,76 @@
     try {
       if (action === "toggle") {
         var nextEnabled = !user.enabled;
-        if (!nextEnabled && !confirm("确定禁用用户「" + user.name + "」吗？禁用后其密钥立即失效，并断开已连接的中继节点。")) return;
+        if (!nextEnabled) {
+          var okDisable = await openConfirmDialog({
+            title: "禁用用户「" + user.name + "」？",
+            message: "禁用后其访问密钥会立即失效，已连接的中继节点也会被断开。",
+            confirmLabel: "禁用用户",
+            danger: true,
+          });
+          if (!okDisable) return;
+        }
         await api("/users/" + encodeURIComponent(userId), {
           method: "PATCH",
           body: { enabled: nextEnabled },
         });
         await loadUsersTable();
       } else if (action === "edit") {
-        var newName = prompt("修改用户名称：", user.name);
-        if (newName === null) return;
-        newName = newName.trim();
-        if (!newName) { alert("名称不能为空"); return; }
-        var newNote = prompt("修改备注（可留空）：", user.note || "");
-        if (newNote === null) return;
+        var edited = await openEditUserDialog(user);
+        if (!edited) return;
         await api("/users/" + encodeURIComponent(userId), {
           method: "PATCH",
-          body: { name: newName, note: newNote.trim() },
+          body: edited,
         });
         await loadUsersTable();
       } else if (action === "rotate") {
-        if (!confirm("确定重新生成用户「" + user.name + "」的密钥吗？旧密钥会立即失效，已连接的中继节点会被断开。")) return;
+        var okRotate = await openConfirmDialog({
+          title: "重置用户「" + user.name + "」的密钥？",
+          message: "旧密钥会立即失效，已连接的中继节点会被断开；新密钥仅显示一次。",
+          confirmLabel: "重置密钥",
+          danger: true,
+        });
+        if (!okRotate) return;
         var res = await api("/users/" + encodeURIComponent(userId) + "/rotate", {
           method: "POST",
           body: {},
         });
+        renderKeyBox(document.getElementById("rotate-key-box"), res.key, res.message);
         await loadUsersTable();
-        var box = document.getElementById("rotate-key-box");
-        if (box) renderKeyBox(box, res.key, res.message);
       }
     } catch (e) {
       setAlert(document.getElementById("user-action-alert") || alertEl, e.message || "操作失败");
     }
   }
 
+  // ---------------- 备案设置 ----------------
   function renderSite(root) {
-    root.innerHTML = '<div class="boot">正在加载备案设置…</div>';
+    root.innerHTML =
+      '<div class="page-head"><div><h1 class="page-title">备案设置</h1></div></div>' +
+      skeletonSite();
     api("/site-settings").then(function (res) {
+      if (state.view !== "site") return;
       var s = res.settings || {};
       root.innerHTML =
-        '<div class="card"><h2 class="card-title">公开首页备案信息</h2>' +
-        '<p class="card-desc">仅显示在对外首页（<a href="/" target="_blank" rel="noopener">/</a>）底部；登录后的用户 SPA（/app/）与管理后台不显示。留空备案号则不展示对应条目。</p>' +
+        '<div class="page-head"><div><h1 class="page-title">备案设置</h1></div></div>' +
+        '<div class="card">' +
+        '<p class="card-desc">仅显示在公开首页（<a href="/" target="_blank" rel="noopener noreferrer">/</a>）底部，留空则不展示对应条目。</p>' +
         '<div class="form-alert" id="site-alert"></div>' +
         '<form id="site-form">' +
         '<div class="form-grid">' +
         '<div><label for="icp-number">ICP 备案号</label>' +
-        '<input id="icp-number" type="text" maxlength="120" value="' + esc(s.icp_number || "") + '" placeholder="例如：京ICP备12345678号-1"></div>' +
+        '<input id="icp-number" type="text" maxlength="120" value="' + esc(s.icp_number || "") + '" placeholder="京ICP备12345678号-1"></div>' +
         '<div><label for="icp-url">ICP 备案链接</label>' +
         '<input id="icp-url" type="text" maxlength="500" value="' + esc(s.icp_url || "") + '" placeholder="https://beian.miit.gov.cn/"></div>' +
         '<div><label for="police-number">公安备案号</label>' +
-        '<input id="police-number" type="text" maxlength="120" value="' + esc(s.police_number || "") + '" placeholder="例如：京公网安备11010502000000号"></div>' +
+        '<input id="police-number" type="text" maxlength="120" value="' + esc(s.police_number || "") + '" placeholder="京公网安备11010502000000号"></div>' +
         '<div><label for="police-url">公安备案链接</label>' +
         '<input id="police-url" type="text" maxlength="500" value="' + esc(s.police_url || "") + '" placeholder="https://beian.mps.gov.cn/"></div>' +
         "</div>" +
-        '<div class="hint mt-3">链接必须为 http/https 地址；保存后立即生效。</div>' +
-        '<div class="right mt-3"><button class="btn" type="submit" id="site-save">保存备案设置</button></div>' +
+        '<div class="hint mt-3">链接仅支持 http 或 https，保存后立即生效。</div>' +
+        '<div class="right mt-4"><button class="btn" type="submit" id="site-save">保存备案信息</button></div>' +
         "</form></div>";
+
       var form = document.getElementById("site-form");
       form.addEventListener("submit", async function (ev) {
         ev.preventDefault();
@@ -597,40 +961,49 @@
             },
           });
           state.siteSettings = res2.settings;
-          setAlert(document.getElementById("site-alert"), res2.message || "已保存", "ok");
+          setAlert(document.getElementById("site-alert"), res2.message || "备案信息已保存", "ok");
         } catch (e) {
           setAlert(document.getElementById("site-alert"), e.message || "保存失败");
         } finally {
           btn.disabled = false;
-          btn.textContent = "保存备案设置";
+          btn.textContent = "保存备案信息";
         }
       });
     }).catch(function (e) {
-      root.innerHTML = '<div class="card"><div class="alert error">' + esc(e.message) + "</div></div>";
+      if (state.view !== "site") return;
+      root.innerHTML =
+        '<div class="page-head"><div><h1 class="page-title">备案设置</h1></div></div>' +
+        '<div class="card"><div class="alert error" role="alert">' + icon("alert") + "<span>" + esc(e.message) + "</span></div></div>";
     });
   }
 
+  // ---------------- 管理员安全 ----------------
   function renderAdminAccount(root) {
     root.innerHTML =
-      '<div class="card"><h2 class="card-title">修改管理员密码</h2>' +
-      '<p class="card-desc">当前管理员：' + esc(state.session ? state.session.username : "") + "。修改成功后其他已登录会话会全部退出。</p>" +
+      '<div class="page-head"><div><h1 class="page-title">管理员安全</h1></div></div>' +
+      '<div class="card"><h2 class="card-title">修改密码</h2>' +
+      '<p class="card-desc">修改后，其他已登录会话会立即退出。</p>' +
       '<div class="form-alert" id="pw-alert"></div>' +
       '<form id="pw-form">' +
+      '<div class="form-row">' + passwordField("pw-current", "当前密码", 'autocomplete="current-password" required') + "</div>" +
       '<div class="form-grid">' +
-      '<div><label for="pw-current">当前密码</label><input id="pw-current" type="password" autocomplete="current-password" required></div>' +
-      '<div><label for="pw-new">新密码（至少 8 位）</label><input id="pw-new" type="password" autocomplete="new-password" minlength="8" required></div>' +
+      '<div>' + passwordField("pw-new", "新密码", 'autocomplete="new-password" minlength="8" placeholder="至少 8 位" required') + "</div>" +
+      '<div>' + passwordField("pw-new2", "确认新密码", 'autocomplete="new-password" minlength="8" required') + "</div>" +
       "</div>" +
-      '<div class="form-row mt-3"><label for="pw-new2">确认新密码</label><input id="pw-new2" type="password" autocomplete="new-password" minlength="8" required></div>' +
-      '<div class="right mt-3"><button class="btn" type="submit" id="pw-save">修改密码</button></div>' +
+      '<div class="right mt-4"><button class="btn" type="submit" id="pw-save">更新密码</button></div>' +
       "</form></div>" +
       '<div class="card"><h2 class="card-title">重新生成 2FA 恢复码</h2>' +
-      '<p class="card-desc">需要输入当前验证器中的 6 位动态码；生成后旧恢复码全部失效，新恢复码仅显示一次。</p>' +
+      '<p class="card-desc">生成后旧恢复码全部失效，新恢复码仅显示一次。</p>' +
       '<div class="form-alert" id="rc-alert"></div>' +
-      '<div class="actions"><input id="rc-code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="当前 6 位 TOTP 验证码" style="max-width:220px;">' +
-      '<button class="btn secondary" id="rc-gen">生成新恢复码</button></div>' +
+      '<form id="rc-form" class="actions">' +
+      '<input id="rc-code" class="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位动态码" style="max-width:180px;">' +
+      '<button class="btn secondary" type="submit" id="rc-gen">生成新恢复码</button>' +
+      "</form>" +
       '<div id="rc-result" class="mt-3"></div>' +
-      '<p class="hint mt-3">如果丢失验证器与恢复码，请在服务器容器内执行 <span class="mono">python -m server.admin_cli reset-2fa &lt;用户名&gt;</span> 重置后重新登录绑定。</p>' +
+      '<p class="hint mt-3">若丢失验证器与恢复码，请在容器内执行 <span class="mono">python -m server.admin_cli reset-2fa &lt;用户名&gt;</span> 重置后重新绑定。</p>' +
       "</div>";
+
+    bindPasswordToggles(root);
 
     var pwForm = document.getElementById("pw-form");
     pwForm.addEventListener("submit", async function (ev) {
@@ -640,7 +1013,7 @@
       if (p1 !== p2) { setAlert(document.getElementById("pw-alert"), "两次输入的新密码不一致"); return; }
       var btn = document.getElementById("pw-save");
       btn.disabled = true;
-      btn.textContent = "保存中…";
+      btn.textContent = "更新中…";
       setAlert(document.getElementById("pw-alert"), "");
       try {
         var res = await api("/password", {
@@ -652,36 +1025,44 @@
         });
         state.csrf = res.csrf_token || state.csrf;
         if (Array.isArray(res.recovery_codes) && res.recovery_codes.length) {
-          renderRecoveryCodes(res.recovery_codes, function () { state.view = "overview"; renderShell(); });
+          renderRecoveryCodes(res.recovery_codes, function () { goView("overview"); });
           return;
         }
         pwForm.reset();
-        setAlert(document.getElementById("pw-alert"), res.message || "密码已修改", "ok");
+        setAlert(document.getElementById("pw-alert"), res.message || "密码已更新", "ok");
       } catch (e) {
-        setAlert(document.getElementById("pw-alert"), e.message || "修改失败");
+        setAlert(document.getElementById("pw-alert"), e.message || "更新失败");
       } finally {
         btn.disabled = false;
-        btn.textContent = "修改密码";
+        btn.textContent = "更新密码";
       }
     });
 
-    document.getElementById("rc-gen").addEventListener("click", async function () {
+    document.getElementById("rc-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
       var code = document.getElementById("rc-code").value.trim();
-      if (!code) { setAlert(document.getElementById("rc-alert"), "请输入当前 TOTP 验证码"); return; }
-      var btn = this;
+      if (!code) { setAlert(document.getElementById("rc-alert"), "请输入当前 6 位动态码"); return; }
+      var btn = document.getElementById("rc-gen");
       btn.disabled = true;
       setAlert(document.getElementById("rc-alert"), "");
       document.getElementById("rc-result").innerHTML = "";
       try {
         var res = await api("/recovery-codes", { method: "POST", body: { code: code } });
-        setAlert(document.getElementById("rc-alert"), res.message || "已生成", "ok");
+        setAlert(document.getElementById("rc-alert"), res.message || "新恢复码已生成", "ok");
         var codes = res.recovery_codes || [];
+        var copyHtml = icon("copy") + "<span>复制全部</span>";
         document.getElementById("rc-result").innerHTML =
           '<div class="recovery-codes">' + codes.map(function (c) { return "<code>" + esc(c) + "</code>"; }).join("") + "</div>" +
-          '<div class="actions"><button class="btn secondary small" id="rc-copy">复制全部恢复码</button></div>';
+          '<div class="actions">' +
+          '<button type="button" class="btn secondary small" id="rc-copy">' + copyHtml + "</button>" +
+          '<button type="button" class="btn secondary small" id="rc-dl">' + icon("download") + "<span>下载 .txt</span></button>" +
+          "</div>";
         document.getElementById("rc-copy").addEventListener("click", async function () {
-          await copyText(codes.join("\n"));
-          this.textContent = "已复制";
+          var ok = await copyText(codes.join("\n"));
+          if (ok) flashButtonText(this, "已复制", copyHtml);
+        });
+        document.getElementById("rc-dl").addEventListener("click", function () {
+          downloadTextFile("learnflow-admin-recovery-codes.txt", codes.join("\n") + "\n");
         });
         document.getElementById("rc-code").value = "";
       } catch (e) {
@@ -692,42 +1073,77 @@
     });
   }
 
+  // ---------------- 系统更新 ----------------
   function renderSystem(root) {
-    root.innerHTML = '<div class="boot">正在检查服务端版本…</div>';
+    root.innerHTML =
+      '<div class="page-head"><div><h1 class="page-title">系统更新</h1></div></div>' +
+      skeletonSystem();
     api("/system/version").then(function (v) {
+      if (state.view !== "system") return;
       var notes = v.release_notes || "";
+      var curVer = String(v.current_version || "").replace(/^v/, "");
+      var latestVer = String(v.latest_version || "").replace(/^v/, "");
+      var updateState = v.has_update
+        ? '<span class="badge warn">有新版本可用</span>'
+        : '<span class="status-inline"><span class="dot ok"></span>已是最新版本</span>';
+      var driverText = v.can_auto_update
+        ? '<span class="status-inline muted">支持在线更新（' + esc(v.update_driver) + "）</span>"
+        : '<span class="status-inline muted">需手动更新（' + esc(v.update_driver) + "）</span>";
+
       root.innerHTML =
-        '<div class="card"><h2 class="card-title">服务端版本与在线更新</h2>' +
-        '<p class="card-desc">仅管理员可在后台触发在线更新；普通用户密钥无权更新服务端。</p>' +
+        '<div class="page-head"><div><h1 class="page-title">系统更新</h1></div>' +
+        '<button type="button" class="btn secondary small" id="recheck-btn">' + icon("refresh") + "<span>重新检查</span></button></div>" +
+        '<div class="card">' +
         '<div class="form-grid">' +
-        '<div class="stat"><div class="label">当前版本</div><div class="value">' + esc(v.current_version) + "</div></div>" +
-        '<div class="stat"><div class="label">最新版本</div><div class="value">' + esc(v.latest_version) + "</div></div></div>" +
-        '<div class="mt-3">' + (v.has_update ? '<span class="badge warn">有新版本可用</span>' : '<span class="badge ok">已是最新</span>') +
-        (v.can_auto_update ? ' <span class="badge ok">支持在线更新（' + esc(v.update_driver) + "）</span>" : ' <span class="badge off">需手动更新（' + esc(v.update_driver) + "）</span>") + "</div>" +
-        (v.check_error ? '<div class="alert warn mt-3">检查更新失败：' + esc(v.check_error) + "</div>" : "") +
+        '<div class="stat"><div class="label">当前版本</div><div class="value">v' + esc(curVer) + "</div></div>" +
+        '<div class="stat"><div class="label">最新版本</div><div class="value">v' + esc(latestVer) + "</div></div>" +
+        "</div>" +
+        '<div class="status-row mt-3">' + updateState + '<span class="muted">·</span>' + driverText + "</div>" +
+        (v.check_error ? '<div class="alert warn mt-3" role="alert">' + icon("warn") + "<span>检查更新失败：" + esc(v.check_error) + "</span></div>" : "") +
         '<div class="form-alert mt-3" id="update-alert"></div>' +
-        '<div class="actions mt-3"><button class="btn" id="update-btn">立即在线更新服务端</button>' +
-        '<a href="' + esc(v.html_url || "#") + '" target="_blank" rel="noopener">查看 Release 页面</a></div>' +
-        (notes ? '<div class="mt-4"><div class="hint">更新说明（' + esc(v.release_title || "") + "）</div><pre class=\"mono\" style=\"white-space:pre-wrap;background:var(--bg);border:1px solid var(--border);border-radius:9px;padding:12px;max-height:280px;overflow:auto;\">" + esc(notes) + "</pre></div>" : "") +
+        '<div class="actions mt-3">' +
+        '<button type="button" class="btn" id="update-btn">触发在线更新</button>' +
+        (v.html_url && v.html_url !== "#"
+          ? '<a class="btn secondary" href="' + esc(v.html_url) + '" target="_blank" rel="noopener noreferrer">' + icon("external") + "<span>查看 Release</span></a>"
+          : "") +
+        "</div>" +
+        (notes
+          ? '<div class="mt-4"><div class="hint" style="margin-bottom:4px;">更新说明' + (v.release_title ? " · " + esc(v.release_title) : "") + '</div><pre class="release-notes">' + esc(notes) + "</pre></div>"
+          : "") +
         "</div>";
+
+      document.getElementById("recheck-btn").addEventListener("click", function () { renderSystem(root); });
       document.getElementById("update-btn").addEventListener("click", async function () {
-        if (!confirm("确定触发服务端在线更新吗？更新过程中服务会短暂重启。")) return;
+        var confirmed = await openConfirmDialog({
+          title: "触发服务端在线更新？",
+          message: "更新过程中服务会短暂重启，期间正在进行的请求可能会中断。",
+          confirmLabel: "开始更新",
+          danger: false,
+        });
+        if (!confirmed) return;
         var btn = this;
         btn.disabled = true;
         btn.textContent = "触发中…";
         setAlert(document.getElementById("update-alert"), "");
         try {
           var res = await api("/system/update", { method: "POST", body: {} });
-          setAlert(document.getElementById("update-alert"), (res.status || "") + "：" + (res.message || "已触发"), res.status === "triggered" ? "ok" : "warn");
+          setAlert(
+            document.getElementById("update-alert"),
+            (res.status || "") + "：" + (res.message || "已触发"),
+            res.status === "triggered" ? "ok" : "warn"
+          );
         } catch (e) {
           setAlert(document.getElementById("update-alert"), e.message || "触发失败");
         } finally {
           btn.disabled = false;
-          btn.textContent = "立即在线更新服务端";
+          btn.textContent = "触发在线更新";
         }
       });
     }).catch(function (e) {
-      root.innerHTML = '<div class="card"><div class="alert error">' + esc(e.message || "加载失败") + "</div></div>";
+      if (state.view !== "system") return;
+      root.innerHTML =
+        '<div class="page-head"><div><h1 class="page-title">系统更新</h1></div></div>' +
+        '<div class="card"><div class="alert error" role="alert">' + icon("alert") + "<span>" + esc(e.message || "加载失败") + "</span></div></div>";
     });
   }
 

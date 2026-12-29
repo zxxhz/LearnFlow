@@ -33,7 +33,6 @@ const SERVER_PROVIDER_PRESETS = [
   { label: "智谱 GLM", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
   { label: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
   { label: "Moonshot", base_url: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
-  { label: "Ollama 本地", base_url: "http://localhost:11434/v1", model: "qwen2.5:7b" },
 ];
 
 export default function RelaySettingsCard() {
@@ -176,6 +175,8 @@ export default function RelaySettingsCard() {
       setServerLlmSaveMsg("✅ 云端大模型配置已保存并持久化！");
       showToast("✅ 云端大模型配置已更新");
       refetchServerLlm();
+      qc.invalidateQueries({ queryKey: ["relay-config"] });
+      qc.invalidateQueries({ queryKey: ["relay-status"] });
       setTimeout(() => setServerLlmSaveMsg(""), 3000);
     } catch (e: any) {
       showToast(`❌ 保存失败: ${e.message}`);
@@ -1070,7 +1071,7 @@ export default function RelaySettingsCard() {
                     type="button"
                     disabled={syncingAction !== null || !enabled || activeStatus !== "connected"}
                     onClick={() => handleSync("pull")}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-750 disabled:opacity-50 transition"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50 transition"
                     title="从自建云端服务器拉取最新的课程、笔记和题库，安全合并到本地"
                   >
                     {syncingAction === "pull" ? (
@@ -1089,7 +1090,7 @@ export default function RelaySettingsCard() {
                     type="button"
                     disabled={syncingAction !== null || !enabled || activeStatus !== "connected"}
                     onClick={() => handleSync("push")}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-750 disabled:opacity-50 transition"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50 transition"
                     title="将本地最新的所有数据（课程大纲、学习进度、错题本）推送到云端自建服务器保存"
                   >
                     {syncingAction === "push" ? (

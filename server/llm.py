@@ -9,10 +9,8 @@
    - auto 模式：本地在线优先跑本地，本地离线平滑自动切换到云端模型，保障随时随地可用！
 """
 import asyncio
-import ipaddress
 import json
 import logging
-import socket
 from collections.abc import AsyncIterator
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -26,33 +24,27 @@ from server.tunnel import WorkerOfflineError, WorkerRequestTimeoutError, tunnel_
 logger = logging.getLogger("server.llm")
 
 
-def _estimate_prompt_tokens(system_prompt: str, messages: list[dict[str, str]]) -> int:
+def _estimate_prompt_tokens(system_prompt: str, messages: list[dict[str, Any]]) -> int:
     chars = len(system_prompt or "")
+    image_tokens = 0
     for m in messages or []:
-        if isinstance(m, dict):
-            chars += len(str(m.get("content") or ""))
-    return max(1, chars // 4)
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    chars += len(str(part or ""))
+                elif part.get("type") == "image_url":
+                    image_tokens += 256
+                else:
+                    chars += len(str(part.get("text") or ""))
+        else:
+            chars += len(str(content or ""))
+    return max(1, chars // 4 + image_tokens)
 
-_BLOCKED_HOSTNAMES = frozenset({"localhost", "watchtower", "metadata.google.internal"})
-
-
-def _is_disallowed_ip(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
-
-
-def validate_llm_base_url(base_url: str, *, resolve_dns: bool = False) -> str:
-    """校验服务端 LLM Base URL，阻断非 HTTP(S) 协议与内网/元数据 SSRF 目标。"""
+def validate_llm_base_url(base_url: str) -> str:
+    """校验服务端 LLM Base URL 必须是合法的 http/https 地址且不含内嵌认证信息。"""
     cleaned = (base_url or "").strip().rstrip("/")
     if not cleaned:
         raise ValueError("Base URL 不能为空")
@@ -61,28 +53,6 @@ def validate_llm_base_url(base_url: str, *, resolve_dns: bool = False) -> str:
         raise ValueError("Base URL 必须为合法的 http 或 https 地址")
     if parsed.username or parsed.password:
         raise ValueError("Base URL 不允许包含内嵌认证信息")
-
-    host = parsed.hostname.lower().rstrip(".")
-    if not settings.allow_private_llm_url:
-        if host in _BLOCKED_HOSTNAMES or host.endswith((".localhost", ".local", ".internal")):
-            raise ValueError("出于安全策略，禁止将云端 LLM Base URL 指向内网或保留域名")
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            pass
-        else:
-            if _is_disallowed_ip(host):
-                raise ValueError("出于安全策略，禁止将云端 LLM Base URL 指向内网/回环/链路本地 IP")
-
-        if resolve_dns:
-            try:
-                infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-            except socket.gaierror as exc:
-                raise ValueError("无法解析 Base URL 主机名") from exc
-            for info in infos:
-                addr = info[4][0]
-                if _is_disallowed_ip(addr):
-                    raise ValueError("Base URL 解析到内网或保留 IP，已被安全策略拦截")
     return cleaned
 
 
@@ -116,9 +86,7 @@ class ServerLLMService:
         if not target_model:
             return {"ok": False, "message": "Model 名称不能为空"}
         try:
-            target_base_url = await asyncio.to_thread(
-                validate_llm_base_url, target_base_url, resolve_dns=True
-            )
+            target_base_url = validate_llm_base_url(target_base_url)
         except ValueError as e:
             return {"ok": False, "message": str(e)}
 
@@ -162,7 +130,7 @@ class ServerLLMService:
 
     async def stream_chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         system_prompt: str = "你是一个专业、耐心的 AI 助教与智能导师 LearnFlow Tutor，回答生动、清晰、循序渐进。",
         model: Optional[str] = None,
         temperature: float = 0.7,
@@ -170,9 +138,7 @@ class ServerLLMService:
     ) -> AsyncIterator[str]:
         """向当前账号配置的 OpenAI 兼容接口发起流式对话，并记录用户私有 AI 用量。"""
         cfg = get_current_llm_config()
-        base_url = await asyncio.to_thread(
-            validate_llm_base_url, cfg["base_url"], resolve_dns=True
-        )
+        base_url = validate_llm_base_url(cfg["base_url"])
         api_key = cfg["api_key"]
         target_model = model or cfg["model"] or settings.server_llm_model
         url = f"{base_url}/chat/completions"

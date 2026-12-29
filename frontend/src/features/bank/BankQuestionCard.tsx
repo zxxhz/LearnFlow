@@ -7,7 +7,7 @@ import MarkdownLite from "../../components/MarkdownLite";
 import EditQuestionModal from "./EditQuestionModal";
 import BankMarkButtons from "./BankMarkButtons";
 import BankQuestionImages from "./BankQuestionImages";
-import { getAttemptConflictInfo, orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
+import { orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
 import { ApiError, api } from "../../lib/api";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
@@ -260,11 +260,8 @@ export default function BankQuestionCard({
       onAnswered(r, []);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
-        // 同 ID 已按原自评落库：409 携带判冲突端记录时直接使用；旧版本无 payload 再回查。
         try {
-          const conflictInfo = getAttemptConflictInfo(e);
-          const persisted =
-            conflictInfo?.attempt ?? (await api.banks.getAttempt(attemptId, question.id));
+          const persisted = await api.banks.getAttempt(attemptId, question.id);
           if (persisted.passed === selfPassed) {
             clearAttemptId(attemptIdsRef.current, attemptKey);
             setEssayText(persisted.user_answer || "");
@@ -405,6 +402,7 @@ export default function BankQuestionCard({
           {TYPE_LABEL[curQuestion.qtype] ?? curQuestion.qtype}
         </Badge>
         {curQuestion.difficulty && <span>难度：{curQuestion.difficulty}</span>}
+        {curQuestion.bank_name && <Badge color="blue">📑 {curQuestion.bank_name}</Badge>}
         {result && (
           <button
             type="button"

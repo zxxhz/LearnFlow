@@ -123,11 +123,6 @@ export default function ReaderPage() {
     queryFn: () => api.exercises.list(documentId!),
     enabled: !!documentId,
   });
-  const chapterBanksQuery = useQuery({
-    queryKey: ["banks", "chapter", documentId],
-    queryFn: () => api.banks.list(documentId!),
-    enabled: !!documentId,
-  });
 
   // 阅读时长心跳：页面可见时每 30s 上报一次（后端按本地日聚合，PRD §5.6 延伸）
   useEffect(() => {
@@ -940,37 +935,6 @@ export default function ReaderPage() {
             >
               🎮 闯关 {(exercisesQuery.data?.length ?? 0) > 0 && exercisesQuery.data!.length}
             </Button>
-            {(() => {
-              const chapterBanks = chapterBanksQuery.data ?? [];
-              if (chapterBanks.length === 0) return null;
-              if (chapterBanks.length === 1) {
-                const b = chapterBanks[0];
-                return (
-                  <Link
-                    to={`/bank/${b.id}`}
-                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-brand-700 hover:bg-brand-50 dark:text-brand-300 dark:hover:bg-brand-950/40 transition"
-                    title={`章节刷题：${b.name}`}
-                  >
-                    📝 章节刷题
-                    <span className="rounded-full bg-brand-100 dark:bg-brand-900/60 px-1.5 text-[10px]">
-                      {b.question_count}
-                    </span>
-                  </Link>
-                );
-              }
-              return (
-                <DropdownMenu
-                  label={`📝 章节刷题 (${chapterBanks.length}) ▾`}
-                  title={`章节刷题：${chapterBanks.map((b) => b.name).join(" / ")}`}
-                  triggerClassName="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-brand-700 hover:bg-brand-50 dark:text-brand-300 dark:hover:bg-brand-950/40 transition"
-                  items={chapterBanks.map((b) => ({
-                    label: `${b.name} · ${b.question_count} 题`,
-                    icon: "📝",
-                    onSelect: () => navigate(`/bank/${b.id}`),
-                  }))}
-                />
-              );
-            })()}
             <Button
               variant="ghost"
               className={`text-xs transition-colors ${

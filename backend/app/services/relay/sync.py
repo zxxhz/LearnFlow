@@ -19,6 +19,7 @@ from app.core.db import async_session_factory
 from app.models import (
     Annotation,
     BankAttempt,
+    BankCourse,
     BankQuestion,
     CodeExecution,
     Conversation,
@@ -105,7 +106,10 @@ async def collect_local_sync_payload(since: str | None = None) -> dict[str, Any]
             d_dict["content_md"] = load_document_markdown(d)
             documents.append(d_dict)
 
-        # 2. 题库与刷题流水
+        # 2. 题库课程、题库与刷题流水
+        bank_courses_res = await db.scalars(select(BankCourse))
+        bank_courses = [_model_to_dict(bc) for bc in bank_courses_res]
+
         banks_res = await db.scalars(select(QuestionBank))
         banks = [_model_to_dict(b) for b in banks_res]
 
@@ -187,6 +191,7 @@ async def collect_local_sync_payload(since: str | None = None) -> dict[str, Any]
         "since": since,
         "courses": courses,
         "documents": documents,
+        "bank_courses": bank_courses,
         "banks": banks,
         "bank_mastery_threshold": int(bank_mastery_threshold),
         "bank_questions": bank_questions,
@@ -338,6 +343,7 @@ async def pull_cloud_data_to_local(
 
         courses = data.get("courses") or []
         documents = data.get("documents") or []
+        bank_courses = data.get("bank_courses") or []
         banks = data.get("banks") or data.get("question_banks") or []
         bank_questions = data.get("bank_questions") or data.get("questions") or []
         bank_attempts = data.get("bank_attempts") or []
@@ -410,11 +416,24 @@ async def pull_cloud_data_to_local(
                     counts.setdefault("tombstoned_banks", 0)
                     counts["tombstoned_banks"] += res.rowcount or 0
 
+                # 题库课程墓碑：先解绑本地下属题库（刷新 updated_at），再删除题库课程
+                bc_tombs = sorted(tomb_by_kind.get("bank_course", set()))
+                for i in range(0, len(bc_tombs), 500):
+                    chunk = bc_tombs[i : i + 500]
+                    await db.execute(
+                        update(QuestionBank)
+                        .where(QuestionBank.bank_course_id.in_(chunk))
+                        .values(bank_course_id="", chapter_order=0, updated_at=utcnow_iso())
+                    )
+                    await db.execute(
+                        delete(BankCourse).where(BankCourse.id.in_(chunk))
+                    )
+
                 # 收到的全部墓碑落本地 SyncTombstone（P2-2）：即使本地没有对应行也
                 # 记录——随下次 push 传播给云端，防其他未同步设备的旧快照复活
                 #（服务端持久化墓碑拦截是主防线，本地落墓碑是纵深）
                 for kind, ids in tomb_by_kind.items():
-                    if kind in ("bank", "bank_question", "course", "document", "mindmap", "annotation", "misconception"):
+                    if kind in ("bank", "bank_course", "bank_question", "course", "document", "mindmap", "annotation", "misconception"):
                         await _record_tombstones(db, kind, sorted(ids))
 
                 # 课程域墓碑（P1-3）：复用 purge_course_data 的全量级联（练习/知识点/
@@ -424,6 +443,12 @@ async def pull_cloud_data_to_local(
 
                     for cid in sorted(tomb_by_kind.get("course", set())):
                         course = await db.get(Course, cid)
+                        # 即使本地已无该学习课程，也清理残留的 linked_course_id 引用
+                        await db.execute(
+                            update(BankCourse)
+                            .where(BankCourse.linked_course_id == cid)
+                            .values(linked_course_id="", updated_at=utcnow_iso())
+                        )
                         if course is None:
                             continue
                         # 课程删除后解除导图的课程关联（对齐 delete_course：避免列表页
@@ -841,6 +866,47 @@ async def pull_cloud_data_to_local(
                 if bid_q:
                     questions_by_bank.setdefault(bid_q, []).append(q)
 
+            # 先合并题库课程（新者胜），再合并题库
+            for bc in bank_courses:
+                bc_id = bc.get("id")
+                if not bc_id or str(bc_id) in tombstone_ids:
+                    continue
+                existing_bc = await db.get(BankCourse, bc_id, populate_existing=True)
+                cloud_bc = str(bc.get("updated_at") or "")
+                linked_cid = str(bc.get("linked_course_id") or "")[:32]
+                if linked_cid and linked_cid in tombstone_ids:
+                    linked_cid = ""
+                if existing_bc:
+                    local_bc = str(existing_bc.updated_at or "")
+                    if local_bc and (not cloud_bc or cloud_bc < local_bc):
+                        conflict_log.append({
+                            "kind": "bank_course",
+                            "id": str(bc_id),
+                            "local_updated_at": local_bc,
+                            "cloud_updated_at": cloud_bc,
+                            "resolution": "keep_local_pending_push",
+                        })
+                    else:
+                        existing_bc.name = bc.get("name", existing_bc.name)
+                        existing_bc.description = bc.get("description", existing_bc.description)
+                        if "linked_course_id" in bc:
+                            existing_bc.linked_course_id = linked_cid
+                        if cloud_bc:
+                            existing_bc.updated_at = cloud_bc
+                else:
+                    db.add(
+                        BankCourse(
+                            id=bc_id,
+                            name=bc.get("name", "未命名题库课程"),
+                            description=bc.get("description", ""),
+                            linked_course_id=linked_cid,
+                            created_at=bc.get("created_at") or utcnow_iso(),
+                            updated_at=cloud_bc or utcnow_iso(),
+                            user_id=bc.get("user_id", "local"),
+                        )
+                    )
+                    await db.flush()
+
             for b in banks:
                 bid = b.get("id")
                 if not bid:
@@ -869,18 +935,40 @@ async def pull_cloud_data_to_local(
                             existing_bank.source_file = b.get("source_file", existing_bank.source_file)
                             existing_bank.question_count = b.get("question_count", existing_bank.question_count)
                             existing_bank.ai_prompt = b.get("ai_prompt", existing_bank.ai_prompt)
+                            # 题库课程归属与章节顺序：云端旧快照缺键时保留本地，显式给出才覆盖
+                            if "bank_course_id" in b:
+                                inc_bc = str(b.get("bank_course_id") or "")[:32]
+                                if inc_bc and inc_bc in tombstone_ids:
+                                    inc_bc = ""
+                                existing_bank.bank_course_id = inc_bc
+                                if not inc_bc:
+                                    existing_bank.chapter_order = 0
+                            if "chapter_order" in b and existing_bank.bank_course_id:
+                                try:
+                                    existing_bank.chapter_order = max(0, int(b.get("chapter_order") or 0))
+                                except (TypeError, ValueError):
+                                    pass
                             # 章节挂靠：云端旧快照缺键时保留本地挂靠，显式给出（含空串）才覆盖
                             if "document_id" in b:
                                 existing_bank.document_id = str(b.get("document_id") or "")[:32]
                             if cloud_b:
                                 existing_bank.updated_at = cloud_b
                     else:
+                        inc_bc = str(b.get("bank_course_id") or "")[:32]
+                        if inc_bc and inc_bc in tombstone_ids:
+                            inc_bc = ""
+                        try:
+                            inc_order = max(0, int(b.get("chapter_order") or 0)) if inc_bc else 0
+                        except (TypeError, ValueError):
+                            inc_order = 0
                         new_bank = QuestionBank(
                             id=bid,
                             name=b.get("name", "未命名题库"),
                             source_file=b.get("source_file", ""),
                             question_count=b.get("question_count", 0),
                             ai_prompt=b.get("ai_prompt", ""),
+                            bank_course_id=inc_bc,
+                            chapter_order=inc_order,
                             document_id=str(b.get("document_id") or "")[:32],
                             created_at=b.get("created_at") or utcnow_iso(),
                             updated_at=str(b.get("updated_at") or "") or utcnow_iso(),

@@ -47,6 +47,7 @@ def _clamp_mastery_threshold(value: Any) -> Optional[int]:
 class SyncPushPayload(BaseModel):
     courses: Optional[list[dict[str, Any]]] = None
     documents: Optional[list[dict[str, Any]]] = None
+    bank_courses: Optional[list[dict[str, Any]]] = None
     banks: Optional[list[dict[str, Any]]] = None
     question_banks: Optional[list[dict[str, Any]]] = None
     bank_questions: Optional[list[dict[str, Any]]] = None
@@ -157,14 +158,6 @@ async def sync_pull(_: bool = Depends(require_token)):
         ) from e
 
 
-def _mask_key(key: str) -> str:
-    if not key:
-        return ""
-    if len(key) <= 8:
-        return "******"
-    return f"{key[:3]}****{key[-4:]}"
-
-
 class AiModeTestRequest(BaseModel):
     server_llm_base_url: Optional[str] = None
     server_llm_api_key: Optional[str] = None
@@ -191,6 +184,7 @@ def _ai_mode_payload(cfg: dict[str, Any], include_usage: bool = True) -> dict[st
 
 
 @router.get("/ai-mode")
+@router.get("/server-llm")
 async def get_ai_mode():
     """获取当前账号的 AI 执行模式、私有云端大模型配置与个人 AI 用量。"""
     return _ai_mode_payload(get_current_llm_config())
@@ -198,6 +192,8 @@ async def get_ai_mode():
 
 @router.post("/ai-mode")
 @router.put("/ai-mode")
+@router.post("/server-llm")
+@router.put("/server-llm")
 async def update_ai_mode(
     req: AiModeUpdateRequest,
     _: bool = Depends(require_token),
@@ -208,9 +204,7 @@ async def update_ai_mode(
         updates["ai_mode"] = req.ai_mode
     if req.server_llm_base_url is not None:
         try:
-            updates["server_llm_base_url"] = validate_llm_base_url(
-                req.server_llm_base_url, resolve_dns=False
-            )
+            updates["server_llm_base_url"] = validate_llm_base_url(req.server_llm_base_url)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
     if req.server_llm_api_key is not None:
@@ -231,6 +225,7 @@ async def get_ai_usage(days: int = 30, _: bool = Depends(require_token)):
 
 
 @router.post("/ai-mode/test")
+@router.post("/server-llm/test")
 async def test_server_llm_connection(
     req: AiModeTestRequest,
     _: bool = Depends(require_token),

@@ -1,6 +1,6 @@
-// 题库列表：题库卡片 / 章节挂靠与筛选 / 两步导入（预览→确认，支持多题库备份 JSON）/ 删除
-import { useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+// 题库列表页：第一区「题库课程 → 多章节题库」，第二区「独立题库」；支持新建/编辑/删除课程与两步导入
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import {
@@ -14,69 +14,269 @@ import {
   Modal,
   Select,
   Spinner,
+  Textarea,
 } from "../../components/ui";
-import type { Bank, BankAnalysis, BankChapterOption } from "../../lib/types";
+import type { Bank, BankAnalysis, BankCourse, BankLinkedCourseOption } from "../../lib/types";
 import BankPromptModal from "./BankPromptModal";
 import PasteImportModal from "./PasteImportModal";
 import ReplaceBankModal from "./ReplaceBankModal";
 import { BANK_FILE_ACCEPT, BANK_FILE_SUPPORT_TEXT, TYPE_LABEL } from "./bankUtils";
 import { showToast } from "../../lib/toast";
 
-/** 章节挂靠下拉：选项按课程分组（课程 → 章节） */
-export function ChapterSelect({
-  options,
+/** 题库课程选择下拉（空串 = 独立题库） */
+export function BankCourseSelect({
+  courses,
   value,
   onChange,
   disabled,
-  placeholder = "不挂靠（独立题库）",
+  placeholder = "不归入课程（独立题库）",
 }: {
-  options: BankChapterOption[];
+  courses: BankCourse[];
   value: string;
-  onChange: (documentId: string) => void;
+  onChange: (courseId: string) => void;
   disabled?: boolean;
   placeholder?: string;
 }) {
-  const groups = useMemo(() => {
-    const m = new Map<string, { title: string; items: BankChapterOption[] }>();
-    for (const opt of options) {
-      const g = m.get(opt.course_id) ?? { title: opt.course_title, items: [] };
-      g.items.push(opt);
-      m.set(opt.course_id, g);
-    }
-    return Array.from(m.entries());
-  }, [options]);
   return (
     <Select
       value={value}
       disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
       className="text-xs"
-      aria-label="挂靠章节"
+      aria-label="归属题库课程"
     >
       <option value="">{placeholder}</option>
-      {groups.map(([cid, g]) => (
-        <optgroup key={cid} label={g.title}>
-          {g.items.map((opt) => (
-            <option key={opt.document_id} value={opt.document_id}>
-              第 {opt.chapter_index} 章 · {opt.document_title}
-            </option>
-          ))}
-        </optgroup>
+      {courses.map((c) => (
+        <option key={c.id} value={c.id}>
+          📚 {c.name}（{c.chapter_count} 章）
+        </option>
       ))}
     </Select>
   );
 }
 
+/** 新建 / 编辑题库课程弹窗 */
+export function BankCourseFormModal({
+  open,
+  course,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  course?: BankCourse | null;
+  onClose: () => void;
+  onSaved?: (saved: BankCourse) => void;
+}) {
+  const qc = useQueryClient();
+  const isEdit = !!course;
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [linkedCourseId, setLinkedCourseId] = useState("");
+  const [error, setError] = useState("");
+
+  const { data: courseOptions } = useQuery({
+    queryKey: ["bank-course-options"],
+    queryFn: api.banks.courseOptions,
+    staleTime: 30_000,
+    enabled: open,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    setName(course?.name ?? "");
+    setDescription(course?.description ?? "");
+    setLinkedCourseId(course?.linked_course_id ?? "");
+    setError("");
+  }, [open, course]);
+
+  const save = useMutation({
+    mutationFn: () =>
+      isEdit
+        ? api.banks.updateCourse(course!.id, {
+            name: name.trim(),
+            description: description.trim(),
+            linked_course_id: linkedCourseId,
+          })
+        : api.banks.createCourse({
+            name: name.trim(),
+            description: description.trim(),
+            linked_course_id: linkedCourseId,
+          }),
+    onSuccess: (saved) => {
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+      qc.invalidateQueries({ queryKey: ["bank-course", saved.id] });
+      qc.invalidateQueries({ queryKey: ["banks"] });
+      showToast(isEdit ? "✅ 题库课程已更新" : "✅ 已新建题库课程");
+      onSaved?.(saved);
+      onClose();
+    },
+    onError: (e) => setError((e as Error).message),
+  });
+
+  const options: BankLinkedCourseOption[] = courseOptions ?? [];
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={isEdit ? `✏️ 编辑题库课程` : "📚 新建题库课程"}
+      width="max-w-md"
+    >
+      <div className="space-y-3 text-xs">
+        <div>
+          <label className="mb-1 block font-medium text-gray-700 dark:text-gray-300">
+            课程名称
+          </label>
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="例如：计算机网络、操作系统、C++ 进阶"
+            autoFocus
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && name.trim() && !save.isPending) save.mutate();
+            }}
+          />
+        </div>
+        <div>
+          <label className="mb-1 block font-medium text-gray-700 dark:text-gray-300">
+            简介（可选）
+          </label>
+          <Textarea
+            rows={2}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="例如：期末复习 / 考研真题分章题库"
+            className="text-xs"
+          />
+        </div>
+        <div>
+          <label className="mb-1 block font-medium text-gray-700 dark:text-gray-300">
+            关联学习课程（可选）
+          </label>
+          <Select
+            value={linkedCourseId}
+            onChange={(e) => setLinkedCourseId(e.target.value)}
+            className="text-xs"
+            aria-label="关联学习课程"
+          >
+            <option value="">不关联学习课程（纯独立题库）</option>
+            {options.map((opt) => (
+              <option key={opt.course_id} value={opt.course_id}>
+                🎓 {opt.course_title}
+              </option>
+            ))}
+          </Select>
+          <p className="mt-1 text-[11px] text-gray-400 dark:text-gray-500">
+            关联后，会在对应学习课程详情页显示本套题库入口；不会与讲义章节绑定。
+          </p>
+        </div>
+        {error && <ErrorText>{error}</ErrorText>}
+        <div className="flex justify-end gap-2 pt-2">
+          <Button variant="secondary" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            disabled={!name.trim() || save.isPending}
+            onClick={() => save.mutate()}
+          >
+            {save.isPending ? <Spinner className="h-3.5 w-3.5" /> : isEdit ? "保存" : "创建"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** 删除题库课程确认弹窗：默认保留章节为独立题库，也可勾选连同章节删除 */
+export function DeleteBankCourseModal({
+  course,
+  onClose,
+  onDeleted,
+}: {
+  course: BankCourse | null;
+  onClose: () => void;
+  onDeleted?: () => void;
+}) {
+  const qc = useQueryClient();
+  const [deleteBanks, setDeleteBanks] = useState(false);
+
+  useEffect(() => {
+    if (course) setDeleteBanks(false);
+  }, [course]);
+
+  const remove = useMutation({
+    mutationFn: ({ id, delBanks }: { id: string; delBanks: boolean }) =>
+      api.banks.deleteCourse(id, delBanks),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+      qc.invalidateQueries({ queryKey: ["banks"] });
+      showToast(deleteBanks ? "✅ 已删除题库课程及下属章节" : "✅ 已删除题库课程（章节已转为独立题库）");
+      onClose();
+      onDeleted?.();
+    },
+    onError: (e) => {
+      showToast(`❌ ${(e as Error).message}`);
+      onClose();
+    },
+  });
+
+  return (
+    <Modal
+      open={!!course}
+      onClose={onClose}
+      title="删除题库课程"
+      width="max-w-sm"
+    >
+      <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300">
+        确定删除题库课程「<span className="font-semibold">{course?.name}</span>」？
+      </p>
+      {(course?.chapter_count ?? 0) > 0 && (
+        <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-lg border border-gray-200 bg-gray-50/70 p-2.5 text-xs dark:border-gray-700 dark:bg-gray-800/50">
+          <input
+            type="checkbox"
+            checked={deleteBanks}
+            onChange={(e) => setDeleteBanks(e.target.checked)}
+            className="mt-0.5 rounded text-red-600 focus:ring-red-500"
+          />
+          <span className="text-gray-700 dark:text-gray-300">
+            同时删除下属 <span className="font-semibold">{course?.chapter_count}</span> 个章节题库及全部作答记录
+            <span className="mt-0.5 block text-[11px] text-gray-400">
+              不勾选时，这些章节题库会安全保留在「独立题库」列表中。
+            </span>
+          </span>
+        </label>
+      )}
+      <div className="mt-4 flex justify-end gap-2">
+        <Button variant="secondary" onClick={onClose}>
+          取消
+        </Button>
+        <Button
+          variant={deleteBanks ? "danger" : "primary"}
+          disabled={remove.isPending}
+          onClick={() => course && remove.mutate({ id: course.id, delBanks: deleteBanks })}
+        >
+          {remove.isPending ? <Spinner className="h-3.5 w-3.5" /> : "确认删除"}
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
 export default function BankListPage() {
   const qc = useQueryClient();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const documentFilter = searchParams.get("document_id") || "";
-  const { data: data, isLoading, error } = useQuery({ queryKey: ["banks"], queryFn: () => api.banks.list() });
-  const { data: chapterOptions } = useQuery({
-    queryKey: ["bank-chapter-options"],
-    queryFn: api.banks.chapterOptions,
-    staleTime: 30_000,
+  const { data: coursesData, isLoading: loadingCourses, error: coursesError } = useQuery({
+    queryKey: ["bank-courses"],
+    queryFn: () => api.banks.listCourses(),
   });
+  const { data: banksData, isLoading: loadingBanks, error: banksError } = useQuery({
+    queryKey: ["banks"],
+    queryFn: () => api.banks.list(),
+  });
+
+  const [courseFormOpen, setCourseFormOpen] = useState(false);
+  const [editCourseTarget, setEditCourseTarget] = useState<BankCourse | null>(null);
+  const [deleteCourseTarget, setDeleteCourseTarget] = useState<BankCourse | null>(null);
+
   const [importOpen, setImportOpen] = useState(false);
   const [pasteImportOpen, setPasteImportOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Bank | null>(null);
@@ -84,25 +284,26 @@ export default function BankListPage() {
   const [renameValue, setRenameValue] = useState("");
   const [promptTarget, setPromptTarget] = useState<Bank | null>(null);
   const [replaceTarget, setReplaceTarget] = useState<Bank | null>(null);
-  const [bindTarget, setBindTarget] = useState<Bank | null>(null);
+  const [moveTarget, setMoveTarget] = useState<Bank | null>(null);
 
   const rename = useMutation({
     mutationFn: ({ id, name }: { id: string; name: string }) => api.banks.rename(id, name),
     onSuccess: () => {
       setRenameTarget(null);
       qc.invalidateQueries({ queryKey: ["banks"] });
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
     },
     onError: (e) => showToast(`❌ ${(e as Error).message}`),
   });
 
-  const bindChapter = useMutation({
-    mutationFn: ({ id, documentId }: { id: string; documentId: string }) =>
-      api.banks.update(id, { document_id: documentId }),
+  const moveBank = useMutation({
+    mutationFn: ({ id, bankCourseId }: { id: string; bankCourseId: string }) =>
+      api.banks.update(id, { bank_course_id: bankCourseId }),
     onSuccess: (updated) => {
-      setBindTarget(null);
+      setMoveTarget(null);
       qc.invalidateQueries({ queryKey: ["banks"] });
-      qc.invalidateQueries({ queryKey: ["banks", "chapter"] });
-      showToast(updated.document_id ? "✅ 已挂靠到章节" : "✅ 已解除章节挂靠");
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+      showToast(updated.bank_course_id ? `✅ 已移入「${updated.bank_course_name || "题库课程"}」` : "✅ 已移出为独立题库");
     },
     onError: (e) => showToast(`❌ ${(e as Error).message}`),
   });
@@ -112,6 +313,7 @@ export default function BankListPage() {
     onSuccess: () => {
       setDeleteTarget(null);
       qc.invalidateQueries({ queryKey: ["banks"] });
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
     },
     onError: (e) => {
       setDeleteTarget(null);
@@ -119,19 +321,29 @@ export default function BankListPage() {
     },
   });
 
-  const options = chapterOptions ?? [];
-  const filtered = useMemo(() => {
-    const list = data ?? [];
-    if (!documentFilter) return list;
-    return list.filter((b) => (b.document_id || "") === documentFilter);
-  }, [data, documentFilter]);
-  const activeChapter = options.find((o) => o.document_id === documentFilter);
+  const courses = coursesData ?? [];
+  const standaloneBanks = useMemo(
+    () => (banksData ?? []).filter((b) => !b.bank_course_id),
+    [banksData],
+  );
+  const isLoading = loadingCourses || loadingBanks;
+  const error = coursesError || banksError;
 
   return (
     <div className="mx-auto max-w-5xl p-8">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">🎯 题库刷题</h1>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            onClick={() => {
+              setEditCourseTarget(null);
+              setCourseFormOpen(true);
+            }}
+            className="text-xs"
+          >
+            + 新建题库课程
+          </Button>
           <Button variant="secondary" onClick={() => setPasteImportOpen(true)} className="text-xs">
             📋 粘贴文本切题
           </Button>
@@ -141,27 +353,8 @@ export default function BankListPage() {
         </div>
       </div>
       <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-        支持粘贴任意杂乱试题文本一键智能切题，或导入 {BANK_FILE_SUPPORT_TEXT} 题库文件（表格 / JSON / 多题库备份 JSON / Markdown / 文本 / PDF 文字层），随机组轮作答，错题自动入池。可把题库挂靠到课程章节，在课程详情/阅读页直达「章节刷题」。
+        在刷题模块按「题库课程 → 多个章节题库」自由组织，不依赖学习课程的讲义章节；支持跨章节全课刷题、错题汇总与模考，也可导入 {BANK_FILE_SUPPORT_TEXT} 或多题库备份 JSON。
       </p>
-
-      {activeChapter && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-brand-200 dark:border-brand-800 bg-brand-50/60 dark:bg-brand-950/30 px-3 py-2 text-xs text-brand-800 dark:text-brand-300">
-          <span>
-            📖 当前筛选：{activeChapter.course_title} / 第 {activeChapter.chapter_index} 章 · {activeChapter.document_title}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              const next = new URLSearchParams(searchParams.toString());
-              next.delete("document_id");
-              setSearchParams(next, { replace: true });
-            }}
-            className="ml-auto rounded border border-brand-300 bg-white px-2 py-0.5 text-brand-700 hover:bg-brand-100 dark:border-brand-700 dark:bg-gray-900 dark:text-brand-300"
-          >
-            显示全部题库
-          </button>
-        </div>
-      )}
 
       {isLoading ? (
         <div className="mt-10 flex justify-center">
@@ -169,117 +362,261 @@ export default function BankListPage() {
         </div>
       ) : error ? (
         <ErrorText>{(error as Error).message}</ErrorText>
-      ) : !data || data.length === 0 ? (
+      ) : courses.length === 0 && standaloneBanks.length === 0 ? (
         <EmptyState
           icon="🗂️"
-          title="还没有题库"
-          hint={`把题库文件拖进来或点击导入即可开刷：支持 ${BANK_FILE_SUPPORT_TEXT}（表格第一行为表头；PDF 仅支持文字层）。`}
+          title="还没有题库课程或题库"
+          hint={`可以先建一门「题库课程」再分章导入，或直接导入 ${BANK_FILE_SUPPORT_TEXT} / 多题库备份 JSON。`}
           action={
-            <Button className="mt-3" onClick={() => setImportOpen(true)}>
-              📥 导入第一个题库
-            </Button>
-          }
-        />
-      ) : filtered.length === 0 ? (
-        <EmptyState
-          icon="📖"
-          title="本章节还没有挂靠题库"
-          hint="把已有题库的 ⋯ 菜单里选「挂靠到章节」，或点击导入题库（可统一挂靠到本章）。"
-          action={
-            <Button className="mt-3" onClick={() => setImportOpen(true)}>
-              📥 导入并挂靠到本章
-            </Button>
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setEditCourseTarget(null);
+                  setCourseFormOpen(true);
+                }}
+              >
+                📚 新建题库课程
+              </Button>
+              <Button onClick={() => setImportOpen(true)}>📥 导入第一个题库</Button>
+            </div>
           }
         />
       ) : (
-        <div className="mt-4 space-y-3">
-          {filtered.map((b) => (
-            <div
-              key={b.id}
-              className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4 transition hover:border-brand-300 dark:hover:border-brand-700"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <Link
-                    to={`/bank/${b.id}`}
-                    className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100 hover:text-brand-600 dark:hover:text-brand-400"
-                  >
-                    {b.name}
-                  </Link>
-                  <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500">
-                    {b.source_file} · 导入于 {b.created_at.slice(0, 10)}
-                    {b.document_id && (
-                      <>
-                        {" "}·{" "}
-                        <span className="text-brand-600 dark:text-brand-400">
-                          📖 {b.course_title} / {b.chapter_label || b.document_title}
-                        </span>
-                      </>
-                    )}
-                  </p>
-                </div>
-                <DropdownMenu
-                  label="⋯"
-                  title="更多操作"
-                  triggerClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-lg leading-none text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
-                  items={[
-                    {
-                      label: b.document_id ? "更换挂靠章节" : "挂靠到章节",
-                      icon: "📖",
-                      onSelect: () => setBindTarget(b),
-                    },
-                    {
-                      label: "AI 提示词",
-                      icon: "⚙️",
-                      onSelect: () => setPromptTarget(b),
-                    },
-                    {
-                      label: "重命名",
-                      icon: "✏️",
-                      onSelect: () => {
-                        setRenameTarget(b);
-                        setRenameValue(b.name);
-                      },
-                    },
-                    {
-                      label: "替换表格",
-                      icon: "🔄",
-                      onSelect: () => setReplaceTarget(b),
-                    },
-                    { label: "删除题库", icon: "🗑️", danger: true, onSelect: () => setDeleteTarget(b) },
-                  ]}
-                />
-              </div>
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                <Badge>{b.stats.question_count} 题</Badge>
-                <Badge color={b.stats.answered > 0 ? "blue" : "gray"}>已答 {b.stats.answered}</Badge>
-                {b.stats.attempts > 0 && <Badge color="green">正确率 {b.stats.accuracy}%</Badge>}
-                {b.stats.wrong_count > 0 && (
-                  <Badge color="red">错题 {b.stats.wrong_count}</Badge>
-                )}
-                {b.ai_prompt && (
-                  <Badge color="purple" title="已设置专属 AI 提示词">
-                    ✨ 专属提示词
-                  </Badge>
-                )}
-                <Link
-                  to={`/bank/${b.id}`}
-                  className="ml-auto text-brand-600 dark:text-brand-400 hover:underline"
-                >
-                  开始刷题 →
-                </Link>
-              </div>
+        <div className="mt-6 space-y-8">
+          {/* 第一区：题库课程 */}
+          <section>
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-gray-800 dark:text-gray-200">
+                📚 题库课程
+                <span className="ml-1.5 text-xs font-normal text-gray-400">
+                  {courses.length} 门
+                </span>
+              </h2>
             </div>
-          ))}
+            {courses.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-gray-200 px-4 py-6 text-center text-xs text-gray-400 dark:border-gray-700 dark:text-gray-500">
+                暂无题库课程。点击右上角「+ 新建题库课程」，或导入多题库备份 JSON 自动创建多章节课程。
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {courses.map((c) => (
+                  <div
+                    key={c.id}
+                    className="flex flex-col rounded-xl border border-gray-200 bg-white p-4 transition hover:border-brand-300 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-brand-700"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <Link
+                          to={`/bank/course/${c.id}`}
+                          className="block truncate text-sm font-semibold text-gray-900 hover:text-brand-600 dark:text-gray-100 dark:hover:text-brand-400"
+                        >
+                          📚 {c.name}
+                        </Link>
+                        {c.description && (
+                          <p className="mt-0.5 line-clamp-1 text-xs text-gray-500 dark:text-gray-400">
+                            {c.description}
+                          </p>
+                        )}
+                        {c.linked_course_id && c.linked_course_title && (
+                          <Link
+                            to={`/courses/${c.linked_course_id}`}
+                            className="mt-1 inline-flex items-center gap-1 text-[11px] text-brand-600 hover:underline dark:text-brand-400"
+                          >
+                            🎓 关联学习课程：{c.linked_course_title}
+                          </Link>
+                        )}
+                      </div>
+                      <DropdownMenu
+                        label="⋯"
+                        title="课程操作"
+                        triggerClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-lg leading-none text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800 transition"
+                        items={[
+                          {
+                            label: "编辑课程",
+                            icon: "✏️",
+                            onSelect: () => {
+                              setEditCourseTarget(c);
+                              setCourseFormOpen(true);
+                            },
+                          },
+                          {
+                            label: "删除课程",
+                            icon: "🗑️",
+                            danger: true,
+                            onSelect: () => setDeleteCourseTarget(c),
+                          },
+                        ]}
+                      />
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs">
+                      <Badge>{c.chapter_count} 章</Badge>
+                      <Badge>{c.stats.question_count} 题</Badge>
+                      <Badge color={c.stats.answered > 0 ? "blue" : "gray"}>
+                        已答 {c.stats.answered}
+                      </Badge>
+                      {c.stats.attempts > 0 && (
+                        <Badge color="green">正确率 {c.stats.accuracy}%</Badge>
+                      )}
+                      {c.stats.wrong_count > 0 && (
+                        <Badge color="red">错题 {c.stats.wrong_count}</Badge>
+                      )}
+                    </div>
+
+                    {c.chapters.length > 0 && (
+                      <div className="mt-3 flex flex-wrap gap-1.5">
+                        {c.chapters.slice(0, 5).map((ch, idx) => (
+                          <Link
+                            key={ch.id}
+                            to={`/bank/${ch.id}`}
+                            className="max-w-[160px] truncate rounded-md border border-gray-200 bg-gray-50 px-2 py-0.5 text-[11px] text-gray-600 transition hover:border-brand-400 hover:text-brand-600 dark:border-gray-700 dark:bg-gray-800/70 dark:text-gray-300 dark:hover:text-brand-400"
+                            title={`${ch.name}（${ch.stats.question_count} 题）`}
+                          >
+                            {idx + 1}. {ch.name}
+                          </Link>
+                        ))}
+                        {c.chapters.length > 5 && (
+                          <span className="px-1 py-0.5 text-[11px] text-gray-400">
+                            +{c.chapters.length - 5} 章
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="mt-3 flex items-center justify-end border-t border-gray-100 pt-2.5 text-xs dark:border-gray-800">
+                      <Link
+                        to={`/bank/course/${c.id}`}
+                        className="font-medium text-brand-600 hover:underline dark:text-brand-400"
+                      >
+                        进入课程 / 全课刷题 →
+                      </Link>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* 第二区：独立题库 */}
+          {standaloneBanks.length > 0 && (
+            <section>
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-gray-800 dark:text-gray-200">
+                  🗂️ 独立题库
+                  <span className="ml-1.5 text-xs font-normal text-gray-400">
+                    {standaloneBanks.length} 个（未归入题库课程）
+                  </span>
+                </h2>
+              </div>
+              <div className="space-y-3">
+                {standaloneBanks.map((b) => (
+                  <div
+                    key={b.id}
+                    className="rounded-xl border border-gray-200 bg-white p-4 transition hover:border-brand-300 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-brand-700"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <Link
+                          to={`/bank/${b.id}`}
+                          className="truncate text-sm font-semibold text-gray-900 hover:text-brand-600 dark:text-gray-100 dark:hover:text-brand-400"
+                        >
+                          {b.name}
+                        </Link>
+                        <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500">
+                          {b.source_file} · 导入于 {b.created_at.slice(0, 10)}
+                        </p>
+                      </div>
+                      <DropdownMenu
+                        label="⋯"
+                        title="更多操作"
+                        triggerClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-lg leading-none text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800 transition"
+                        items={[
+                          {
+                            label: "移入题库课程",
+                            icon: "📚",
+                            onSelect: () => setMoveTarget(b),
+                          },
+                          {
+                            label: "AI 提示词",
+                            icon: "⚙️",
+                            onSelect: () => setPromptTarget(b),
+                          },
+                          {
+                            label: "重命名",
+                            icon: "✏️",
+                            onSelect: () => {
+                              setRenameTarget(b);
+                              setRenameValue(b.name);
+                            },
+                          },
+                          {
+                            label: "替换表格",
+                            icon: "🔄",
+                            onSelect: () => setReplaceTarget(b),
+                          },
+                          {
+                            label: "删除题库",
+                            icon: "🗑️",
+                            danger: true,
+                            onSelect: () => setDeleteTarget(b),
+                          },
+                        ]}
+                      />
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                      <Badge>{b.stats.question_count} 题</Badge>
+                      <Badge color={b.stats.answered > 0 ? "blue" : "gray"}>
+                        已答 {b.stats.answered}
+                      </Badge>
+                      {b.stats.attempts > 0 && (
+                        <Badge color="green">正确率 {b.stats.accuracy}%</Badge>
+                      )}
+                      {b.stats.wrong_count > 0 && (
+                        <Badge color="red">错题 {b.stats.wrong_count}</Badge>
+                      )}
+                      {b.ai_prompt && (
+                        <Badge color="purple" title="已设置专属 AI 提示词">
+                          ✨ 专属提示词
+                        </Badge>
+                      )}
+                      <Link
+                        to={`/bank/${b.id}`}
+                        className="ml-auto text-brand-600 hover:underline dark:text-brand-400"
+                      >
+                        开始刷题 →
+                      </Link>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       )}
+
+      <BankCourseFormModal
+        open={courseFormOpen}
+        course={editCourseTarget}
+        onClose={() => {
+          setCourseFormOpen(false);
+          setEditCourseTarget(null);
+        }}
+      />
+      <DeleteBankCourseModal
+        course={deleteCourseTarget}
+        onClose={() => setDeleteCourseTarget(null)}
+      />
 
       <BankPromptModal
         open={!!promptTarget}
         bank={promptTarget}
         onClose={() => setPromptTarget(null)}
       />
-      <ImportModal open={importOpen} onClose={() => setImportOpen(false)} defaultDocumentId={documentFilter} />
+      <ImportBankModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+      />
       <ConfirmDialog
         open={!!deleteTarget}
         title="删除题库"
@@ -288,35 +625,40 @@ export default function BankListPage() {
         onCancel={() => setDeleteTarget(null)}
       />
       <Modal
-        open={!!bindTarget}
-        onClose={() => setBindTarget(null)}
-        title={`📖 挂靠章节 · ${bindTarget?.name ?? ""}`}
+        open={!!moveTarget}
+        onClose={() => setMoveTarget(null)}
+        title={`📚 移入题库课程 · ${moveTarget?.name ?? ""}`}
         width="max-w-md"
       >
         <p className="mb-3 text-xs text-gray-500 dark:text-gray-400">
-          挂靠后，该题库会在对应课程的章节详情与阅读页出现「章节刷题」入口；选择「不挂靠」则恢复为独立题库。
+          移入课程后，该题库会作为课程的一个章节出现，并参与全课汇总统计与跨章节刷题/模考。
         </p>
-        <ChapterSelect
-          options={options}
-          value={bindTarget?.document_id ?? ""}
-          disabled={bindChapter.isPending}
-          onChange={(docId) => bindTarget && bindChapter.mutate({ id: bindTarget.id, documentId: docId })}
+        <BankCourseSelect
+          courses={courses}
+          value={moveTarget?.bank_course_id ?? ""}
+          disabled={moveBank.isPending}
+          onChange={(cid) => moveTarget && moveBank.mutate({ id: moveTarget.id, bankCourseId: cid })}
         />
         <div className="mt-4 flex justify-end gap-2">
-          <Button variant="secondary" onClick={() => setBindTarget(null)}>
+          <Button variant="secondary" onClick={() => setMoveTarget(null)}>
             取消
           </Button>
         </div>
       </Modal>
-      <Modal open={!!renameTarget} onClose={() => setRenameTarget(null)} title="✏️ 重命名题库" width="max-w-sm">
+      <Modal
+        open={!!renameTarget}
+        onClose={() => setRenameTarget(null)}
+        title="✏️ 重命名题库"
+        width="max-w-sm"
+      >
         <Input
           value={renameValue}
           onChange={(e) => setRenameValue(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && renameValue.trim()) rename.mutate({ id: renameTarget!.id, name: renameValue.trim() });
-            // 输入法合成态的 Esc 是取消候选词，不退出重命名（体检 P2；React 18 合成事件
-            // 类型未暴露 isComposing，从原生事件取）
-            if (e.key === "Escape" && !(e.nativeEvent.isComposing || e.keyCode === 229)) setRenameTarget(null);
+            if (e.key === "Enter" && renameValue.trim())
+              rename.mutate({ id: renameTarget!.id, name: renameValue.trim() });
+            if (e.key === "Escape" && !(e.nativeEvent.isComposing || e.keyCode === 229))
+              setRenameTarget(null);
           }}
           autoFocus
           aria-label="题库名称"
@@ -339,6 +681,7 @@ export default function BankListPage() {
         onClose={() => setPasteImportOpen(false)}
         onSuccess={() => {
           qc.invalidateQueries({ queryKey: ["banks"] });
+          qc.invalidateQueries({ queryKey: ["bank-courses"] });
         }}
       />
 
@@ -351,6 +694,7 @@ export default function BankListPage() {
           onClose={() => setReplaceTarget(null)}
           onSuccess={() => {
             qc.invalidateQueries({ queryKey: ["banks"] });
+            qc.invalidateQueries({ queryKey: ["bank-courses"] });
             setReplaceTarget(null);
           }}
         />
@@ -359,32 +703,47 @@ export default function BankListPage() {
   );
 }
 
-function ImportModal({
+/** 题库导入弹窗（供列表页与题库课程详情页复用） */
+export function ImportBankModal({
   open,
   onClose,
-  defaultDocumentId,
+  defaultBankCourseId = "",
 }: {
   open: boolean;
   onClose: () => void;
-  defaultDocumentId?: string;
+  defaultBankCourseId?: string;
 }) {
   const qc = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [analysis, setAnalysis] = useState<BankAnalysis | null>(null);
   const [error, setError] = useState("");
-  const [docId, setDocId] = useState(defaultDocumentId || "");
-  const { data: chapterOptions } = useQuery({
-    queryKey: ["bank-chapter-options"],
-    queryFn: api.banks.chapterOptions,
+  const [courseId, setCourseId] = useState(defaultBankCourseId);
+  const [bundleMode, setBundleMode] = useState<"new" | "existing">(
+    defaultBankCourseId ? "existing" : "new",
+  );
+  const [newCourseName, setNewCourseName] = useState("");
+
+  const { data: coursesData } = useQuery({
+    queryKey: ["bank-courses"],
+    queryFn: () => api.banks.listCourses(),
     staleTime: 30_000,
     enabled: open,
   });
+  const courses = coursesData ?? [];
+
+  useEffect(() => {
+    if (open) {
+      setCourseId(defaultBankCourseId);
+      setBundleMode(defaultBankCourseId ? "existing" : "new");
+    }
+  }, [open, defaultBankCourseId]);
 
   const reset = () => {
     setFile(null);
     setAnalysis(null);
     setError("");
+    setNewCourseName("");
   };
   const close = () => {
     reset();
@@ -393,25 +752,40 @@ function ImportModal({
 
   const analyze = useMutation({
     mutationFn: (f: File) => api.banks.analyze(f),
-    onSuccess: (a) => {
+    onSuccess: (a, f) => {
       setAnalysis(a);
       setError("");
+      if (a.bundles && a.bundles.length > 0) {
+        const base = f.name.replace(/\.[^.]+$/, "").trim();
+        setNewCourseName(base || "导入题库课程");
+        setBundleMode(defaultBankCourseId ? "existing" : "new");
+      }
     },
     onError: (e) => setError((e as Error).message),
   });
   const importBank = useMutation({
-    mutationFn: (f: File) => api.banks.import(f, analysis?.name, docId || undefined),
+    mutationFn: (f: File) => api.banks.import(f, analysis?.name, undefined, courseId || undefined),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["banks"] });
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+      if (courseId) qc.invalidateQueries({ queryKey: ["bank-course", courseId] });
       close();
     },
     onError: (e) => setError((e as Error).message),
   });
   const importBundles = useMutation({
-    mutationFn: (f: File) => api.banks.importBundles(f, docId || undefined),
+    mutationFn: (f: File) =>
+      bundleMode === "new"
+        ? api.banks.importBundles(f, undefined, undefined, newCourseName.trim() || "导入题库课程")
+        : api.banks.importBundles(f, undefined, courseId || undefined),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["banks"] });
-      showToast(`✅ 已导入 ${res.banks.length} 个题库（共 ${res.banks.reduce((n, b) => n + b.question_count, 0)} 题）`);
+      qc.invalidateQueries({ queryKey: ["bank-courses"] });
+      const targetCid = res.bank_course_id || courseId;
+      if (targetCid) qc.invalidateQueries({ queryKey: ["bank-course", targetCid] });
+      showToast(
+        `✅ 已导入 ${res.banks.length} 个章节题库（共 ${res.banks.reduce((n, b) => n + b.question_count, 0)} 题）`,
+      );
       close();
     },
     onError: (e) => setError((e as Error).message),
@@ -430,7 +804,12 @@ function ImportModal({
     : analysis?.question_count ?? 0;
 
   return (
-    <Modal open={open} onClose={close} title="📥 导入题库" width={isBackupBundle ? "max-w-xl" : "max-w-lg"}>
+    <Modal
+      open={open}
+      onClose={close}
+      title="📥 导入题库"
+      width={isBackupBundle ? "max-w-xl" : "max-w-lg"}
+    >
       <input
         ref={fileRef}
         type="file"
@@ -438,27 +817,28 @@ function ImportModal({
         className="hidden"
         onChange={(e) => {
           pick(e.target.files?.[0]);
-          // 清空 value：否则"重选同一个文件"不触发 change 事件，静默无反应
           e.target.value = "";
         }}
       />
 
-      <div className="mb-3">
-        <label className="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
-          挂靠到章节（可选）
-        </label>
-        <ChapterSelect
-          options={chapterOptions ?? []}
-          value={docId}
-          onChange={setDocId}
-          placeholder="不挂靠（导入为独立题库）"
-        />
-      </div>
+      {!isBackupBundle && (
+        <div className="mb-3">
+          <label className="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+            归属题库课程（可选）
+          </label>
+          <BankCourseSelect
+            courses={courses}
+            value={courseId}
+            onChange={setCourseId}
+            placeholder="不归入课程（导入为独立题库）"
+          />
+        </div>
+      )}
 
       {!file ? (
         <button
           onClick={() => fileRef.current?.click()}
-          className="flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-gray-300 dark:border-gray-600 py-10 text-gray-500 dark:text-gray-400 hover:border-brand-400 hover:text-brand-600 dark:hover:text-brand-400"
+          className="flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-gray-300 py-10 text-gray-500 hover:border-brand-400 hover:text-brand-600 dark:border-gray-600 dark:text-gray-400 dark:hover:text-brand-400"
         >
           <span className="text-3xl">📄</span>
           <span className="text-sm">点击选择题库文件（{BANK_FILE_SUPPORT_TEXT}）</span>
@@ -473,37 +853,84 @@ function ImportModal({
       ) : analysis ? (
         <div>
           {isBackupBundle ? (
-            <div className="rounded-lg bg-gray-50 dark:bg-gray-800/60 p-3 text-sm">
-              <div className="font-medium text-gray-900 dark:text-gray-100">
-                📦 识别为多题库备份：共 {analysis.bundles!.length} 个题库、{totalQuestions} 道题
+            <div className="space-y-3">
+              <div className="rounded-lg border border-gray-200 bg-gray-50/70 p-3 text-xs dark:border-gray-700 dark:bg-gray-800/50">
+                <div className="mb-2 font-medium text-gray-700 dark:text-gray-300">
+                  导入归属方式
+                </div>
+                <div className="space-y-2">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="radio"
+                      name="bundleMode"
+                      checked={bundleMode === "new"}
+                      onChange={() => setBundleMode("new")}
+                    />
+                    <span>新建题库课程并导入全部 {analysis.bundles!.length} 个章节</span>
+                  </label>
+                  {bundleMode === "new" && (
+                    <Input
+                      value={newCourseName}
+                      onChange={(e) => setNewCourseName(e.target.value)}
+                      placeholder="输入新题库课程名称"
+                      className="text-xs"
+                    />
+                  )}
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="radio"
+                      name="bundleMode"
+                      checked={bundleMode === "existing"}
+                      onChange={() => setBundleMode("existing")}
+                    />
+                    <span>导入到已有题库课程（或独立题库）</span>
+                  </label>
+                  {bundleMode === "existing" && (
+                    <BankCourseSelect
+                      courses={courses}
+                      value={courseId}
+                      onChange={setCourseId}
+                      placeholder="不归入课程（全部导入为独立题库）"
+                    />
+                  )}
+                </div>
               </div>
-              <div className="mt-2 max-h-56 space-y-1.5 overflow-y-auto border-t border-gray-200 dark:border-gray-700 pt-2">
-                {analysis.bundles!.map((b) => (
-                  <div
-                    key={b.key}
-                    className="flex items-start justify-between gap-2 rounded-md bg-white dark:bg-gray-900/60 px-2 py-1.5 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate font-medium text-gray-800 dark:text-gray-200">{b.name}</div>
-                      <div className="mt-0.5 flex flex-wrap gap-1">
-                        {Object.entries(b.by_type).map(([t, n]) => (
-                          <Badge key={t}>
-                            {TYPE_LABEL[t] ?? t} {n}
-                          </Badge>
-                        ))}
-                        {b.skipped_total > 0 && <Badge color="amber">跳过 {b.skipped_total}</Badge>}
+
+              <div className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-800/60">
+                <div className="font-medium text-gray-900 dark:text-gray-100">
+                  📦 识别为多题库备份：共 {analysis.bundles!.length} 个章节、{totalQuestions} 道题
+                </div>
+                <div className="mt-2 max-h-52 space-y-1.5 overflow-y-auto border-t border-gray-200 pt-2 dark:border-gray-700">
+                  {analysis.bundles!.map((b) => (
+                    <div
+                      key={b.key}
+                      className="flex items-start justify-between gap-2 rounded-md bg-white px-2 py-1.5 text-xs dark:bg-gray-900/60"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-gray-800 dark:text-gray-200">
+                          {b.name}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap gap-1">
+                          {Object.entries(b.by_type).map(([t, n]) => (
+                            <Badge key={t}>
+                              {TYPE_LABEL[t] ?? t} {n}
+                            </Badge>
+                          ))}
+                          {b.skipped_total > 0 && (
+                            <Badge color="amber">跳过 {b.skipped_total}</Badge>
+                          )}
+                        </div>
                       </div>
+                      <span className="shrink-0 text-gray-500 dark:text-gray-400">
+                        {b.question_count} 题
+                      </span>
                     </div>
-                    <span className="shrink-0 text-gray-500 dark:text-gray-400">{b.question_count} 题</span>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-              <p className="mt-2 text-[11px] text-gray-500 dark:text-gray-400">
-                确认后每个题库分别创建，可统一挂靠到上方选择的章节（不选则为独立题库）。
-              </p>
             </div>
           ) : (
-            <div className="rounded-lg bg-gray-50 dark:bg-gray-800/60 p-3 text-sm">
+            <div className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-800/60">
               <div className="font-medium text-gray-900 dark:text-gray-100">{analysis.name}</div>
               <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
                 共 <span className="font-bold">{analysis.question_count}</span> 道题
@@ -518,7 +945,7 @@ function ImportModal({
                   </Badge>
                 ))}
               </div>
-              <div className="mt-3 space-y-1.5 border-t border-gray-200 dark:border-gray-700 pt-2">
+              <div className="mt-3 space-y-1.5 border-t border-gray-200 pt-2 dark:border-gray-700">
                 {analysis.samples.map((s) => (
                   <div key={s.seq} className="truncate text-xs text-gray-500 dark:text-gray-400">
                     <span className="text-gray-400 dark:text-gray-500">{s.seq}. </span>
@@ -530,17 +957,20 @@ function ImportModal({
           )}
           <ErrorText>{error}</ErrorText>
           <div className="mt-4 flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => { reset(); }}>
+            <Button variant="secondary" onClick={reset}>
               重选文件
             </Button>
             {isBackupBundle ? (
-              <Button disabled={importBundles.isPending} onClick={() => file && importBundles.mutate(file)}>
+              <Button
+                disabled={importBundles.isPending || (bundleMode === "new" && !newCourseName.trim())}
+                onClick={() => file && importBundles.mutate(file)}
+              >
                 {importBundles.isPending ? (
                   <>
                     <Spinner className="h-3.5 w-3.5" /> 导入中…
                   </>
                 ) : (
-                  `导入全部 ${analysis.bundles!.length} 个题库（${totalQuestions} 题）`
+                  `导入全部 ${analysis.bundles!.length} 个章节（${totalQuestions} 题）`
                 )}
               </Button>
             ) : (

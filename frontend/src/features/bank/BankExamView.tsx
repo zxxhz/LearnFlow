@@ -21,9 +21,6 @@ import {
   buildExamDraft,
   clearExamDraft,
   saveExamDraft,
-  saveExamSubmitState,
-  saveExamSubmitStart,
-  clearExamSubmitState,
   type ExamDraft,
 } from "./bankExamDraft";
 import {
@@ -62,6 +59,10 @@ export default function BankExamView({
   shuffle,
   fontSize,
   initialDraft = null,
+  draftScopeId,
+  fetchQuestionImages,
+  fetchAllAnswers,
+  extraInvalidateKeys,
   onExit,
 }: {
   bank: Bank;
@@ -70,8 +71,13 @@ export default function BankExamView({
   shuffle: boolean;
   fontSize: number;
   initialDraft?: ExamDraft | null;
+  draftScopeId?: string;
+  fetchQuestionImages?: (ids: string[]) => Promise<{ images: Record<string, string[]> }>;
+  fetchAllAnswers?: () => Promise<BankWrongQuestion[]>;
+  extraInvalidateKeys?: unknown[][];
   onExit: () => void;
 }) {
+  const scopeId = draftScopeId || bank.id;
   const qc = useQueryClient();
   const effectiveShuffle = initialDraft?.shuffle ?? shuffle;
   const [questions, setQuestions] = useState<BankQuestion[]>(round.questions);
@@ -157,8 +163,8 @@ export default function BankExamView({
       if (Array.isArray(q.images) && q.images.length > 0) media[q.id] = q.images;
     }
     if (Object.keys(media).length === 0) return;
-    void saveExamMedia(bank.id, media);
-  }, [bank.id, questions, mediaHydrated]);
+    void saveExamMedia(scopeId, media);
+  }, [scopeId, questions, mediaHydrated]);
 
   // 新卷已随抽题取得全部配图。只有恢复草稿时才补图，且不请求答案、解析。
   useEffect(() => {
@@ -184,13 +190,16 @@ export default function BankExamView({
     };
     void (async () => {
       try {
-        const cached = await loadExamMedia(bank.id);
+        const cached = await loadExamMedia(scopeId);
         if (cancelled) return;
         if (cached) applyMedia(cached);
         const ids = missing.filter((q) => !cached?.[q.id]?.length).map((q) => q.id);
         for (let i = 0; i < ids.length && !cancelled; i += 50) {
           try {
-            const { images } = await api.banks.questionImages(bank.id, ids.slice(i, i + 50));
+            const batch = ids.slice(i, i + 50);
+            const { images } = fetchQuestionImages
+              ? await fetchQuestionImages(batch)
+              : await api.banks.questionImages(bank.id, batch);
             if (!cancelled) applyMedia(images);
           } catch {
             // 离线时保留已恢复的图片，其他题目仍可作答。
@@ -203,7 +212,7 @@ export default function BankExamView({
     return () => {
       cancelled = true;
     };
-  }, [bank.id, initialDraft, round.questions]);
+  }, [bank.id, scopeId, initialDraft, round.questions, fetchQuestionImages]);
 
   // 时间到自动交卷
   useEffect(() => {
@@ -244,7 +253,7 @@ export default function BankExamView({
     if (phaseRef.current !== "taking" && phaseRef.current !== "submitting") return;
     const s = draftStateRef.current;
     saveExamDraft(
-      bank.id,
+      scopeId,
       buildExamDraft({
         round: { ...round, questions: questionsRef.current },
         imageQuestionIds: initialDraft?.imageQuestionIds,
@@ -301,7 +310,7 @@ export default function BankExamView({
 
   const handleReportExit = () => {
     attemptIdsRef.current = {};
-    clearExamDraft(bank.id);
+    clearExamDraft(scopeId);
     onExit();
   };
 
@@ -344,57 +353,36 @@ export default function BankExamView({
         getOrCreateAttemptId(candidateAttemptIds, q.id);
       }
     }
-    const isInitialSubmit = phaseRef.current === "taking";
-    if (isInitialSubmit) {
-      // 首发前原子保存「最新作答 + 全部 attempt_id」：主草稿写不进去就阻止交卷，
-      // 否则刷新会恢复上次旧答案却配上本次新 ID 自动续交。
-      const draftSaved = saveExamSubmitStart(
-        bank.id,
-        buildExamDraft({
-          round: { ...round, questions },
-          imageQuestionIds: initialDraft?.imageQuestionIds,
-          answers: effectiveAnswers,
-          idx,
-          remaining,
-          elapsed: elapsedRef.current,
-          durationSec,
-          shuffle: effectiveShuffle,
-          attemptIds: candidateAttemptIds,
-          results: resultsRef.current,
-          submitErrors: submitErrorsRef.current,
-          autoSubmit: effectiveAuto,
-        }),
-        { attemptIds: { ...candidateAttemptIds }, autoSubmit: effectiveAuto },
-      );
-      if (!draftSaved) {
-        submittingRef.current = false;
-        if (effectiveAuto) {
-          // 时间到自动交卷也保存失败：冻结当前快照，停表并禁止继续编辑
-          setFrozen({ answers: { ...effectiveAnswers }, auto: true });
-          setSubmitFatalError(
-            "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。考试时间已到，作答已冻结；请清理浏览器存储后点击「重试交卷」。",
-          );
-        } else {
-          setSubmitFatalError(
-            "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，请清理浏览器存储后重试。",
-          );
-        }
-        return;
-      }
-    } else {
-      // 恢复提交时不再重写可能含长解析的主草稿，只校验轻量进度可写；
-      // 失败保持提交页并展示错误与重试入口，不能停在加载态。
-      const submitStateSaved = saveExamSubmitState(bank.id, {
-        attemptIds: { ...candidateAttemptIds },
+    const draftSaved = saveExamDraft(
+      bank.id,
+      buildExamDraft({
+        round: { ...round, questions },
+        imageQuestionIds: initialDraft?.imageQuestionIds,
+        answers: effectiveAnswers,
+        idx,
+        remaining,
+        elapsed: elapsedRef.current,
+        durationSec,
+        shuffle: effectiveShuffle,
+        attemptIds: candidateAttemptIds,
+        results: resultsRef.current,
+        submitErrors: submitErrorsRef.current,
         autoSubmit: effectiveAuto,
-      });
-      if (!submitStateSaved) {
-        submittingRef.current = false;
+      }),
+    );
+    if (!draftSaved) {
+      submittingRef.current = false;
+      if (effectiveAuto) {
+        setFrozen({ answers: { ...effectiveAnswers }, auto: true });
         setSubmitFatalError(
-          "无法保存交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，避免刷新后重复计分；请清理浏览器存储后重试。",
+          "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。考试时间已到，作答已冻结；请清理浏览器存储后点击「重试交卷」。",
         );
-        return;
+      } else {
+        setSubmitFatalError(
+          "无法保存最新作答与交卷进度（浏览器本地存储空间不足或被禁用）。本次交卷尚未发送任何作答，请清理浏览器存储后重试。",
+        );
       }
+      return;
     }
     attemptIdsRef.current = candidateAttemptIds;
     if (frozen) {
@@ -435,7 +423,9 @@ export default function BankExamView({
     const lookup: Record<string, AnswerInfo> = {};
     if (missing.length > 0) {
       try {
-        const all = await api.banks.wrong(bank.id, "all");
+        const all = fetchAllAnswers
+          ? await fetchAllAnswers()
+          : await api.banks.wrong(bank.id, "all");
         for (const item of all as BankWrongQuestion[]) {
           lookup[item.id] = {
             answer: item.answer,
@@ -446,7 +436,7 @@ export default function BankExamView({
       } catch {
         /* 回退导出数据 */
       }
-      if (missing.some((q) => !lookup[q.id])) {
+      if (!fetchAllAnswers && missing.some((q) => !lookup[q.id])) {
         try {
           const exp = await api.banks.getExportData(bank.id);
           for (const q of missing) {
@@ -471,11 +461,12 @@ export default function BankExamView({
     setSubmitErrors({ ...nextErrors });
     setSubmitFatalError("");
     // 进入报告阶段才清理草稿（含轻量交卷进度）；提交中关闭页面时草稿仍保留未提交状态，可恢复重试
-    clearExamDraft(bank.id);
+    clearExamDraft(scopeId);
     setPhase("report");
     submittingRef.current = false;
     qc.invalidateQueries({ queryKey: ["banks"] });
     qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+    for (const k of extraInvalidateKeys ?? []) qc.invalidateQueries({ queryKey: k });
   }
 
   async function retryFailed() {
@@ -504,21 +495,10 @@ export default function BankExamView({
     for (const q of failedQs) {
       if (nextResults[q.id]) clearAttemptId(attemptIdsRef.current, q.id);
     }
-    // 同步轻量交卷进度：仍有失败题则保留其 ID，全部成功则清理
-    const remainingAttemptIds: Record<string, string> = {};
-    for (const q of failedQs) {
-      if (!nextResults[q.id] && attemptIdsRef.current[q.id]) {
-        remainingAttemptIds[q.id] = attemptIdsRef.current[q.id];
-      }
-    }
-    if (Object.keys(remainingAttemptIds).length > 0) {
-      saveExamSubmitState(bank.id, { attemptIds: remainingAttemptIds, autoSubmit: autoSubmitted });
-    } else {
-      clearExamSubmitState(bank.id);
-    }
     setRetrying(false);
     qc.invalidateQueries({ queryKey: ["banks"] });
     qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+    for (const k of extraInvalidateKeys ?? []) qc.invalidateQueries({ queryKey: k });
   }
 
   function toggleOption(letter: string) {
@@ -899,6 +879,7 @@ export default function BankExamView({
               >
                 {TYPE_LABEL[current.qtype] ?? current.qtype}
               </Badge>
+              {current.bank_name && <Badge color="blue">📑 {current.bank_name}</Badge>}
               {current.difficulty && <span>难度：{current.difficulty}</span>}
               <span className="ml-1 text-gray-500 dark:text-gray-400">
                 第 {idx + 1} / {total} 题
