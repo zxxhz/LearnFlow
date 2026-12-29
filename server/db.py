@@ -428,6 +428,7 @@ class RelayDatabase:
                 name TEXT NOT NULL,
                 description TEXT DEFAULT '',
                 linked_course_id TEXT DEFAULT '',
+                sort_order INTEGER DEFAULT 0,
                 created_at TEXT,
                 updated_at TEXT,
                 raw_json TEXT
@@ -442,6 +443,7 @@ class RelayDatabase:
                 ai_prompt TEXT DEFAULT '',
                 bank_course_id TEXT DEFAULT '',
                 chapter_order INTEGER DEFAULT 0,
+                sort_order INTEGER DEFAULT 0,
                 document_id TEXT DEFAULT '',
                 created_at TEXT,
                 updated_at TEXT,
@@ -599,6 +601,13 @@ class RelayDatabase:
                     "ALTER TABLE bank_questions ADD COLUMN knowledge_point_id TEXT DEFAULT ''"
                 )
 
+            cursor.execute("PRAGMA table_info(bank_courses)")
+            _bc_cols = {row[1] for row in cursor.fetchall()}
+            if "sort_order" not in _bc_cols:
+                cursor.execute(
+                    "ALTER TABLE bank_courses ADD COLUMN sort_order INTEGER DEFAULT 0"
+                )
+
             cursor.execute("PRAGMA table_info(question_banks)")
             _qb_cols = {row[1] for row in cursor.fetchall()}
             if "document_id" not in _qb_cols:
@@ -612,6 +621,10 @@ class RelayDatabase:
             if "chapter_order" not in _qb_cols:
                 cursor.execute(
                     "ALTER TABLE question_banks ADD COLUMN chapter_order INTEGER DEFAULT 0"
+                )
+            if "sort_order" not in _qb_cols:
+                cursor.execute(
+                    "ALTER TABLE question_banks ADD COLUMN sort_order INTEGER DEFAULT 0"
                 )
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_qbanks_course ON question_banks(bank_course_id)"
@@ -758,9 +771,10 @@ class RelayDatabase:
                             }
                         raw_b["bank_course_id"] = ""
                         raw_b["chapter_order"] = 0
+                        raw_b["sort_order"] = 0
                         raw_b["updated_at"] = new_ts
                         cursor.execute(
-                            "UPDATE question_banks SET bank_course_id = '', chapter_order = 0, "
+                            "UPDATE question_banks SET bank_course_id = '', chapter_order = 0, sort_order = 0, "
                             "updated_at = ?, raw_json = ? WHERE id = ?",
                             (new_ts, json.dumps(raw_b, ensure_ascii=False), row["id"]),
                         )
@@ -989,28 +1003,42 @@ class RelayDatabase:
                     )
                     continue
                 effective_bc_ts = incoming_bc_ts or now_str
+                bc_existing_row = None
+                if str(bc_id) in _existing_bc_raw:
+                    bc_existing_row = cursor.execute(
+                        "SELECT linked_course_id, sort_order FROM bank_courses WHERE id = ?",
+                        (str(bc_id),),
+                    ).fetchone()
                 if "linked_course_id" in bc and bc.get("linked_course_id") is not None:
                     eff_linked_id = str(bc.get("linked_course_id") or "")[:32]
-                elif str(bc_id) in _existing_bc_raw:
-                    lrow = cursor.execute(
-                        "SELECT linked_course_id FROM bank_courses WHERE id = ?", (str(bc_id),)
-                    ).fetchone()
-                    eff_linked_id = str(lrow[0] or "")[:32] if lrow else ""
+                elif bc_existing_row is not None:
+                    eff_linked_id = str(bc_existing_row[0] or "")[:32]
                 else:
                     eff_linked_id = ""
                 if eff_linked_id and eff_linked_id in _tomb_ids:
                     eff_linked_id = ""
+                if "sort_order" in bc and bc.get("sort_order") is not None:
+                    try:
+                        eff_bc_sort = max(0, int(bc.get("sort_order") or 0))
+                    except (TypeError, ValueError):
+                        eff_bc_sort = 0
+                elif bc_existing_row is not None:
+                    eff_bc_sort = int(bc_existing_row[1] or 0)
+                else:
+                    eff_bc_sort = 0
                 raw_bc = dict(bc)
                 raw_bc["updated_at"] = effective_bc_ts
                 raw_bc["linked_course_id"] = eff_linked_id
+                raw_bc["sort_order"] = eff_bc_sort
                 cursor.execute(
                     """
-                    INSERT INTO bank_courses (id, name, description, linked_course_id, created_at, updated_at, raw_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO bank_courses (id, name, description, linked_course_id, sort_order, created_at, updated_at, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         description = excluded.description,
                         linked_course_id = excluded.linked_course_id,
+                        sort_order = excluded.sort_order,
                         updated_at = excluded.updated_at,
                         raw_json = excluded.raw_json
                     """,
@@ -1019,6 +1047,7 @@ class RelayDatabase:
                         bc.get("name", "未命名题库课程"),
                         bc.get("description", ""),
                         eff_linked_id,
+                        eff_bc_sort,
                         bc.get("created_at", now_str),
                         effective_bc_ts,
                         json.dumps(raw_bc, ensure_ascii=False),
@@ -1050,7 +1079,7 @@ class RelayDatabase:
                 existing_cols = None
                 if str(bid) in _existing_bank_raw:
                     existing_cols = cursor.execute(
-                        "SELECT document_id, bank_course_id, chapter_order FROM question_banks WHERE id = ?",
+                        "SELECT document_id, bank_course_id, chapter_order, sort_order FROM question_banks WHERE id = ?",
                         (str(bid),),
                     ).fetchone()
                 if "document_id" in b and b.get("document_id") is not None:
@@ -1068,6 +1097,13 @@ class RelayDatabase:
                         effective_order = 0
                 else:
                     effective_order = int(existing_cols[2] or 0) if existing_cols else 0
+                if "sort_order" in b and b.get("sort_order") is not None:
+                    try:
+                        effective_sort_order = max(0, int(b.get("sort_order") or 0))
+                    except (TypeError, ValueError):
+                        effective_sort_order = 0
+                else:
+                    effective_sort_order = int(existing_cols[3] or 0) if existing_cols else 0
                 if effective_bc_id and effective_bc_id in _tomb_ids:
                     effective_bc_id = ""
                 if not effective_bc_id:
@@ -1089,10 +1125,11 @@ class RelayDatabase:
                 raw_b["document_id"] = effective_doc_id
                 raw_b["bank_course_id"] = effective_bc_id
                 raw_b["chapter_order"] = effective_order
+                raw_b["sort_order"] = effective_sort_order
                 cursor.execute(
                     """
-                    INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, document_id, created_at, updated_at, raw_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO question_banks (id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, sort_order, document_id, created_at, updated_at, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         source_file = excluded.source_file,
@@ -1100,6 +1137,7 @@ class RelayDatabase:
                         ai_prompt = excluded.ai_prompt,
                         bank_course_id = excluded.bank_course_id,
                         chapter_order = excluded.chapter_order,
+                        sort_order = excluded.sort_order,
                         document_id = excluded.document_id,
                         updated_at = excluded.updated_at,
                         raw_json = excluded.raw_json
@@ -1112,6 +1150,7 @@ class RelayDatabase:
                         b.get("ai_prompt", ""),
                         effective_bc_id,
                         effective_order,
+                        effective_sort_order,
                         effective_doc_id,
                         b.get("created_at", now_str),
                         effective_b_ts,
@@ -1703,13 +1742,14 @@ class RelayDatabase:
 
             # bank_courses
             cursor.execute(
-                "SELECT id, name, description, linked_course_id, created_at, updated_at, raw_json "
-                "FROM bank_courses ORDER BY created_at DESC"
+                "SELECT id, name, description, linked_course_id, sort_order, created_at, updated_at, raw_json "
+                "FROM bank_courses ORDER BY sort_order ASC, created_at DESC"
             )
             bank_courses_out = []
             pull_now = _now_iso()
             for r in cursor.fetchall():
                 col_linked = str(r["linked_course_id"] or "")
+                col_bc_sort = int(r["sort_order"] or 0)
                 bc_dict = _parse_json_obj(r["raw_json"])
                 if not bc_dict:
                     bc_dict = {
@@ -1722,20 +1762,27 @@ class RelayDatabase:
                     str(r["updated_at"] or ""),
                     str(bc_dict.get("updated_at") or ""),
                 )
+                bc_changed = False
                 if bc_dict.get("linked_course_id") != col_linked:
                     bc_dict["linked_course_id"] = col_linked
+                    bc_changed = True
+                if int(bc_dict.get("sort_order") or 0) != col_bc_sort:
+                    bc_dict["sort_order"] = col_bc_sort
+                    bc_changed = True
+                if bc_changed:
                     bc_dict["updated_at"] = _bump_iso_version(prev_bc_ts, pull_now)
                 elif not bc_dict.get("updated_at") and r["updated_at"]:
                     bc_dict["updated_at"] = r["updated_at"]
                 bank_courses_out.append(bc_dict)
 
             # banks（issue 20：回传云端版本号；raw_json 可能缺少 updated_at 列值）
-            cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, document_id, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
+            cursor.execute("SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, sort_order, document_id, created_at, updated_at, raw_json FROM question_banks ORDER BY created_at DESC")
             banks = []
             for r in cursor.fetchall():
                 col_doc = str(r["document_id"] or "")
                 col_bc = str(r["bank_course_id"] or "")
                 col_order = int(r["chapter_order"] or 0)
+                col_sort = int(r["sort_order"] or 0)
                 if r["raw_json"]:
                     try:
                         b_dict = json.loads(r["raw_json"])
@@ -1767,6 +1814,9 @@ class RelayDatabase:
                     changed_col = True
                 if int(b_dict.get("chapter_order") or 0) != col_order:
                     b_dict["chapter_order"] = col_order
+                    changed_col = True
+                if int(b_dict.get("sort_order") or 0) != col_sort:
+                    b_dict["sort_order"] = col_sort
                     changed_col = True
                 if changed_col:
                     b_dict["updated_at"] = _bump_iso_version(prev_ts, pull_now)
@@ -2432,9 +2482,9 @@ class RelayDatabase:
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             cursor.execute(
                 f"""
-                SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, document_id, created_at, updated_at
+                SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, chapter_order, sort_order, document_id, created_at, updated_at
                 FROM question_banks {where_sql}
-                ORDER BY chapter_order ASC, created_at DESC
+                ORDER BY chapter_order ASC, sort_order ASC, created_at DESC
                 """,
                 params,
             )
@@ -2448,6 +2498,7 @@ class RelayDatabase:
             r["bank_course_id"] = str(r.get("bank_course_id") or "")
             r["bank_course_name"] = bc_name_map.get(r["bank_course_id"], "")
             r["chapter_order"] = int(r.get("chapter_order") or 0)
+            r["sort_order"] = int(r.get("sort_order") or 0)
             info = chapter_map.get(r["document_id"], {})
             r["document_title"] = info.get("document_title", "")
             r["course_title"] = info.get("course_title", "")
@@ -2475,6 +2526,7 @@ class RelayDatabase:
             d["document_id"] = str(d.get("document_id") or "")
             d["bank_course_id"] = str(d.get("bank_course_id") or "")
             d["chapter_order"] = int(d.get("chapter_order") or 0)
+            d["sort_order"] = int(d.get("sort_order") or 0)
             d["bank_course_name"] = self._bank_course_name_map(
                 conn, [d["bank_course_id"]]
             ).get(d["bank_course_id"], "")
@@ -2496,7 +2548,7 @@ class RelayDatabase:
             dict(r)
             for r in conn.execute(
                 "SELECT id, name, source_file, question_count, ai_prompt, bank_course_id, "
-                "chapter_order, document_id, created_at, updated_at "
+                "chapter_order, sort_order, document_id, created_at, updated_at "
                 "FROM question_banks WHERE bank_course_id = ? "
                 "ORDER BY chapter_order ASC, created_at ASC",
                 (cid,),
@@ -2520,6 +2572,7 @@ class RelayDatabase:
                     "bank_course_id": cid,
                     "bank_course_name": row["name"] or "",
                     "chapter_order": int(r["chapter_order"] or 0),
+                    "sort_order": int(r["sort_order"] or 0),
                     "document_id": doc_id,
                     "document_title": info.get("document_title", ""),
                     "course_title": info.get("course_title", ""),
@@ -2533,6 +2586,7 @@ class RelayDatabase:
             "description": row["description"] or "",
             "linked_course_id": linked_id,
             "linked_course_title": linked_title,
+            "sort_order": int(row["sort_order"] or 0),
             "chapter_count": len(chapters),
             "created_at": row["created_at"] or "",
             "updated_at": row["updated_at"] or "",
@@ -2546,12 +2600,12 @@ class RelayDatabase:
         with self._get_connection() as conn:
             if linked_course_id is not None:
                 rows = conn.execute(
-                    "SELECT * FROM bank_courses WHERE linked_course_id = ? ORDER BY created_at DESC",
+                    "SELECT * FROM bank_courses WHERE linked_course_id = ? ORDER BY sort_order ASC, created_at DESC",
                     (linked_course_id.strip(),),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM bank_courses ORDER BY created_at DESC"
+                    "SELECT * FROM bank_courses ORDER BY sort_order ASC, created_at DESC"
                 ).fetchall()
             return [self._hydrate_bank_course_sync(conn, r) for r in rows]
 
@@ -2598,6 +2652,7 @@ class RelayDatabase:
                 "name": clean_name,
                 "description": clean_desc,
                 "linked_course_id": clean_linked,
+                "sort_order": 0,
                 "created_at": now_str,
                 "updated_at": now_str,
             }
@@ -2736,9 +2791,10 @@ class RelayDatabase:
                     )
                     raw_b["bank_course_id"] = ""
                     raw_b["chapter_order"] = 0
+                    raw_b["sort_order"] = 0
                     raw_b["updated_at"] = new_ts
                     conn.execute(
-                        "UPDATE question_banks SET bank_course_id = '', chapter_order = 0, updated_at = ?, raw_json = ? WHERE id = ?",
+                        "UPDATE question_banks SET bank_course_id = '', chapter_order = 0, sort_order = 0, updated_at = ?, raw_json = ? WHERE id = ?",
                         (new_ts, json.dumps(raw_b, ensure_ascii=False), crow["id"]),
                     )
             conn.execute(
@@ -2803,6 +2859,110 @@ class RelayDatabase:
     ) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(
             self.reorder_bank_course_chapters_sync, course_id, bank_ids
+        )
+
+    def reorder_bank_list_sync(
+        self,
+        items: list[dict[str, Any]],
+        course_chapters: Optional[dict[str, list[str]]] = None,
+    ) -> dict[str, Any]:
+        """批量重排顶层题库列表（课程与未归入课程的题库混排）及课内章节顺序。"""
+        now_str = _now_iso()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            course_rows = conn.execute("SELECT * FROM bank_courses").fetchall()
+            bank_rows = conn.execute("SELECT * FROM question_banks").fetchall()
+            course_by_id = {str(r["id"]): r for r in course_rows}
+            standalone_rows = [
+                r
+                for r in bank_rows
+                if not str(r["bank_course_id"] or "")
+                or str(r["bank_course_id"] or "") not in course_by_id
+            ]
+
+            if items:
+                top_map: dict[tuple[str, str], tuple[str, sqlite3.Row]] = {
+                    ("course", str(r["id"])): ("bank_courses", r) for r in course_rows
+                }
+                for r in standalone_rows:
+                    top_map[("bank", str(r["id"]))] = ("question_banks", r)
+
+                seen_top: set[tuple[str, str]] = set()
+                ordered_top: list[tuple[str, sqlite3.Row]] = []
+                for it in items:
+                    kind = str(it.get("kind") or "").strip()
+                    oid = str(it.get("id") or "").strip()
+                    key = (kind, oid)
+                    if key in top_map and key not in seen_top:
+                        seen_top.add(key)
+                        ordered_top.append(top_map[key])
+
+                remaining = [v for k, v in top_map.items() if k not in seen_top]
+                remaining.sort(key=lambda pair: str(pair[1]["created_at"] or ""), reverse=True)
+                remaining.sort(key=lambda pair: int(pair[1]["sort_order"] or 0))
+                ordered_top.extend(remaining)
+
+                for idx, (tbl, r) in enumerate(ordered_top, start=1):
+                    if int(r["sort_order"] or 0) == idx:
+                        continue
+                    raw_d = _parse_json_obj(r["raw_json"])
+                    new_ts = _bump_iso_version(
+                        max(str(r["updated_at"] or ""), str(raw_d.get("updated_at") or "")),
+                        now_str,
+                    )
+                    raw_d["sort_order"] = idx
+                    raw_d["updated_at"] = new_ts
+                    conn.execute(
+                        f"UPDATE {tbl} SET sort_order = ?, updated_at = ?, raw_json = ? WHERE id = ?",
+                        (idx, new_ts, json.dumps(raw_d, ensure_ascii=False), r["id"]),
+                    )
+
+            if course_chapters:
+                for cid, bank_ids in course_chapters.items():
+                    if cid not in course_by_id or not isinstance(bank_ids, list):
+                        continue
+                    ch_rows = [
+                        r for r in bank_rows if str(r["bank_course_id"] or "") == cid
+                    ]
+                    ch_rows.sort(
+                        key=lambda r: (int(r["chapter_order"] or 0), str(r["created_at"] or ""))
+                    )
+                    by_id = {str(r["id"]): r for r in ch_rows}
+                    seen_ch: set[str] = set()
+                    ordered_ch = []
+                    for bid in bank_ids:
+                        s = str(bid or "").strip()
+                        if s in by_id and s not in seen_ch:
+                            seen_ch.add(s)
+                            ordered_ch.append(by_id[s])
+                    for r in ch_rows:
+                        if str(r["id"]) not in seen_ch:
+                            ordered_ch.append(r)
+                    for idx, r in enumerate(ordered_ch, start=1):
+                        if int(r["chapter_order"] or 0) == idx:
+                            continue
+                        raw_b = _parse_json_obj(r["raw_json"])
+                        new_ts = _bump_iso_version(
+                            max(str(r["updated_at"] or ""), str(raw_b.get("updated_at") or "")),
+                            now_str,
+                        )
+                        raw_b["chapter_order"] = idx
+                        raw_b["updated_at"] = new_ts
+                        conn.execute(
+                            "UPDATE question_banks SET chapter_order = ?, updated_at = ?, raw_json = ? WHERE id = ?",
+                            (idx, new_ts, json.dumps(raw_b, ensure_ascii=False), r["id"]),
+                        )
+
+            conn.commit()
+            return {"ok": True}
+
+    async def reorder_bank_list(
+        self,
+        items: list[dict[str, Any]],
+        course_chapters: Optional[dict[str, list[str]]] = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.reorder_bank_list_sync, items, course_chapters
         )
 
     def get_bank_course_stats_sync(self, course_id: str) -> Optional[dict[str, Any]]:
@@ -4281,6 +4441,7 @@ class RelayDatabase:
         document_id: Optional[str] = None,
         bank_course_id: Optional[str] = None,
         chapter_order: Optional[int] = None,
+        sort_order: Optional[int] = None,
     ) -> bool:
         """更新题库名称/提示词/题量/所属课程/顺序等元数据并刷新版本号（issue 20）。
 
@@ -4331,15 +4492,22 @@ class RelayDatabase:
                 changes["bank_course_id"] = new_bc_id
                 if not new_bc_id:
                     changes["chapter_order"] = 0
-                elif chapter_order is None and new_bc_id != str(row["bank_course_id"] or ""):
-                    mx = cursor.execute(
-                        "SELECT COALESCE(MAX(chapter_order), 0) FROM question_banks WHERE bank_course_id = ?",
-                        (new_bc_id,),
-                    ).fetchone()
-                    changes["chapter_order"] = int((mx[0] if mx else 0) or 0) + 1
+                    if sort_order is None and new_bc_id != str(row["bank_course_id"] or ""):
+                        changes["sort_order"] = 0
+                elif new_bc_id != str(row["bank_course_id"] or ""):
+                    if chapter_order is None:
+                        mx = cursor.execute(
+                            "SELECT COALESCE(MAX(chapter_order), 0) FROM question_banks WHERE bank_course_id = ?",
+                            (new_bc_id,),
+                        ).fetchone()
+                        changes["chapter_order"] = int((mx[0] if mx else 0) or 0) + 1
+                    if sort_order is None:
+                        changes["sort_order"] = 0
             if chapter_order is not None:
                 eff_bc = changes.get("bank_course_id", str(row["bank_course_id"] or ""))
                 changes["chapter_order"] = max(0, int(chapter_order)) if eff_bc else 0
+            if sort_order is not None:
+                changes["sort_order"] = max(0, int(sort_order))
             if document_id is not None:
                 new_doc_id = str(document_id).strip()[:32]
                 if new_doc_id:
@@ -4369,15 +4537,17 @@ class RelayDatabase:
             new_count_val = changes.get("question_count", row["question_count"] or 0)
             new_bc_val = changes.get("bank_course_id", row["bank_course_id"] or "")
             new_order_val = changes.get("chapter_order", int(row["chapter_order"] or 0))
+            new_sort_val = changes.get("sort_order", int(row["sort_order"] or 0))
             new_doc_val = changes.get("document_id", row["document_id"] or "")
             cursor.execute(
-                "UPDATE question_banks SET name = ?, ai_prompt = ?, question_count = ?, bank_course_id = ?, chapter_order = ?, document_id = ?, raw_json = ?, updated_at = ? WHERE id = ?",
+                "UPDATE question_banks SET name = ?, ai_prompt = ?, question_count = ?, bank_course_id = ?, chapter_order = ?, sort_order = ?, document_id = ?, raw_json = ?, updated_at = ? WHERE id = ?",
                 (
                     new_name_val,
                     new_prompt_val,
                     new_count_val,
                     new_bc_val,
                     new_order_val,
+                    new_sort_val,
                     new_doc_val,
                     json.dumps(raw_d, ensure_ascii=False),
                     now_str,
@@ -4396,6 +4566,7 @@ class RelayDatabase:
         document_id: Optional[str] = None,
         bank_course_id: Optional[str] = None,
         chapter_order: Optional[int] = None,
+        sort_order: Optional[int] = None,
     ) -> bool:
         return await asyncio.to_thread(
             self.update_bank_metadata_sync,
@@ -4406,6 +4577,7 @@ class RelayDatabase:
             document_id,
             bank_course_id,
             chapter_order,
+            sort_order,
         )
 
     def update_bank_prompt_sync(self, bank_id: str, ai_prompt: str) -> bool:

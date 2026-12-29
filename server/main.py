@@ -667,6 +667,33 @@ async def reorder_bank_course_proxy(course_id: str, request: Request):
     return c
 
 
+@app.put("/api/banks/reorder")
+async def reorder_bank_list_proxy(request: Request):
+    body = await _read_json_dict(request)
+    items = body.get("items") if isinstance(body.get("items"), list) else []
+    course_chapters = (
+        body.get("course_chapters") if isinstance(body.get("course_chapters"), dict) else {}
+    )
+    if tunnel_manager.is_worker_online():
+        try:
+            status_code, _, resp_body = await tunnel_manager.dispatch_full(
+                "PUT",
+                "/api/banks/reorder",
+                body=json.dumps(
+                    {"items": items, "course_chapters": course_chapters}
+                ).encode("utf-8"),
+            )
+            if 200 <= status_code < 300:
+                try:
+                    await relay_db.reorder_bank_list(items, course_chapters)
+                except Exception as e:
+                    logger.warning("题库列表排序云端备份失败: %s", e)
+            return Response(content=resp_body, status_code=status_code, media_type="application/json")
+        except Exception as e:
+            logger.warning("题库列表排序隧道转发失败，回退云端: %s", e)
+    return await relay_db.reorder_bank_list(items, course_chapters)
+
+
 @app.get("/api/banks/courses/{course_id}/stats")
 async def get_bank_course_stats_proxy(course_id: str):
     if tunnel_manager.is_worker_online():
@@ -1217,7 +1244,7 @@ async def update_bank(bank_id: str, request: Request):
         binding_err = await relay_db.bank_document_binding_error(str(body.get("document_id")))
         if binding_err:
             raise HTTPException(status_code=409, detail=binding_err)
-    _meta_keys = ("ai_prompt", "name", "document_id", "bank_course_id", "chapter_order", "question_count")
+    _meta_keys = ("ai_prompt", "name", "document_id", "bank_course_id", "chapter_order", "sort_order", "question_count")
     if tunnel_manager.is_worker_online():
         try:
             status_code, _, resp_body = await tunnel_manager.dispatch_full(
@@ -1233,6 +1260,7 @@ async def update_bank(bank_id: str, request: Request):
                         document_id=body.get("document_id") if "document_id" in body else None,
                         bank_course_id=body.get("bank_course_id") if "bank_course_id" in body else None,
                         chapter_order=body.get("chapter_order") if "chapter_order" in body else None,
+                        sort_order=body.get("sort_order") if "sort_order" in body else None,
                     )
                 except Exception as e:
                     logger.warning("题库元数据云端备份失败（不影响本地结果）: %s", e)
@@ -1250,6 +1278,7 @@ async def update_bank(bank_id: str, request: Request):
                 document_id=body.get("document_id") if "document_id" in body else None,
                 bank_course_id=body.get("bank_course_id") if "bank_course_id" in body else None,
                 chapter_order=body.get("chapter_order") if "chapter_order" in body else None,
+                sort_order=body.get("sort_order") if "sort_order" in body else None,
             )
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e)) from e

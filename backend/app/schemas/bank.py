@@ -188,6 +188,8 @@ class BankUpdateIn(BaseModel):
     bank_course_id: str | None = None
     # 课内章节顺序（>=0）；None 表示不修改
     chapter_order: int | None = Field(default=None, ge=0)
+    # 顶层列表显式排序（>=0）；None 表示不修改
+    sort_order: int | None = Field(default=None, ge=0)
     # 历史兼容字段（旧版挂靠章节）：传空串解除挂靠；None 表示不修改
     document_id: str | None = None
     # 题量修正（同步合并时题库题数与实际行数对齐用；None 不修改）
@@ -271,6 +273,7 @@ class BankOut(BaseModel):
     bank_course_id: str = ""
     bank_course_name: str = ""
     chapter_order: int = 0
+    sort_order: int = 0
     # 历史兼容字段（旧版章节刷题挂靠）
     document_id: str = ""
     document_title: str = ""
@@ -344,12 +347,23 @@ class BankCourseReorderIn(BaseModel):
     bank_ids: list[str] = Field(default_factory=list)
 
 
+class BankListOrderItem(BaseModel):
+    kind: Literal["course", "bank"]
+    id: str
+
+
+class BankListReorderIn(BaseModel):
+    items: list[BankListOrderItem] = Field(default_factory=list)
+    course_chapters: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class BankCourseOut(BaseModel):
     id: str
     name: str
     description: str = ""
     linked_course_id: str = ""
     linked_course_title: str = ""
+    sort_order: int = 0
     chapter_count: int = 0
     created_at: str
     updated_at: str = ""

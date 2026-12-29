@@ -144,6 +144,8 @@ export default function BankCourseDetailPage() {
   });
 
   const [tab, setTab] = useState<"chapters" | "drill">("chapters");
+  const [reorderingChapters, setReorderingChapters] = useState(false);
+  const [draftChapterIds, setDraftChapterIds] = useState<string[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[] | null>(null);
   const [toastMsg, setToastMsg] = useState("");
   const [editCourseOpen, setEditCourseOpen] = useState(false);
@@ -253,6 +255,8 @@ export default function BankCourseDetailPage() {
     mutationFn: (bankIds: string[]) => api.banks.reorderCourse(cid, bankIds),
     onSuccess: () => {
       invalidateAll();
+      setReorderingChapters(false);
+      setToastMsg("✅ 章节顺序已保存");
     },
     onError: (e) => setToastMsg(`❌ ${(e as Error).message}`),
   });
@@ -401,12 +405,37 @@ export default function BankCourseDetailPage() {
     [cid],
   );
 
+  const displayChapters = useMemo(() => {
+    if (!reorderingChapters) return chapters;
+    const byId = new Map(chapters.map((ch) => [ch.id, ch]));
+    const seen = new Set<string>();
+    const out: Bank[] = [];
+    for (const id of draftChapterIds) {
+      const ch = byId.get(id);
+      if (ch && !seen.has(id)) {
+        seen.add(id);
+        out.push(ch);
+      }
+    }
+    for (const ch of chapters) {
+      if (!seen.has(ch.id)) out.push(ch);
+    }
+    return out;
+  }, [reorderingChapters, chapters, draftChapterIds]);
+
+  const enterChapterReorder = () => {
+    setDraftChapterIds(chapters.map((ch) => ch.id));
+    setReorderingChapters(true);
+  };
+
   const moveChapterOrder = (index: number, delta: -1 | 1) => {
-    const nextIdx = index + delta;
-    if (nextIdx < 0 || nextIdx >= chapters.length) return;
-    const ids = chapters.map((ch) => ch.id);
-    [ids[index], ids[nextIdx]] = [ids[nextIdx], ids[index]];
-    reorder.mutate(ids);
+    setDraftChapterIds((prev) => {
+      const nextIdx = index + delta;
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      [copy[index], copy[nextIdx]] = [copy[nextIdx], copy[index]];
+      return copy;
+    });
   };
 
   if (isLoading) {
@@ -757,29 +786,61 @@ export default function BankCourseDetailPage() {
       </div>
 
       {/* Tab 切换 */}
-      <div className="mt-6 flex items-center gap-2 border-b border-gray-200 dark:border-gray-700">
-        <button
-          type="button"
-          onClick={() => setTab("chapters")}
-          className={`border-b-2 px-3 py-2 text-sm font-medium transition ${
-            tab === "chapters"
-              ? "border-brand-600 text-brand-700 dark:border-brand-400 dark:text-brand-300"
-              : "border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
-          }`}
-        >
-          📑 章节列表（{chapters.length}）
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("drill")}
-          className={`border-b-2 px-3 py-2 text-sm font-medium transition ${
-            tab === "drill"
-              ? "border-brand-600 text-brand-700 dark:border-brand-400 dark:text-brand-300"
-              : "border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
-          }`}
-        >
-          🚀 全课综合刷题
-        </button>
+      <div className="mt-6 flex items-center justify-between gap-2 border-b border-gray-200 dark:border-gray-700">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setTab("chapters")}
+            className={`border-b-2 px-3 py-2 text-sm font-medium transition ${
+              tab === "chapters"
+                ? "border-brand-600 text-brand-700 dark:border-brand-400 dark:text-brand-300"
+                : "border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+            }`}
+          >
+            📑 章节列表（{chapters.length}）
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setReorderingChapters(false);
+              setTab("drill");
+            }}
+            className={`border-b-2 px-3 py-2 text-sm font-medium transition ${
+              tab === "drill"
+                ? "border-brand-600 text-brand-700 dark:border-brand-400 dark:text-brand-300"
+                : "border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+            }`}
+          >
+            🚀 全课综合刷题
+          </button>
+        </div>
+        {tab === "chapters" && chapters.length >= 2 && (
+          <div className="flex items-center gap-2 pb-1">
+            {reorderingChapters ? (
+              <>
+                <Button
+                  variant="secondary"
+                  className="text-xs"
+                  disabled={reorder.isPending}
+                  onClick={() => setReorderingChapters(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  className="text-xs"
+                  disabled={reorder.isPending}
+                  onClick={() => reorder.mutate(draftChapterIds)}
+                >
+                  {reorder.isPending ? <Spinner className="h-3.5 w-3.5" /> : "✓ 完成"}
+                </Button>
+              </>
+            ) : (
+              <Button variant="secondary" className="text-xs" onClick={enterChapterReorder}>
+                ↕ 调整顺序
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
       {tab === "chapters" ? (
@@ -796,40 +857,30 @@ export default function BankCourseDetailPage() {
               }
             />
           ) : (
-            chapters.map((ch, idx) => (
+            displayChapters.map((ch, idx) => (
               <div
                 key={ch.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-4 transition hover:border-brand-300 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-brand-700"
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-4 transition dark:border-gray-700 dark:bg-gray-900 ${
+                  reorderingChapters ? "" : "hover:border-brand-300 dark:hover:border-brand-700"
+                }`}
               >
-                <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <div className="flex shrink-0 flex-col items-center gap-0.5 pt-0.5">
-                    <button
-                      type="button"
-                      disabled={idx === 0 || reorder.isPending}
-                      onClick={() => moveChapterOrder(idx, -1)}
-                      className="rounded px-1 text-[10px] text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-30 dark:hover:bg-gray-800"
-                      title="上移"
-                    >
-                      ↑
-                    </button>
-                    <span className="text-xs font-bold tabular-nums text-gray-400">{idx + 1}</span>
-                    <button
-                      type="button"
-                      disabled={idx === chapters.length - 1 || reorder.isPending}
-                      onClick={() => moveChapterOrder(idx, 1)}
-                      className="rounded px-1 text-[10px] text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-30 dark:hover:bg-gray-800"
-                      title="下移"
-                    >
-                      ↓
-                    </button>
-                  </div>
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <span className="w-6 shrink-0 text-center text-xs font-bold tabular-nums text-gray-400">
+                    {idx + 1}
+                  </span>
                   <div className="min-w-0 flex-1">
-                    <Link
-                      to={`/bank/${ch.id}`}
-                      className="block truncate text-sm font-semibold text-gray-900 hover:text-brand-600 dark:text-gray-100 dark:hover:text-brand-400"
-                    >
-                      {ch.name}
-                    </Link>
+                    {reorderingChapters ? (
+                      <span className="block truncate text-sm font-semibold text-gray-900 dark:text-gray-100">
+                        {ch.name}
+                      </span>
+                    ) : (
+                      <Link
+                        to={`/bank/${ch.id}`}
+                        className="block truncate text-sm font-semibold text-gray-900 hover:text-brand-600 dark:text-gray-100 dark:hover:text-brand-400"
+                      >
+                        {ch.name}
+                      </Link>
+                    )}
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
                       <Badge>{ch.stats.question_count} 题</Badge>
                       <Badge color={ch.stats.answered > 0 ? "blue" : "gray"}>
@@ -845,35 +896,62 @@ export default function BankCourseDetailPage() {
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
-                  <Link to={`/bank/${ch.id}`}>
-                    <Button variant="secondary" className="text-xs">
-                      刷本章 →
-                    </Button>
-                  </Link>
-                  <DropdownMenu
-                    label="⋯"
-                    title="章节操作"
-                    triggerClassName="inline-flex h-8 w-8 items-center justify-center rounded-lg text-lg leading-none text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800 transition"
-                    items={[
-                      {
-                        label: "重命名",
-                        icon: "✏️",
-                        onSelect: () => {
-                          setRenameTarget(ch);
-                          setRenameValue(ch.name);
-                        },
-                      },
-                      { label: "AI 提示词", icon: "⚙️", onSelect: () => setPromptTarget(ch) },
-                      { label: "替换表格", icon: "🔄", onSelect: () => setReplaceTarget(ch) },
-                      { label: "移出课程 / 移至其他课程", icon: "📦", onSelect: () => setMoveTarget(ch) },
-                      {
-                        label: "删除章节",
-                        icon: "🗑️",
-                        danger: true,
-                        onSelect: () => setDeleteBankTarget(ch),
-                      },
-                    ]}
-                  />
+                  {reorderingChapters ? (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0 || reorder.isPending}
+                        onClick={() => moveChapterOrder(idx, -1)}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-gray-200 bg-white text-xs text-gray-600 transition hover:border-brand-400 hover:text-brand-600 disabled:opacity-30 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
+                        title="上移"
+                        aria-label="上移"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === displayChapters.length - 1 || reorder.isPending}
+                        onClick={() => moveChapterOrder(idx, 1)}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-gray-200 bg-white text-xs text-gray-600 transition hover:border-brand-400 hover:text-brand-600 disabled:opacity-30 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
+                        title="下移"
+                        aria-label="下移"
+                      >
+                        ↓
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <Link to={`/bank/${ch.id}`}>
+                        <Button variant="secondary" className="text-xs">
+                          刷本章 →
+                        </Button>
+                      </Link>
+                      <DropdownMenu
+                        label="⋯"
+                        title="章节操作"
+                        triggerClassName="inline-flex h-8 w-8 items-center justify-center rounded-lg text-lg leading-none text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800 transition"
+                        items={[
+                          {
+                            label: "重命名",
+                            icon: "✏️",
+                            onSelect: () => {
+                              setRenameTarget(ch);
+                              setRenameValue(ch.name);
+                            },
+                          },
+                          { label: "AI 提示词", icon: "⚙️", onSelect: () => setPromptTarget(ch) },
+                          { label: "替换表格", icon: "🔄", onSelect: () => setReplaceTarget(ch) },
+                          { label: "移出课程 / 移至其他课程", icon: "📦", onSelect: () => setMoveTarget(ch) },
+                          {
+                            label: "删除章节",
+                            icon: "🗑️",
+                            danger: true,
+                            onSelect: () => setDeleteBankTarget(ch),
+                          },
+                        ]}
+                      />
+                    </>
+                  )}
                 </div>
               </div>
             ))

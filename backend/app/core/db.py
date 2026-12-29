@@ -281,6 +281,9 @@ async def init_db() -> None:
             "ALTER TABLE question_banks ADD COLUMN bank_course_id VARCHAR(32) DEFAULT ''",
             "ALTER TABLE question_banks ADD COLUMN chapter_order INTEGER DEFAULT 0",
             "CREATE INDEX IF NOT EXISTS ix_question_banks_bank_course_id ON question_banks(bank_course_id)",
+            # 题库列表顶层显式排序（跨课程与独立题库混排同步）
+            "ALTER TABLE bank_courses ADD COLUMN sort_order INTEGER DEFAULT 0",
+            "ALTER TABLE question_banks ADD COLUMN sort_order INTEGER DEFAULT 0",
         ]
         for ddl in migrations:
             try:
@@ -318,6 +321,12 @@ async def init_db() -> None:
         )
         await conn.execute(
             text("UPDATE question_banks SET chapter_order = 0 WHERE chapter_order IS NULL")
+        )
+        await conn.execute(
+            text("UPDATE bank_courses SET sort_order = 0 WHERE sort_order IS NULL")
+        )
+        await conn.execute(
+            text("UPDATE question_banks SET sort_order = 0 WHERE sort_order IS NULL")
         )
 
         # v0.5.8 全量体检 P2-9/P3-5/P3-7：唯一索引兜底（进程内锁在多进程/并发窗口

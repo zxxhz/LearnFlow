@@ -42,6 +42,7 @@ from app.schemas.bank import (
     BankCreateIn,
     BankKnowledgeReportOut,
     BankLinkedCourseOptionOut,
+    BankListReorderIn,
     BankOut,
     BankPromptPolishIn,
     BankPromptPolishOut,
@@ -158,6 +159,7 @@ def _bank_out(
     info = (chapter_map or {}).get(bank.document_id or "", {})
     bc_id = getattr(bank, "bank_course_id", "") or ""
     bc_order = int(getattr(bank, "chapter_order", 0) or 0)
+    b_sort = int(getattr(bank, "sort_order", 0) or 0)
     return BankOut(
         id=bank.id,
         name=bank.name,
@@ -169,6 +171,7 @@ def _bank_out(
         bank_course_id=bc_id,
         bank_course_name=(course_name_map or {}).get(bc_id, ""),
         chapter_order=bc_order,
+        sort_order=b_sort,
         document_id=bank.document_id or "",
         document_title=info.get("document_title", ""),
         course_title=info.get("course_title", ""),
@@ -219,6 +222,7 @@ async def _bank_course_out_one(db: AsyncSession, course: BankCourse) -> BankCour
         description=course.description or "",
         linked_course_id=course.linked_course_id or "",
         linked_course_title=linked_map.get(course.linked_course_id or "", ""),
+        sort_order=int(getattr(course, "sort_order", 0) or 0),
         chapter_count=len(chapters),
         created_at=course.created_at,
         updated_at=course.updated_at or "",
@@ -517,7 +521,7 @@ async def list_bank_courses(
     db: AsyncSession = Depends(get_db),
 ):
     """题库课程列表（含各章列表与精准聚合统计）；支持 ?linked_course_id= 过滤。"""
-    stmt = select(BankCourse).order_by(BankCourse.created_at.desc())
+    stmt = select(BankCourse).order_by(BankCourse.sort_order.asc(), BankCourse.created_at.desc())
     if linked_course_id is not None:
         stmt = stmt.where(BankCourse.linked_course_id == linked_course_id.strip())
     courses = list((await db.scalars(stmt)).all())
@@ -555,6 +559,7 @@ async def list_bank_courses(
             description=c.description or "",
             linked_course_id=c.linked_course_id or "",
             linked_course_title=linked_map.get(c.linked_course_id or "", ""),
+            sort_order=int(getattr(c, "sort_order", 0) or 0),
             chapter_count=len(banks_by_course.get(c.id, [])),
             created_at=c.created_at,
             updated_at=c.updated_at or "",
@@ -642,6 +647,18 @@ async def reorder_bank_course(
     await bank_course_service.reorder_course_chapters(db, course_id, body.bank_ids)
     await db.refresh(course)
     return await _bank_course_out_one(db, course)
+
+
+@router.put("/reorder")
+async def reorder_bank_list(
+    body: BankListReorderIn, db: AsyncSession = Depends(get_db)
+):
+    await bank_course_service.reorder_bank_list(
+        db,
+        items=[it.model_dump() for it in body.items],
+        course_chapters=body.course_chapters,
+    )
+    return {"ok": True}
 
 
 @router.get("/courses/{course_id}/stats", response_model=BankStatsOut)
@@ -1050,7 +1067,11 @@ async def list_banks(
         stmt = stmt.where(QuestionBank.document_id == document_id.strip())
     if bank_course_id is not None:
         stmt = stmt.where(QuestionBank.bank_course_id == bank_course_id.strip())
-    stmt = stmt.order_by(QuestionBank.chapter_order.asc(), QuestionBank.created_at.desc())
+    stmt = stmt.order_by(
+        QuestionBank.chapter_order.asc(),
+        QuestionBank.sort_order.asc(),
+        QuestionBank.created_at.desc(),
+    )
     banks = (await db.scalars(stmt)).all()
     # 批量统计（聚合查询 + 内存组装），消除逐库 bank_stats 的 N+1
     stats_map = await bank_service.bulk_bank_stats(db, [b.id for b in banks])
@@ -1735,14 +1756,21 @@ async def update_bank(
             bank.bank_course_id = new_bc_id
             if not new_bc_id:
                 bank.chapter_order = 0
-            elif body.chapter_order is None and new_bc_id != old_bc_id:
-                bank.chapter_order = await bank_course_service.next_chapter_order(
-                    db, new_bc_id
-                )
+                if body.sort_order is None and new_bc_id != old_bc_id:
+                    bank.sort_order = 0
+            elif new_bc_id != old_bc_id:
+                if body.chapter_order is None:
+                    bank.chapter_order = await bank_course_service.next_chapter_order(
+                        db, new_bc_id
+                    )
+                if body.sort_order is None:
+                    bank.sort_order = 0
         if body.chapter_order is not None:
             bank.chapter_order = (
                 int(body.chapter_order) if (bank.bank_course_id or "") else 0
             )
+        if body.sort_order is not None:
+            bank.sort_order = max(0, int(body.sort_order))
         if body.document_id is not None:
             try:
                 bank.document_id = await bank_kp_service.normalize_document_id(
@@ -1757,6 +1785,7 @@ async def update_bank(
             or body.ai_prompt is not None
             or body.bank_course_id is not None
             or body.chapter_order is not None
+            or body.sort_order is not None
             or body.document_id is not None
             or body.question_count is not None
         ):

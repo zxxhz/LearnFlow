@@ -27,6 +27,8 @@ class BankCourse(UUIDPk, UserIdMixin, CreatedAt, Base):
     description: Mapped[str] = mapped_column(Text, default="")
     # 可选关联学习课程（普通字符串列，不建外键，避免课程删除与跨端同步 FK 冲突）
     linked_course_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    # 题库列表显式排序（0=默认按创建时间倒序排最前；1 起为显式排序）
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso)
 
 
@@ -41,6 +43,8 @@ class QuestionBank(UUIDPk, UserIdMixin, CreatedAt, Base):
     bank_course_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     # 课内章节顺序（1 起；独立题库为 0）
     chapter_order: Mapped[int] = mapped_column(Integer, default=0)
+    # 顶层题库列表显式排序（独立题库生效，0=默认，1 起为显式排序）
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
     # 历史兼容列（旧版章节刷题挂靠，默认空串，保留物理列不 DROP 以符合 SQLite 迁移契约）
     document_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     # 题库元数据版本号（issue 20）：名称/题量/提示词/所属课程/顺序变更必须刷新，同步新者胜比较

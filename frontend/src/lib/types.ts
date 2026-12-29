@@ -727,6 +727,7 @@ export interface Bank {
   bank_course_id?: string;
   bank_course_name?: string;
   chapter_order?: number;
+  sort_order?: number;
   /** 历史兼容字段（旧版章节刷题挂靠） */
   document_id?: string;
   document_title?: string;
@@ -746,6 +747,7 @@ export interface BankCourse {
   description: string;
   linked_course_id: string;
   linked_course_title: string;
+  sort_order?: number;
   chapter_count: number;
   created_at: string;
   updated_at: string;

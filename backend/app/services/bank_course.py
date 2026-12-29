@@ -567,6 +567,74 @@ async def reorder_course_chapters(
     await db.commit()
 
 
+async def reorder_bank_list(
+    db: AsyncSession,
+    items: list[dict],
+    course_chapters: dict[str, list[str]] | None = None,
+) -> None:
+    """批量重排顶层题库列表（课程与未归入课程的题库混排）及课程内章节顺序。"""
+    courses = list((await db.scalars(select(BankCourse))).all())
+    all_banks = list((await db.scalars(select(QuestionBank))).all())
+    course_by_id = {c.id: c for c in courses}
+    standalone_banks = [
+        b
+        for b in all_banks
+        if not (b.bank_course_id or "") or (b.bank_course_id or "") not in course_by_id
+    ]
+    now = utcnow_iso()
+
+    if items:
+        top_map: dict[tuple[str, str], BankCourse | QuestionBank] = {
+            ("course", c.id): c for c in courses
+        }
+        for b in standalone_banks:
+            top_map[("bank", b.id)] = b
+
+        seen_top: set[tuple[str, str]] = set()
+        ordered_top: list[BankCourse | QuestionBank] = []
+        for it in items:
+            kind = str(it.get("kind") or "").strip()
+            oid = str(it.get("id") or "").strip()
+            key = (kind, oid)
+            if key in top_map and key not in seen_top:
+                seen_top.add(key)
+                ordered_top.append(top_map[key])
+
+        remaining = [obj for key, obj in top_map.items() if key not in seen_top]
+        remaining.sort(key=lambda o: o.created_at or "", reverse=True)
+        remaining.sort(key=lambda o: int(getattr(o, "sort_order", 0) or 0))
+        ordered_top.extend(remaining)
+
+        for idx, obj in enumerate(ordered_top, start=1):
+            if int(getattr(obj, "sort_order", 0) or 0) != idx:
+                obj.sort_order = idx
+                obj.updated_at = now
+
+    if course_chapters:
+        for cid, bank_ids in course_chapters.items():
+            if cid not in course_by_id:
+                continue
+            ch_list = [b for b in all_banks if (b.bank_course_id or "") == cid]
+            ch_list.sort(key=lambda b: (int(b.chapter_order or 0), b.created_at or ""))
+            by_id = {b.id: b for b in ch_list}
+            seen_ch: set[str] = set()
+            ordered_ch: list[QuestionBank] = []
+            for bid in bank_ids:
+                s = str(bid or "").strip()
+                if s in by_id and s not in seen_ch:
+                    seen_ch.add(s)
+                    ordered_ch.append(by_id[s])
+            for b in ch_list:
+                if b.id not in seen_ch:
+                    ordered_ch.append(b)
+            for idx, b in enumerate(ordered_ch, start=1):
+                if int(b.chapter_order or 0) != idx:
+                    b.chapter_order = idx
+                    b.updated_at = now
+
+    await db.commit()
+
+
 async def delete_bank_course(
     db: AsyncSession, course: BankCourse, delete_banks: bool = False
 ) -> None:
@@ -587,7 +655,7 @@ async def delete_bank_course(
             await db.execute(
                 update(QuestionBank)
                 .where(QuestionBank.bank_course_id == course_id)
-                .values(bank_course_id="", chapter_order=0, updated_at=utcnow_iso())
+                .values(bank_course_id="", chapter_order=0, sort_order=0, updated_at=utcnow_iso())
             )
     await bank_service._record_tombstones(db, "bank_course", [course_id])  # noqa: SLF001
     fresh = await db.get(BankCourse, course_id, populate_existing=True)

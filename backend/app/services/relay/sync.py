@@ -891,15 +891,25 @@ async def pull_cloud_data_to_local(
                         existing_bc.description = bc.get("description", existing_bc.description)
                         if "linked_course_id" in bc:
                             existing_bc.linked_course_id = linked_cid
+                        if "sort_order" in bc and bc.get("sort_order") is not None:
+                            try:
+                                existing_bc.sort_order = max(0, int(bc.get("sort_order") or 0))
+                            except (TypeError, ValueError):
+                                pass
                         if cloud_bc:
                             existing_bc.updated_at = cloud_bc
                 else:
+                    try:
+                        bc_sort = max(0, int(bc.get("sort_order") or 0))
+                    except (TypeError, ValueError):
+                        bc_sort = 0
                     db.add(
                         BankCourse(
                             id=bc_id,
                             name=bc.get("name", "未命名题库课程"),
                             description=bc.get("description", ""),
                             linked_course_id=linked_cid,
+                            sort_order=bc_sort,
                             created_at=bc.get("created_at") or utcnow_iso(),
                             updated_at=cloud_bc or utcnow_iso(),
                             user_id=bc.get("user_id", "local"),
@@ -948,6 +958,11 @@ async def pull_cloud_data_to_local(
                                     existing_bank.chapter_order = max(0, int(b.get("chapter_order") or 0))
                                 except (TypeError, ValueError):
                                     pass
+                            if "sort_order" in b and b.get("sort_order") is not None:
+                                try:
+                                    existing_bank.sort_order = max(0, int(b.get("sort_order") or 0))
+                                except (TypeError, ValueError):
+                                    pass
                             # 章节挂靠：云端旧快照缺键时保留本地挂靠，显式给出（含空串）才覆盖
                             if "document_id" in b:
                                 existing_bank.document_id = str(b.get("document_id") or "")[:32]
@@ -961,6 +976,10 @@ async def pull_cloud_data_to_local(
                             inc_order = max(0, int(b.get("chapter_order") or 0)) if inc_bc else 0
                         except (TypeError, ValueError):
                             inc_order = 0
+                        try:
+                            inc_sort = max(0, int(b.get("sort_order") or 0))
+                        except (TypeError, ValueError):
+                            inc_sort = 0
                         new_bank = QuestionBank(
                             id=bid,
                             name=b.get("name", "未命名题库"),
@@ -969,6 +988,7 @@ async def pull_cloud_data_to_local(
                             ai_prompt=b.get("ai_prompt", ""),
                             bank_course_id=inc_bc,
                             chapter_order=inc_order,
+                            sort_order=inc_sort,
                             document_id=str(b.get("document_id") or "")[:32],
                             created_at=b.get("created_at") or utcnow_iso(),
                             updated_at=str(b.get("updated_at") or "") or utcnow_iso(),

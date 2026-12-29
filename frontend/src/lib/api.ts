@@ -981,10 +981,19 @@ export const api = {
         document_id?: string;
         bank_course_id?: string;
         chapter_order?: number;
+        sort_order?: number;
       },
     ) =>
       request<Bank>(`/banks/${id}`, {
         method: "PATCH",
+        ...jsonBody(body),
+      }),
+    reorder: (body: {
+      items: { kind: "course" | "bank"; id: string }[];
+      course_chapters?: Record<string, string[]>;
+    }) =>
+      request<{ ok: boolean }>("/banks/reorder", {
+        method: "PUT",
         ...jsonBody(body),
       }),
     updateQuestion: (questionId: string, body: BankQuestionUpdateIn) =>
