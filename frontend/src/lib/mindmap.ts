@@ -55,6 +55,11 @@ function normalizeNode(
   const summary = typeof parsed.summary === "string" ? parsed.summary : "";
   const detail = typeof parsed.detail === "string" ? parsed.detail : "";
   const collapsed = Boolean(parsed.collapsed);
+  const rawMastery = parsed.mastery;
+  const mastery =
+    rawMastery === "unlearned" || rawMastery === "learning" || rawMastery === "mastered"
+      ? rawMastery
+      : undefined;
 
   const children: MindMapNode[] = [];
   if (Array.isArray(rawChildren)) {
@@ -64,7 +69,7 @@ function normalizeNode(
     });
   }
 
-  return { id, title, summary, detail, children, collapsed };
+  return mastery ? { id, title, summary, detail, children, collapsed, mastery } : { id, title, summary, detail, children, collapsed };
 }
 
 /**

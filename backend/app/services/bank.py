@@ -99,6 +99,12 @@ _QTYPE_SYNONYMS = {
     "简答": QUESTION_ESSAY,
     "简答题": QUESTION_ESSAY,
     "主观题": QUESTION_ESSAY,
+    "fill": QUESTION_ESSAY,
+    "fill_blank": QUESTION_ESSAY,
+    "fill-blank": QUESTION_ESSAY,
+    "blank": QUESTION_ESSAY,
+    "填空": QUESTION_ESSAY,
+    "填空题": QUESTION_ESSAY,
     "不确定": QUESTION_ESSAY,
 }
 
@@ -908,10 +914,9 @@ def _parse_text_questions(text: str) -> tuple[list[dict], list[dict]]:
                 qtype = QUESTION_JUDGE
                 answer_input = raw_answer
             else:
-                skipped.append({"row": row, "reason": "缺少选项（题型无法识别）"})
-                cur = None
-                section = ""
-                return
+                # 无选项但有答案的题（填空/简答），按自评题收录而非直接跳过
+                qtype = QUESTION_ESSAY
+                answer_input = raw_answer
         else:
             if _is_judge_raw_answer(raw_answer):
                 qtype = QUESTION_JUDGE
@@ -927,7 +932,7 @@ def _parse_text_questions(text: str) -> tuple[list[dict], list[dict]]:
                 qtype = QUESTION_MULTI if len(unique_letters) > 1 else QUESTION_SINGLE
                 answer_input = ",".join(unique_letters)
 
-        if qtype != QUESTION_JUDGE:
+        if qtype not in (QUESTION_JUDGE, QUESTION_ESSAY):
             if len(nonempty_letters) < 2:
                 skipped.append({"row": row, "reason": "选项不足（至少需要 2 个有效选项）"})
                 cur = None
@@ -943,7 +948,7 @@ def _parse_text_questions(text: str) -> tuple[list[dict], list[dict]]:
         explanation = "\n".join(cur["explanation_parts"]).strip()
         q, reason = _build_question(
             row=row,
-            qtype_raw={"single": "单选题", "multi": "多选题", "judge": "判断题"}[qtype],
+            qtype_raw={"single": "单选题", "multi": "多选题", "judge": "判断题", "essay": "简答题"}[qtype],
             title=title,
             options=options_list,
             answer_input=answer_input,

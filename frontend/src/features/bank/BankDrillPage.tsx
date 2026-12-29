@@ -624,6 +624,16 @@ export default function BankDrillPage() {
           qc.invalidateQueries({ queryKey: ["banks"] });
           qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
         }}
+        onRetake={() => {
+          const durationSec = examState.durationSec;
+          setExamState(null);
+          setExamDraft(null);
+          start.mutate({
+            mode: "exam",
+            size: Math.max(1, examState.round.questions.length),
+            durationSec,
+          });
+        }}
       />
     );
   }
@@ -713,8 +723,8 @@ export default function BankDrillPage() {
         <div className="mb-3 flex items-center gap-2">
           <Button
             variant="secondary"
-            onClick={() => navigate("/bank")}
-            title="返回题库列表，本轮进度已保留，下次进入可继续"
+            onClick={() => setRound(null)}
+            title="返回本套题库的模式选择页，本轮进度已保留，可从「继续上次」恢复"
           >
             ← 退出本轮
           </Button>
@@ -1179,10 +1189,12 @@ export default function BankDrillPage() {
                   </div>
                   <Button
                     variant="secondary"
-                    disabled={start.isPending}
+                    disabled={start.isPending || (bank.stats?.wrong_count ?? 0) === 0}
+                    title={(bank.stats?.wrong_count ?? 0) === 0 ? "当前没有错题" : undefined}
                     onClick={() => start.mutate({ mode: "today_wrong" })}
                   >
-                    {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null} 开始重刷今日错题
+                    {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null}{" "}
+                    {(bank.stats?.wrong_count ?? 0) === 0 ? "今日无错题" : "开始重刷今日错题"}
                   </Button>
                 </div>
               </div>

@@ -382,7 +382,19 @@ export default function AddQuestionModal({ open, bankId, bankName, onClose, onSu
                       {analysis.by_type.multi !== undefined && <span>多选 {analysis.by_type.multi}</span>}
                       {analysis.by_type.judge !== undefined && <span>判断 {analysis.by_type.judge}</span>}
                       {analysis.skipped_total > 0 && (
-                        <span className="text-amber-600 dark:text-amber-400">跳过空行/表头 {analysis.skipped_total} 行</span>
+                        <div className="w-full text-amber-600 dark:text-amber-400">
+                          <div>跳过 {analysis.skipped_total} 行：</div>
+                          {analysis.skipped && analysis.skipped.length > 0 && (
+                            <ul className="mt-1 list-disc pl-4 space-y-0.5 text-[11px]">
+                              {analysis.skipped.slice(0, 5).map((sk, idx) => (
+                                <li key={`${sk.row}-${idx}`}>第 {sk.row} 行：{sk.reason}</li>
+                              ))}
+                              {analysis.skipped.length > 5 && (
+                                <li>等共 {analysis.skipped.length} 条跳过记录</li>
+                              )}
+                            </ul>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>

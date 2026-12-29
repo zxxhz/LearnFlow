@@ -6,6 +6,7 @@ import { api } from "../../lib/api";
 import { subscribeSSE } from "../../lib/sse";
 import type { ChapterProgress, ProgressSSEEvent } from "../../lib/types";
 import { Badge, Button, ConfirmDialog, DropdownMenu, EmptyState, ErrorText, Input, Modal, Spinner } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 import OutlineEditor from "./OutlineEditor";
 import CourseAskPanel from "./CourseAskPanel";
 import { showToast } from "../../lib/toast";
@@ -57,6 +58,7 @@ function MindMapGenModal({
   return (
     <Modal open={open} onClose={handleClose} title={`🧠 为「${courseTitle}」生成思维导图`}>
       <div className="space-y-4 text-xs">
+        <LlmSetupBanner featureName="AI 生成思维导图" className="!py-2 !text-xs" />
         <div className="rounded-lg bg-brand-50/60 dark:bg-brand-950/30 p-3 border border-brand-200/80 dark:border-brand-900/60 text-brand-800 dark:text-brand-300 leading-relaxed">
           基于课程大纲{includeDetails && doneCount > 0 ? "、各章内容摘要与核心知识点" : ""}自动构建知识导图：
           一级分支对应章节，逐层展开要点与概念，生成后可继续用导图 Agent 对话式增删改。
@@ -478,9 +480,7 @@ export default function CourseDetailPage() {
                     <Badge color={st.color}>{st.label}</Badge>
                     {d.source === "imported" && <Badge color="blue">导入·原文保留</Badge>}
                     {d.status === "done" && (
-                      <Link to={`/read/${d.document_id}`}>
-                        <Button>阅读</Button>
-                      </Link>
+                      <Button onClick={() => navigate(`/read/${d.document_id}`)}>阅读</Button>
                     )}
                     {d.status === "failed" && (
                       <Button variant="secondary" onClick={() => retry(d.document_id)}>

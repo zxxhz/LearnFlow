@@ -90,6 +90,23 @@ export default function RelaySettingsCard() {
   const [serverLlmSaveMsg, setServerLlmSaveMsg] = useState("");
   const [serverLlmOpen, setServerLlmOpen] = useState(false);
 
+  // 可选场景覆盖（拍照视觉模型 / 后台轻模型）
+  const [scenesOpen, setScenesOpen] = useState(false);
+  const [visionBaseUrl, setVisionBaseUrl] = useState("");
+  const [visionApiKey, setVisionApiKey] = useState("");
+  const [visionModel, setVisionModel] = useState("");
+  const [visionMaskedKey, setVisionMaskedKey] = useState("");
+  const [lightBaseUrl, setLightBaseUrl] = useState("");
+  const [lightApiKey, setLightApiKey] = useState("");
+  const [lightModel, setLightModel] = useState("");
+  const [lightMaskedKey, setLightMaskedKey] = useState("");
+  const [sceneTesting, setSceneTesting] = useState<"vision" | "light" | null>(null);
+  const [sceneTestResult, setSceneTestResult] = useState<{
+    scene: "vision" | "light";
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
   // 查询云端大模型配置
   const { data: serverLlmConfig, refetch: refetchServerLlm } = useQuery<ServerLLMConfig>({
     queryKey: ["server-llm-config"],
@@ -131,8 +148,41 @@ export default function RelaySettingsCard() {
       if (serverLlmConfig.server_llm_base_url) setServerLlmBaseUrl(serverLlmConfig.server_llm_base_url);
       if (serverLlmConfig.server_llm_model) setServerLlmModel(serverLlmConfig.server_llm_model);
       if (serverLlmConfig.server_llm_api_key_masked) setServerLlmMaskedKey(serverLlmConfig.server_llm_api_key_masked);
+      const vision = serverLlmConfig.scenes?.vision;
+      if (vision) {
+        setVisionBaseUrl(vision.base_url || "");
+        setVisionModel(vision.model || "");
+        setVisionMaskedKey(vision.api_key_masked || "");
+      }
+      const light = serverLlmConfig.scenes?.light;
+      if (light) {
+        setLightBaseUrl(light.base_url || "");
+        setLightModel(light.model || "");
+        setLightMaskedKey(light.api_key_masked || "");
+      }
     }
   }, [serverLlmConfig]);
+
+  const handleTestSceneLlm = async (scene: "vision" | "light") => {
+    setSceneTesting(scene);
+    setSceneTestResult(null);
+    const isVision = scene === "vision";
+    try {
+      const res = await testServerLLMConnection({
+        scene,
+        server_llm_base_url: (isVision ? visionBaseUrl : lightBaseUrl).trim() || undefined,
+        server_llm_api_key: (isVision ? visionApiKey : lightApiKey).trim() || undefined,
+        server_llm_model: (isVision ? visionModel : lightModel).trim() || undefined,
+      });
+      setSceneTestResult({ scene, ok: res.ok, message: res.message });
+      showToast(res.ok ? `✅ ${isVision ? "视觉" : "轻量"}模型测试成功 (${res.latency_ms}ms)` : `❌ 测试失败: ${res.message}`);
+    } catch (e: any) {
+      setSceneTestResult({ scene, ok: false, message: e.message || "测试请求失败" });
+      showToast(`❌ 测试失败: ${e.message}`);
+    } finally {
+      setSceneTesting(null);
+    }
+  };
 
   const handleTestServerLlm = async () => {
     setServerLlmTesting(true);
@@ -165,6 +215,18 @@ export default function RelaySettingsCard() {
         server_llm_base_url: serverLlmBaseUrl.trim(),
         server_llm_api_key: serverLlmApiKey.trim() || undefined,
         server_llm_model: serverLlmModel.trim(),
+        scenes: {
+          vision: {
+            base_url: visionBaseUrl.trim(),
+            model: visionModel.trim(),
+            ...(visionApiKey.trim() ? { api_key: visionApiKey.trim() } : {}),
+          },
+          light: {
+            base_url: lightBaseUrl.trim(),
+            model: lightModel.trim(),
+            ...(lightApiKey.trim() ? { api_key: lightApiKey.trim() } : {}),
+          },
+        },
       });
       if (res && res.ok === false) {
         const errMsg = res.message || "云端大模型配置保存失败";
@@ -172,7 +234,10 @@ export default function RelaySettingsCard() {
         showToast(`❌ 保存失败: ${errMsg}`);
         return;
       }
-      setServerLlmSaveMsg("✅ 云端大模型配置已保存并持久化！");
+      setServerLlmApiKey("");
+      setVisionApiKey("");
+      setLightApiKey("");
+      setServerLlmSaveMsg("云端大模型配置已保存");
       showToast("✅ 云端大模型配置已更新");
       refetchServerLlm();
       qc.invalidateQueries({ queryKey: ["relay-config"] });
@@ -431,63 +496,50 @@ export default function RelaySettingsCard() {
         </div>
       ) : (
         <div className="mt-5 space-y-5">
-          {/* 工作原理提示 */}
-          <div className="rounded-lg bg-blue-50/60 dark:bg-blue-950/20 border border-blue-100 dark:border-blue-900/40 p-3 text-xs text-blue-800 dark:text-blue-300 flex items-start gap-2.5">
-            <span className="text-base select-none">💡</span>
-            <div className="space-y-0.5">
-              <span className="font-medium">{isRelayServer ? "云端独立运行与算力说明：" : "工作原理："}</span>
-              <span>
-                {isRelayServer
-                  ? "您当前直接访问 VPS 服务端。即使家中的电脑关机，网页端亦可由云端独立大模型（如下方配置的 DeepSeek / 智谱等）顺畅生成大纲、精读讲义与划线答疑；当家中的电脑开机且启动客户端时，系统将自动建立反向隧道，支持调用本地沙箱与算力。"
-                  : "自建服务器部署在公网或局域网 VPS，可直接调用云端 AI，亦可通过 WebSocket 反向隧道安全穿透调用本地 LLM 与代码沙箱。本地与云端课程、笔记、题库支持双向同步合并，两端数据时刻保持一致。"}
-              </span>
+          {/* 工作原理提示（仅桌面端展示，云端模式保持精简） */}
+          {!isRelayServer && (
+            <div className="rounded-lg bg-blue-50/60 dark:bg-blue-950/20 border border-blue-100 dark:border-blue-900/40 p-3 text-xs text-blue-800 dark:text-blue-300 flex items-start gap-2.5">
+              <span className="text-base select-none">💡</span>
+              <div className="space-y-0.5">
+                <span className="font-medium">工作原理：</span>
+                <span>
+                  自建服务器可部署在公网或局域网，直接调用云端 AI，也可通过加密长连接安全调用本地模型与代码沙箱。本地与云端课程、笔记、题库支持双向同步合并，两端数据时刻保持一致。
+                </span>
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* 表单输入区（客户端模式下输入中转地址与 Token；云端服务端模式下展示节点与数据存储状态） */}
+          {/* 表单输入区（客户端模式下输入中转地址与 Token；云端服务端模式下展示本地电脑节点详情） */}
           {isRelayServer ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {/* 本地客户端反向隧道状态 */}
-              <div className="rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-850/80 p-3.5 flex items-start gap-3">
-                <span className="text-xl mt-0.5 select-none">{workerOnline ? "💻" : "⚪"}</span>
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-gray-800 dark:text-gray-200">本地电脑节点 (Home Worker)</span>
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                        workerOnline
-                          ? "bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300"
-                          : "bg-gray-200/80 text-gray-600 dark:bg-gray-800 dark:text-gray-400"
-                      }`}
-                    >
-                      <span className={`h-1.5 w-1.5 rounded-full ${workerOnline ? "bg-green-500 animate-pulse" : "bg-gray-400"}`} />
-                      {workerOnline ? "已连接" : "未连接"}
-                    </span>
-                  </div>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-                    {workerOnline
-                      ? "家中电脑已通过 WebSocket 反向隧道连入，可穿透调度本地 Python/C++ 沙箱与本地模型。"
-                      : "家中电脑未连接（电脑关机或客户端未开启）。当前所有生成与学习由云端大模型承接，不影响正常使用。"}
-                  </p>
-                </div>
+            <div className="rounded-xl border border-gray-200/80 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-850/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    workerOnline ? "bg-green-500 animate-pulse" : "bg-gray-400"
+                  }`}
+                />
+                <span className="font-medium text-gray-800 dark:text-gray-200">
+                  本地电脑节点
+                </span>
+                {workerOnline ? (
+                  <span className="truncate text-gray-600 dark:text-gray-300">
+                    在线
+                    {statusData?.tunnel?.worker_info?.client_name
+                      ? ` · ${statusData.tunnel.worker_info.client_name}`
+                      : ""}
+                    {statusData?.tunnel?.worker_info?.version
+                      ? ` (v${String(statusData.tunnel.worker_info.version).replace(/^v/, "")})`
+                      : ""}
+                    {statusData?.tunnel?.worker_info?.last_heartbeat_seconds_ago != null
+                      ? ` · ${Math.round(statusData.tunnel.worker_info.last_heartbeat_seconds_ago)}s 前心跳`
+                      : ""}
+                  </span>
+                ) : (
+                  <span className="text-gray-500 dark:text-gray-400">未连接</span>
+                )}
               </div>
-
-              {/* 云端数据持久化中心 */}
-              <div className="rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-850/80 p-3.5 flex items-start gap-3">
-                <span className="text-xl mt-0.5 select-none">🗄️</span>
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-gray-800 dark:text-gray-200">云端 SQLite 数据中心</span>
-                    <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300">
-                      <span className="h-1.5 w-1.5 rounded-full bg-green-500" />
-                      正常持久化
-                    </span>
-                  </div>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-                    课程大纲、讲义 Markdown、题库与错题记录已在 VPS 云端安全持久化，手机与电脑随时互通。
-                  </p>
-                </div>
-              </div>
+              {saveMsg && <span className="text-green-600 dark:text-green-400">{saveMsg}</span>}
+              {saveErr && <span className="text-red-600 dark:text-red-400">{saveErr}</span>}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -563,7 +615,7 @@ export default function RelaySettingsCard() {
                   </button>
                 </div>
                 <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">
-                  若自建服务器未强制开启 Token 鉴权（RELAY_AUTH_REQUIRED=false），可留空；密码输入框支持明暗切换。
+                  若云端服务器未开启访问密钥校验，可留空；密码输入框支持明暗切换。
                 </p>
               </div>
             </div>
@@ -651,9 +703,10 @@ export default function RelaySettingsCard() {
                 }`}
               >
                 <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="font-medium text-sm text-gray-900 dark:text-gray-100 flex items-center gap-1.5">
-                      <span>💻</span> 本地节点 (Local AI)
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="min-w-0 font-medium text-sm text-gray-900 dark:text-gray-100 flex items-center gap-1.5">
+                      <span className="shrink-0">💻</span>
+                      <span className="truncate">本地节点</span>
                     </span>
                     <input
                       type="radio"
@@ -662,7 +715,7 @@ export default function RelaySettingsCard() {
                       checked={aiMode === "local"}
                       onChange={() => handleSelectAiMode("local")}
                       disabled={!enabled && !isRelayServer}
-                      className="text-brand-600 focus:ring-brand-500"
+                      className="shrink-0 text-brand-600 focus:ring-brand-500"
                     />
                   </div>
                   <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
@@ -743,7 +796,7 @@ export default function RelaySettingsCard() {
             </div>
           </div>
 
-          {/* 云端服务端内置大模型 API 配置 (VPS 端 API) */}
+          {/* 云端服务端内置大模型 API 配置 */}
           <div className="rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-850/80 p-4 space-y-3">
             <button
               type="button"
@@ -754,10 +807,10 @@ export default function RelaySettingsCard() {
                 <span className="text-base">⚡</span>
                 <div>
                   <span className="text-sm font-semibold text-gray-900 dark:text-gray-100">
-                    云端服务端大模型 API 配置 (VPS 端)
+                    云端服务端大模型 API 配置
                   </span>
                   <p className="text-xs text-gray-400 dark:text-gray-500 mt-0.5">
-                    仅当前账号私有（管理员不可见）；在云端模式或本地离线自动回退时由 VPS 使用这里配置的 API 直连大模型。
+                    仅当前账号私有（管理员不可见）；在云端模式或本地离线自动回退时由云端服务器直连大模型。
                   </p>
                 </div>
               </div>
@@ -888,50 +941,153 @@ export default function RelaySettingsCard() {
                   </div>
                 </div>
 
-                {/* 当前账号私有云端 AI 用量（仅用户自己可见，管理员后台不展示） */}
-                {serverLlmConfig?.ai_usage && (
-                  <div className="rounded-lg border border-gray-100 dark:border-gray-800 bg-white/70 dark:bg-gray-900/50 p-3 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-gray-800 dark:text-gray-200">
-                        📊 我的云端 AI 用量（仅自己可见）
-                      </span>
-                      <span className="text-[11px] text-gray-400 dark:text-gray-500">
-                        仅统计服务端云端大模型调用
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="rounded border border-gray-100 dark:border-gray-800 p-2">
-                        <div className="text-gray-400 dark:text-gray-500">今日</div>
-                        <div className="mt-0.5 font-medium text-gray-800 dark:text-gray-200">
-                          {serverLlmConfig.ai_usage.today.calls} 次 · 输入 {serverLlmConfig.ai_usage.today.prompt_tokens.toLocaleString()} / 输出 {serverLlmConfig.ai_usage.today.completion_tokens.toLocaleString()} tokens
-                        </div>
-                      </div>
-                      <div className="rounded border border-gray-100 dark:border-gray-800 p-2">
-                        <div className="text-gray-400 dark:text-gray-500">累计（近 {serverLlmConfig.ai_usage.window_days} 天 + 历史）</div>
-                        <div className="mt-0.5 font-medium text-gray-800 dark:text-gray-200">
-                          {serverLlmConfig.ai_usage.totals.calls} 次 · 输入 {serverLlmConfig.ai_usage.totals.prompt_tokens.toLocaleString()} / 输出 {serverLlmConfig.ai_usage.totals.completion_tokens.toLocaleString()} tokens
-                        </div>
-                      </div>
-                    </div>
-                    {serverLlmConfig.ai_usage.by_model.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {serverLlmConfig.ai_usage.by_model.map((m) => (
-                          <span
-                            key={m.model}
-                            className="inline-flex items-center rounded-full bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-[11px] text-gray-600 dark:text-gray-300"
+                {/* 可选场景模型覆盖（视觉模型 / 后台轻模型） */}
+                <div className="border-t border-gray-200/60 dark:border-gray-800 pt-3">
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between text-left text-xs font-medium text-gray-700 dark:text-gray-300 hover:text-brand-600 dark:hover:text-brand-400 transition"
+                    onClick={() => setScenesOpen((v) => !v)}
+                  >
+                    <span>可选场景模型覆盖（拍照视觉模型 / 后台轻模型，留空继承主配置）</span>
+                    <span className="text-gray-400">{scenesOpen ? "收起 ▾" : "展开 ▸"}</span>
+                  </button>
+                  {scenesOpen && (
+                    <div className="mt-3 space-y-3">
+                      {/* 视觉模型 */}
+                      <div className="rounded-lg border border-gray-200/80 dark:border-gray-800 bg-white/70 dark:bg-gray-900/40 p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-semibold text-gray-800 dark:text-gray-200">拍照解题视觉模型</div>
+                            <div className="text-[11px] text-gray-400 dark:text-gray-500">主模型不支持图片输入时（如纯文本 DeepSeek），在此单独指定支持视觉的模型。</div>
+                          </div>
+                          <Button
+                            variant="secondary"
+                            disabled={sceneTesting !== null}
+                            onClick={() => void handleTestSceneLlm("vision")}
+                            className="text-xs px-2.5 py-1"
                           >
-                            {m.model} · {m.calls} 次 · {m.tokens.toLocaleString()} tokens
-                          </span>
-                        ))}
+                            {sceneTesting === "vision" ? <><Spinner className="h-3 w-3" /> 测试中…</> : "测试视觉模型"}
+                          </Button>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                          <Input type="text" value={visionBaseUrl} onChange={(e) => setVisionBaseUrl(e.target.value)} placeholder="Base URL（留空继承主配置）" />
+                          <Input type="password" value={visionApiKey} onChange={(e) => setVisionApiKey(e.target.value)} placeholder={visionMaskedKey ? `已配置: ${visionMaskedKey}` : "API Key（留空继承）"} />
+                          <Input type="text" value={visionModel} onChange={(e) => setVisionModel(e.target.value)} placeholder="如 gpt-4o-mini / qwen-vl-plus" />
+                        </div>
+                        {sceneTestResult?.scene === "vision" && (
+                          <div className={`text-[11px] ${sceneTestResult.ok ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}>
+                            {sceneTestResult.message}
+                          </div>
+                        )}
                       </div>
-                    )}
-                    {serverLlmConfig.ai_usage.note && (
-                      <p className="text-[11px] text-gray-400 dark:text-gray-500">
-                        {serverLlmConfig.ai_usage.note}
-                      </p>
-                    )}
-                  </div>
-                )}
+
+                      {/* 后台轻模型 */}
+                      <div className="rounded-lg border border-gray-200/80 dark:border-gray-800 bg-white/70 dark:bg-gray-900/40 p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-semibold text-gray-800 dark:text-gray-200">后台轻模型</div>
+                            <div className="text-[11px] text-gray-400 dark:text-gray-500">用于画像演进等轻量任务，留空自动使用主配置。</div>
+                          </div>
+                          <Button
+                            variant="secondary"
+                            disabled={sceneTesting !== null}
+                            onClick={() => void handleTestSceneLlm("light")}
+                            className="text-xs px-2.5 py-1"
+                          >
+                            {sceneTesting === "light" ? <><Spinner className="h-3 w-3" /> 测试中…</> : "测试轻模型"}
+                          </Button>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                          <Input type="text" value={lightBaseUrl} onChange={(e) => setLightBaseUrl(e.target.value)} placeholder="Base URL（留空继承主配置）" />
+                          <Input type="password" value={lightApiKey} onChange={(e) => setLightApiKey(e.target.value)} placeholder={lightMaskedKey ? `已配置: ${lightMaskedKey}` : "API Key（留空继承）"} />
+                          <Input type="text" value={lightModel} onChange={(e) => setLightModel(e.target.value)} placeholder="如 glm-4-flash" />
+                        </div>
+                        {sceneTestResult?.scene === "light" && (
+                          <div className={`text-[11px] ${sceneTestResult.ok ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}>
+                            {sceneTestResult.message}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* 当前账号私有云端 AI 用量（仅用户自己可见，管理员后台不展示） */}
+                {serverLlmConfig?.ai_usage && (() => {
+                  const usage = serverLlmConfig.ai_usage;
+                  const recentDays = (usage.days || []).slice(-14);
+                  const maxDayTokens = Math.max(1, ...recentDays.map((d) => d.tokens || 0));
+                  const totalModelTokens = Math.max(1, (usage.by_model || []).reduce((acc, m) => acc + (m.tokens || 0), 0));
+                  return (
+                    <div className="rounded-lg border border-gray-100 dark:border-gray-800 bg-white/70 dark:bg-gray-900/50 p-3 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-gray-800 dark:text-gray-200">
+                          我的云端 AI 用量（仅自己可见）
+                        </span>
+                        <span className="text-[11px] text-gray-400 dark:text-gray-500">
+                          仅统计服务端云端大模型调用
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        <div className="rounded border border-gray-100 dark:border-gray-800 p-2">
+                          <div className="text-gray-400 dark:text-gray-500">今日</div>
+                          <div className="mt-0.5 font-medium text-gray-800 dark:text-gray-200 tabular-nums">
+                            {usage.today.calls} 次 · 输入 {usage.today.prompt_tokens.toLocaleString()} / 输出 {usage.today.completion_tokens.toLocaleString()} tokens
+                          </div>
+                        </div>
+                        <div className="rounded border border-gray-100 dark:border-gray-800 p-2">
+                          <div className="text-gray-400 dark:text-gray-500">累计（近 {usage.window_days} 天 + 历史）</div>
+                          <div className="mt-0.5 font-medium text-gray-800 dark:text-gray-200 tabular-nums">
+                            {usage.totals.calls} 次 · 输入 {usage.totals.prompt_tokens.toLocaleString()} / 输出 {usage.totals.completion_tokens.toLocaleString()} tokens
+                          </div>
+                        </div>
+                      </div>
+                      {recentDays.length > 0 && (
+                        <div>
+                          <div className="mb-1 text-[11px] text-gray-400 dark:text-gray-500">近 {recentDays.length} 天 Token 趋势</div>
+                          <div className="flex h-12 items-end gap-1 rounded border border-gray-100 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-950/30 px-2 py-1.5">
+                            {recentDays.map((d) => {
+                              const pct = d.tokens > 0 ? Math.max(8, Math.round((d.tokens / maxDayTokens) * 100)) : 2;
+                              return (
+                                <div
+                                  key={d.date}
+                                  className="flex-1 rounded-t bg-indigo-500/80 dark:bg-indigo-400/75 transition-all"
+                                  style={{ height: `${pct}%`, opacity: d.tokens > 0 ? 1 : 0.2 }}
+                                  title={`${d.date}：${d.calls} 次 · ${d.tokens.toLocaleString()} tokens`}
+                                />
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                      {usage.by_model.length > 0 && (
+                        <div className="space-y-1.5">
+                          {usage.by_model.map((m) => {
+                            const share = Math.round(((m.tokens || 0) / totalModelTokens) * 100);
+                            return (
+                              <div key={m.model} className="space-y-0.5 text-[11px]">
+                                <div className="flex items-center justify-between gap-2 text-gray-600 dark:text-gray-300">
+                                  <span className="truncate font-mono">{m.model}</span>
+                                  <span className="shrink-0 tabular-nums text-gray-400 dark:text-gray-500">
+                                    {m.calls} 次 · {m.tokens.toLocaleString()} tokens ({share}%)
+                                  </span>
+                                </div>
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
+                                  <div className="h-full rounded-full bg-indigo-500/80 dark:bg-indigo-400/80" style={{ width: `${Math.max(2, share)}%` }} />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {usage.note && (
+                        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+                          {usage.note}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -1127,11 +1283,10 @@ export default function RelaySettingsCard() {
             </div>
           )}
 
-          {/* 底部操作与配置保存 */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <div>
-              {/* 仅在客户端模式下展示测试中转连接按钮 */}
-              {!isRelayServer && (
+          {/* 底部操作与配置保存（云端模式下 AI 模式点击卡片即自动保存，不再重复放按钮） */}
+          {!isRelayServer && (
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <div>
                 <Button
                   variant="secondary"
                   disabled={testing || !serverUrl.trim()}
@@ -1147,39 +1302,34 @@ export default function RelaySettingsCard() {
                     "⚡ 测试连接"
                   )}
                 </Button>
-              )}
-            </div>
+              </div>
 
-            {/* 保存配置按钮及反馈 */}
-            <div className="flex items-center gap-3">
-              {saveMsg && <span className="text-xs text-green-600 dark:text-green-400">{saveMsg}</span>}
-              {saveErr && <span className="text-xs text-red-600 dark:text-red-400">{saveErr}</span>}
-              <Button
-                disabled={saveMutation.isPending}
-                onClick={() =>
-                  saveMutation.mutate(
-                    isRelayServer
-                      ? { ai_mode: aiMode }
-                      : {
-                          enabled,
-                          server_url: serverUrl.trim(),
-                          ...(token.trim() ? { token: token.trim() } : {}),
-                          auto_sync: autoSync,
-                          ai_mode: aiMode,
-                        }
-                  )
-                }
-              >
-                {saveMutation.isPending ? (
-                  <>
-                    <Spinner className="h-3 w-3" /> 保存中…
-                  </>
-                ) : (
-                  isRelayServer ? "保存 AI 模式" : "保存配置"
-                )}
-              </Button>
+              <div className="flex items-center gap-3">
+                {saveMsg && <span className="text-xs text-green-600 dark:text-green-400">{saveMsg}</span>}
+                {saveErr && <span className="text-xs text-red-600 dark:text-red-400">{saveErr}</span>}
+                <Button
+                  disabled={saveMutation.isPending}
+                  onClick={() =>
+                    saveMutation.mutate({
+                      enabled,
+                      server_url: serverUrl.trim(),
+                      ...(token.trim() ? { token: token.trim() } : {}),
+                      auto_sync: autoSync,
+                      ai_mode: aiMode,
+                    })
+                  }
+                >
+                  {saveMutation.isPending ? (
+                    <>
+                      <Spinner className="h-3 w-3" /> 保存中…
+                    </>
+                  ) : (
+                    "保存配置"
+                  )}
+                </Button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
     </section>

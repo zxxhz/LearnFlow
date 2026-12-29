@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import { Button, Input, Select, Spinner, Textarea } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 
 export default function NewCoursePage() {
   const navigate = useNavigate();
@@ -34,6 +35,12 @@ export default function NewCoursePage() {
       <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
         描述你想学的内容，AI 会先生成课程大纲供你确认，再逐章生成文档（约需几分钟）。
       </p>
+
+      <LlmSetupBanner
+        featureName="AI 生成课程大纲与章节"
+        note="若想先免费体验，也可以去「导入课程」上传本地 Markdown 文档。"
+        className="mt-4"
+      />
 
       <div className="mt-6 space-y-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
         <div>

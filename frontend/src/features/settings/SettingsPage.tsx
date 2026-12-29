@@ -1,12 +1,13 @@
 // 设置页：LLM 配置（OpenAI 兼容）+ 学习偏好 + 数据目录（PRD §5.7）
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, getRelayConfig, getServerSystemVersion } from "../../lib/api";
+import { api, exportRelayData, getRelayConfig, getServerSystemVersion } from "../../lib/api";
 import type { AnnotationColor, AdhdMode, LLMConfig, Preferences, SceneLLMConfig, SceneName, SettingsData } from "../../lib/types";
 import DataSafetySection from "./DataSafetySection";
 import RelaySettingsCard from "./RelaySettingsCard";
 import ServerUpdateCard from "./ServerUpdateCard";
-import { Button, Input, Select, Spinner } from "../../components/ui";
+import { Button, ConfirmDialog, Input, Select, Spinner } from "../../components/ui";
+import { clearOfflineCache } from "../../lib/offlineCache";
 import { HL_COLOR_KEYS, HL_DEFAULTS, HL_LABELS } from "../reader/colors";
 import RuntimeEnvSection from "./RuntimeEnvSection";
 import DownloadMirrorsSection from "./DownloadMirrorsSection";
@@ -62,6 +63,14 @@ export default function SettingsPage() {
   const [ollamaModels, setOllamaModels] = useState<string[] | null>(null);
   const [saveMsg, setSaveMsg] = useState("");
   const [sceneOpen, setSceneOpen] = useState(false); // 场景模型默认折叠
+  const [advancedOpen, setAdvancedOpen] = useState(false); // 高级同步/镜像设置默认折叠
+
+  const llmConfigured = Boolean(
+    settings?.llm?.base_url?.trim() &&
+      settings?.llm?.model?.trim() &&
+      (settings?.llm?.api_key?.trim() ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(settings.llm.base_url.trim()))
+  );
 
   useEffect(() => {
     if (settings) {
@@ -134,6 +143,35 @@ export default function SettingsPage() {
   const [version, setVersion] = useState<string>("");
   const [updateResult, setUpdateResult] = useState<string>("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<"zip" | "json" | null>(null);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+
+  const handleCloudExport = async (format: "zip" | "json") => {
+    setExportingFormat(format);
+    try {
+      await exportRelayData(format);
+      showToast(format === "zip" ? "已导出云端学习包（.zip）" : "已导出云端数据备份（.json）");
+    } catch (e) {
+      showToast(`导出失败：${(e as Error).message}`);
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  const handleCloudLogout = async () => {
+    try {
+      await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch {
+      /* ignore */
+    }
+    try {
+      localStorage.removeItem("lf_access_token");
+    } catch {
+      /* ignore */
+    }
+    await clearOfflineCache();
+    window.location.reload();
+  };
 
   const checkUpdate = async (force: boolean) => {
     setCheckingUpdate(true);
@@ -214,10 +252,85 @@ export default function SettingsPage() {
         </p>
       )}
 
+      {/* 云端模式置顶：先完成云端大模型与账号数据管理 */}
+      {isRelayServer && (
+        <>
+          <RelaySettingsCard />
+          <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">账号与数据导出</h2>
+                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  {relayConfig?.current_user?.name
+                    ? `当前登录：${relayConfig.current_user.name}${relayConfig.current_user.key_prefix ? `（${relayConfig.current_user.key_prefix}）` : ""}`
+                    : "仅导出当前账号名下的课程、讲义、题库与错题记录。"}
+                </p>
+              </div>
+              <Button variant="secondary" onClick={() => setLogoutConfirmOpen(true)}>
+                切换密钥 / 退出
+              </Button>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-2.5">
+              <Button
+                variant="secondary"
+                disabled={exportingFormat !== null}
+                onClick={() => void handleCloudExport("zip")}
+              >
+                {exportingFormat === "zip" ? (
+                  <>
+                    <Spinner className="h-3.5 w-3.5" /> 导出中…
+                  </>
+                ) : (
+                  "导出学习包 (.zip)"
+                )}
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={exportingFormat !== null}
+                onClick={() => void handleCloudExport("json")}
+              >
+                {exportingFormat === "json" ? (
+                  <>
+                    <Spinner className="h-3.5 w-3.5" /> 导出中…
+                  </>
+                ) : (
+                  "导出 JSON 备份"
+                )}
+              </Button>
+            </div>
+            <p className="mt-2 text-xs text-gray-400 dark:text-gray-500">
+              学习包包含全部纯 Markdown 讲义文件与完整 backup.json 数据快照。
+            </p>
+          </section>
+          <ConfirmDialog
+            open={logoutConfirmOpen}
+            title="切换密钥 / 退出登录？"
+            message="将清除当前浏览器的登录状态与本地只读缓存，下次进入需要重新输入访问密钥。"
+            confirmText="退出登录"
+            onCancel={() => setLogoutConfirmOpen(false)}
+            onConfirm={() => {
+              setLogoutConfirmOpen(false);
+              void handleCloudLogout();
+            }}
+          />
+        </>
+      )}
+
       {/* LLM 服务（仅桌面端/局域网模式展示；云端模式统一在下方 RelaySettingsCard 配置云端大模型） */}
       {!isRelayServer && (
       <section className="mt-6 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
-        <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">LLM 服务（OpenAI 兼容）</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">LLM 服务（OpenAI 兼容）</h2>
+          {llmConfigured ? (
+            <span className="whitespace-nowrap rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+              已配置
+            </span>
+          ) : (
+            <span className="whitespace-nowrap rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200">
+              未配置 · AI 功能暂不可用
+            </span>
+          )}
+        </div>
         <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
           支持智谱 GLM、DeepSeek、OpenAI 等任何 OpenAI 兼容端点。API Key 留空表示不修改。
         </p>
@@ -596,14 +709,35 @@ export default function SettingsPage() {
       {/* 数据与安全：备份 / 恢复 / 局域网访问令牌（仅桌面端/局域网模式展示） */}
       {!isRelayServer && <DataSafetySection />}
 
-      {/* 自建云端中转服务器配置 */}
-      <RelaySettingsCard />
-
-      {/* 云端服务端在线更新（桌面端独立卡片：经透明代理远程查看 VPS 状态并一键升级；云端模式内嵌进底部「关于」区块） */}
-      {!isRelayServer && <ServerUpdateCard />}
-
-      {/* 下载源测速与智能路由（仅桌面客户端/局域网模式展示，云端VPS网页端隐藏） */}
-      {!isRelayServer && <DownloadMirrorsSection />}
+      {/* 高级与同步设置（云端中转 / 服务端更新 / 下载源镜像）默认折叠，减少普通学习者信息噪音 */}
+      {!isRelayServer && (
+        <div className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900">
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="flex w-full items-center justify-between px-6 py-4 text-left transition hover:bg-gray-50/70 dark:hover:bg-gray-800/40 rounded-xl"
+          >
+            <div>
+              <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
+                高级与同步设置
+              </h2>
+              <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                自建云端同步、远程服务更新与下载源测速（仅本地单机学习时无需配置）
+              </p>
+            </div>
+            <span className="shrink-0 whitespace-nowrap text-xs font-medium text-brand-600 dark:text-brand-400">
+              {advancedOpen ? "收起 ▲" : "展开 ▼"}
+            </span>
+          </button>
+          {advancedOpen && (
+            <div className="border-t border-gray-100 px-4 pb-4 dark:border-gray-800">
+              <RelaySettingsCard />
+              <ServerUpdateCard />
+              <DownloadMirrorsSection />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 数据（仅桌面客户端展示；云端服务端数据目录在 VPS 上，打开本地目录无意义） */}
       {!isRelayServer && (

@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 import httpx
 
 from server.config import settings
-from server.tenancy import get_current_llm_config, record_current_ai_usage
+from server.tenancy import get_current_llm_config, record_current_ai_usage, resolve_scene_llm_config
 from server.tunnel import WorkerOfflineError, WorkerRequestTimeoutError, tunnel_manager
 
 logger = logging.getLogger("server.llm")
@@ -72,11 +72,12 @@ class ServerLLMService:
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        scene_override: Optional[str] = None,
     ) -> dict[str, Any]:
         """在线测试指定（或当前用户已保存）大模型配置连通性与往返延迟。"""
         import time
 
-        cfg = get_current_llm_config()
+        cfg = resolve_scene_llm_config(get_current_llm_config(), scene_override)
         target_base_url = (base_url or cfg["base_url"] or settings.server_llm_base_url).rstrip("/")
         target_api_key = api_key if api_key is not None else cfg["api_key"]
         target_model = (model or cfg["model"] or settings.server_llm_model).strip()
@@ -135,9 +136,10 @@ class ServerLLMService:
         model: Optional[str] = None,
         temperature: float = 0.7,
         scene: str = "",
+        scene_override: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """向当前账号配置的 OpenAI 兼容接口发起流式对话，并记录用户私有 AI 用量。"""
-        cfg = get_current_llm_config()
+        cfg = resolve_scene_llm_config(get_current_llm_config(), scene_override)
         base_url = validate_llm_base_url(cfg["base_url"])
         api_key = cfg["api_key"]
         target_model = model or cfg["model"] or settings.server_llm_model

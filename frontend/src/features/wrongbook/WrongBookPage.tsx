@@ -11,6 +11,7 @@ import { ReaderAssistantContext } from "../reader/assistantContext";
 import { markPageAssistantOpen } from "../../lib/pageAssistant";
 import FontSizeControl from "../../components/FontSizeControl";
 import { useFontSize } from "../../lib/fontSize";
+import { showToast } from "../../lib/toast";
 import type { AssistantSceneContext } from "../../lib/types";
 
 export default function WrongBookPage() {
@@ -81,7 +82,14 @@ export default function WrongBookPage() {
       <div className="mx-auto max-w-5xl p-8">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">📕 错题本</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">📕 错题本</h1>
+              {data && data.length > 0 && (
+                <span className="whitespace-nowrap rounded-full bg-red-50 px-2.5 py-0.5 text-xs font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
+                  共 {data.length} 题
+                </span>
+              )}
+            </div>
             <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
               最近一次作答未通过的题都在这里；重刷通过后自动出池。
             </p>
@@ -133,7 +141,12 @@ export default function WrongBookPage() {
                     前往章节 ↗
                   </Link>
                 </div>
-                <ExerciseCard exercise={e} documentId={e.document_id} />
+                <ExerciseCard
+                  exercise={e}
+                  documentId={e.document_id}
+                  wrongBookMode
+                  onPassed={() => showToast("✅ 答对了！已自动移出错题本")}
+                />
               </div>
             ))}
           </div>

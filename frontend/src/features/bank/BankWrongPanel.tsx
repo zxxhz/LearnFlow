@@ -119,6 +119,16 @@ export default function BankWrongPanel({
   const targets = targetsQuery.data ?? [];
   const targetMap = new Map<string, KnowledgePointTarget>(targets.map((t) => [t.id, t]));
 
+  // 解析当前题库所属题库课程的关联课程 ID，用于下拉框优先分组显示关联课程知识点
+  const bankCoursesQuery = useQuery({
+    queryKey: ["bank-courses"],
+    queryFn: () => api.banks.listCourses(),
+    staleTime: 60_000,
+  });
+  const resolvedCourseId = courseId || bank.bank_course_id || "";
+  const linkedCourseId =
+    bankCoursesQuery.data?.find((c) => c.id === resolvedCourseId)?.linked_course_id || "";
+
   // 本题库按已关联知识点聚合的薄弱报告（仅单章节题库模式展示）
   const reportQuery = useQuery({
     queryKey: ["bank-knowledge-report", bank.id],
@@ -316,9 +326,9 @@ export default function BankWrongPanel({
               <Button
                 variant="secondary"
                 className="!py-1 text-xs"
-                disabled={wrongBusy}
+                disabled={wrongBusy || (bank.stats?.wrong_count ?? 0) === 0}
                 onClick={onStartTodayWrong}
-                title="只抽今天做错的题（最近一次未撤回作答失败或存疑）"
+                title={(bank.stats?.wrong_count ?? 0) === 0 ? "当前没有错题" : "只抽今天做错的题（最近一次未撤回作答失败或存疑）"}
               >
                 {wrongBusy ? <Spinner className="h-3 w-3" /> : "📅"} 重刷今日错题
               </Button>
@@ -418,6 +428,7 @@ export default function BankWrongPanel({
               shuffle={shuffle}
               targets={targets}
               targetMap={targetMap}
+              linkedCourseId={linkedCourseId}
               onMarked={handleMarked}
               onKnowledgeChanged={handleKnowledgeChanged}
             />
@@ -434,6 +445,7 @@ function WrongGroupItem({
   shuffle,
   targets,
   targetMap,
+  linkedCourseId = "",
   onMarked,
   onKnowledgeChanged,
 }: {
@@ -442,6 +454,7 @@ function WrongGroupItem({
   shuffle: boolean;
   targets: KnowledgePointTarget[];
   targetMap: Map<string, KnowledgePointTarget>;
+  linkedCourseId?: string;
   onMarked: () => void;
   onKnowledgeChanged: () => void;
 }) {
@@ -556,11 +569,36 @@ function WrongGroupItem({
           {currentKpId && !targetMap.has(currentKpId) && (
             <option value={currentKpId}>（知识点已删除）</option>
           )}
-          {targets.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.title}（{t.course_title} / {t.document_title}）
-            </option>
-          ))}
+          {linkedCourseId && targets.some((t) => t.course_id === linkedCourseId) ? (
+            <>
+              <optgroup label="当前关联课程知识点">
+                {targets
+                  .filter((t) => t.course_id === linkedCourseId)
+                  .map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title}（{t.document_title}）
+                    </option>
+                  ))}
+              </optgroup>
+              {targets.some((t) => t.course_id !== linkedCourseId) && (
+                <optgroup label="其他课程知识点">
+                  {targets
+                    .filter((t) => t.course_id !== linkedCourseId)
+                    .map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}（{t.course_title} / {t.document_title}）
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+            </>
+          ) : (
+            targets.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.title}（{t.course_title} / {t.document_title}）
+              </option>
+            ))
+          )}
         </Select>
         {setKp.isPending && <Spinner className="h-3 w-3" />}
         {kpError && <ErrorText>{kpError}</ErrorText>}
@@ -594,10 +632,18 @@ function WrongGroupItem({
       </div>
 
       <div className="mt-2.5 rounded-lg border border-gray-200 bg-white p-2.5 text-xs dark:border-gray-700 dark:bg-gray-900">
-        {q.qtype === "essay" && q.last_answer && (
+        {q.last_answer && (
           <div className="mb-1.5 whitespace-pre-wrap text-gray-700 dark:text-gray-300">
             <span className="font-semibold">你的作答：</span>
-            {q.last_answer}
+            {q.qtype === "judge"
+              ? q.last_answer.toUpperCase() === "A"
+                ? "正确"
+                : q.last_answer.toUpperCase() === "B"
+                  ? "错误"
+                  : q.last_answer
+              : q.qtype === "multi"
+                ? q.last_answer.split(",").map((s) => s.trim()).filter(Boolean).join("、")
+                : q.last_answer}
           </div>
         )}
         <div className="font-semibold text-green-700 dark:text-green-400">

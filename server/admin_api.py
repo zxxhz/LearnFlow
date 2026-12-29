@@ -48,6 +48,7 @@ from server.admin_db import (
 )
 from server.api_system import get_version_info, perform_system_update
 from server.config import settings
+from server.tenancy import delete_tenant_storage, get_tenant_storage_bytes
 from server.tunnel import tunnel_manager
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -122,12 +123,14 @@ async def get_session(request: Request):
     sess = get_optional_admin_session(request)
     needs_setup = not admin_db.has_admin()
     if sess:
+        admin = admin_db.get_admin_by_id(sess["admin_id"])
         return {
             "needs_setup": False,
             "authenticated": True,
             "admin": {"username": sess["admin_username"]},
             "csrf_token": sess["csrf_token"],
             "expires_at": sess["expires_at"],
+            "recovery_codes_remaining": _mask_recovery_count(admin["recovery_codes"]) if admin else 0,
         }
     return {"needs_setup": needs_setup, "authenticated": False}
 
@@ -354,8 +357,12 @@ async def admin_overview(sess: dict = Depends(require_admin)):
 
 # ---------------- 用户与 Key ----------------
 def _user_with_runtime(user: dict[str, Any]) -> dict[str, Any]:
+    uid = str(user["id"])
     out = dict(user)
-    out["worker_online"] = tunnel_manager.has_worker_for_user(str(user["id"]))
+    worker_info = tunnel_manager.get_user_worker_info(uid)
+    out["worker_online"] = worker_info is not None
+    out["worker_info"] = worker_info
+    out["storage_bytes"] = get_tenant_storage_bytes(uid)
     return out
 
 
@@ -476,12 +483,31 @@ async def admin_rotate_user_key(
     }
 
 
+@router.delete("/users/{user_id}")
+async def admin_delete_user(
+    user_id: str,
+    request: Request,
+    sess: dict = Depends(require_admin),
+):
+    existing = admin_db.get_api_user_by_id(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if existing.get("enabled"):
+        raise HTTPException(status_code=400, detail="请先禁用该用户后再永久删除")
+    await tunnel_manager.disconnect_user(user_id, reason="account deleted")
+    delete_tenant_storage(user_id)
+    admin_db.delete_api_user(user_id)
+    _audit(request, "user.delete", target=user_id, detail=existing["name"], admin_username=sess["admin_username"])
+    return {"ok": True, "message": "用户及其云端数据已永久删除"}
+
+
 # ---------------- 站点备案配置 ----------------
 class SiteSettingsRequest(BaseModel):
     icp_number: Optional[str] = Field(default=None, max_length=120)
     icp_url: Optional[str] = Field(default=None, max_length=500)
     police_number: Optional[str] = Field(default=None, max_length=120)
     police_url: Optional[str] = Field(default=None, max_length=500)
+    show_app_entry: Optional[bool] = None
 
 
 def _validate_optional_url(value: str, field_name: str) -> str:
@@ -518,6 +544,8 @@ async def admin_update_site_settings(
         updates["police_number"] = req.police_number.strip()
     if req.police_url is not None:
         updates["police_url"] = _validate_optional_url(req.police_url, "公安备案链接")
+    if req.show_app_entry is not None:
+        updates["show_app_entry"] = "1" if req.show_app_entry else "0"
     settings_out = admin_db.set_site_settings(updates)
     _audit(
         request,
@@ -526,7 +554,7 @@ async def admin_update_site_settings(
         detail=",".join(sorted(updates.keys())),
         admin_username=sess["admin_username"],
     )
-    return {"ok": True, "settings": settings_out, "message": "备案信息已保存并立即生效"}
+    return {"ok": True, "settings": settings_out, "message": "设置已保存并立即生效"}
 
 
 # ---------------- 管理员安全 ----------------
@@ -569,7 +597,60 @@ async def admin_regenerate_recovery_codes(
     codes, codes_hash = generate_recovery_codes()
     admin_db.update_admin_recovery_codes(admin["id"], codes_hash)
     _audit(request, "admin.recovery_codes.regenerated", target=admin["username"], admin_username=admin["username"])
-    return {"ok": True, "recovery_codes": codes, "message": "新的恢复码已生成，旧恢复码全部失效"}
+    return {
+        "ok": True,
+        "recovery_codes": codes,
+        "recovery_codes_remaining": len(codes),
+        "message": "新的恢复码已生成，旧恢复码全部失效",
+    }
+
+
+@router.get("/sessions")
+async def admin_list_sessions(sess: dict = Depends(require_admin)):
+    rows = admin_db.list_admin_sessions(sess["admin_id"])
+    current_hash = sess["session_hash"]
+    items = [
+        {
+            "id": r["id"],
+            "created_at": r["created_at"],
+            "expires_at": r["expires_at"],
+            "last_seen_at": r["last_seen_at"],
+            "ip": r["ip"],
+            "user_agent": r["user_agent"],
+            "is_current": r["session_hash"] == current_hash,
+        }
+        for r in rows
+    ]
+    return {"ok": True, "sessions": items}
+
+
+@router.post("/sessions/revoke-others")
+async def admin_revoke_other_sessions(request: Request, sess: dict = Depends(require_admin)):
+    admin_db.delete_admin_sessions(sess["admin_id"], keep_session_hash=sess["session_hash"])
+    _audit(request, "admin.session.revoke_others", target=sess["admin_username"], admin_username=sess["admin_username"])
+    return {"ok": True, "message": "其他会话已全部下线"}
+
+
+@router.delete("/sessions/{session_id}")
+async def admin_revoke_session(session_id: int, request: Request, sess: dict = Depends(require_admin)):
+    rows = admin_db.list_admin_sessions(sess["admin_id"])
+    target = next((r for r in rows if int(r["id"]) == session_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="会话不存在或已过期")
+    if target["session_hash"] == sess["session_hash"]:
+        raise HTTPException(status_code=400, detail="不能在此注销当前设备会话，请点击右上角退出")
+    admin_db.delete_admin_session_by_id(sess["admin_id"], session_id)
+    _audit(request, "admin.session.revoke", target=str(session_id), detail=target.get("ip", ""), admin_username=sess["admin_username"])
+    return {"ok": True, "message": "该设备会话已下线"}
+
+
+@router.get("/audit-logs")
+async def admin_list_audit_logs(
+    limit: int = 50,
+    action: str = "",
+    sess: dict = Depends(require_admin),
+):
+    return {"ok": True, "logs": admin_db.list_audit_logs(limit=limit, action_prefix=action)}
 
 
 # ---------------- 系统版本 / 更新（管理后台） ----------------

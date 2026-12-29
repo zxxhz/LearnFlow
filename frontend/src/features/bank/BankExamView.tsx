@@ -64,6 +64,7 @@ export default function BankExamView({
   fetchAllAnswers,
   extraInvalidateKeys,
   onExit,
+  onRetake,
 }: {
   bank: Bank;
   round: BankRound;
@@ -76,6 +77,7 @@ export default function BankExamView({
   fetchAllAnswers?: () => Promise<BankWrongQuestion[]>;
   extraInvalidateKeys?: unknown[][];
   onExit: () => void;
+  onRetake?: () => void;
 }) {
   const scopeId = draftScopeId || bank.id;
   const qc = useQueryClient();
@@ -790,6 +792,17 @@ export default function BankExamView({
 
         <div className="mt-6 flex flex-wrap items-center gap-2">
           <Button onClick={handleReportExit}>← 返回模式选择</Button>
+          {onRetake && (
+            <Button
+              variant="secondary"
+              onClick={() => {
+                clearExamDraft(scopeId);
+                onRetake();
+              }}
+            >
+              🔄 再次重考
+            </Button>
+          )}
         </div>
       </div>
     );

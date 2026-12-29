@@ -93,6 +93,8 @@ def normalize_node(
     summary = str(node.get("summary") or "").strip()
     detail = str(node.get("detail") or "").strip()
     collapsed = bool(node.get("collapsed", False))
+    raw_mastery = node.get("mastery")
+    mastery = raw_mastery if raw_mastery in ("unlearned", "learning", "mastered") else None
 
     raw_children = node.get("children")
     children: list[dict[str, Any]] = []
@@ -101,7 +103,7 @@ def normalize_node(
             if isinstance(c, dict):
                 children.append(normalize_node(c, "分支主题", _depth + 1))
 
-    return {
+    result: dict[str, Any] = {
         "id": nid,
         "title": title,
         "summary": summary,
@@ -109,6 +111,9 @@ def normalize_node(
         "children": children,
         "collapsed": collapsed,
     }
+    if mastery is not None:
+        result["mastery"] = mastery
+    return result
 
 
 def find_node(root: dict[str, Any] | None, node_id: str) -> dict[str, Any] | None:

@@ -82,6 +82,19 @@ async def list_backups():
     return system_service.list_backups()
 
 
+@router.get("/backups/{name}/download")
+async def download_backup(name: str):
+    from fastapi.responses import FileResponse
+
+    try:
+        path = system_service.resolve_backup_path(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return FileResponse(path, media_type="application/zip", filename=path.name)
+
+
 @router.post("/backups/{name}/restore")
 async def restore(name: str):
     try:

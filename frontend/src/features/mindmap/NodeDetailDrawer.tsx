@@ -4,6 +4,7 @@ import type { MindMapCrossLink, MindMapNode, MindMapNodeDetailSSEEvent, MindMapN
 import { api } from "../../lib/api";
 import { findNodeInTree } from "../../lib/mindmap";
 import { Button, Spinner, Textarea } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 import MarkdownLite from "../../components/MarkdownLite";
 import { useFontSize } from "../../lib/fontSize";
 import { createStreamFlusher } from "../../lib/streamFlusher";
@@ -291,6 +292,33 @@ export default function NodeDetailDrawer({
               </button>
             )}
           </div>
+          {/* 学习掌握状态三态切换 */}
+          <div className="mb-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-gray-500 dark:text-gray-400 mr-0.5">掌握状态：</span>
+            {(
+              [
+                { key: "unlearned", label: "未学", cls: "border-gray-300 bg-gray-100 text-gray-700 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200" },
+                { key: "learning", label: "学习中", cls: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-300" },
+                { key: "mastered", label: "已掌握", cls: "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300" },
+              ] as const
+            ).map((st) => {
+              const active = (targetNode.mastery ?? "unlearned") === st.key;
+              return (
+                <button
+                  key={st.key}
+                  type="button"
+                  onClick={() => onNodeUpdate(nodeId, { mastery: st.key })}
+                  className={`rounded-full border px-2 py-0.5 font-medium transition ${
+                    active
+                      ? st.cls
+                      : "border-gray-200 bg-white text-gray-400 hover:text-gray-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-500 dark:hover:text-gray-300"
+                  }`}
+                >
+                  {st.label}
+                </button>
+              );
+            })}
+          </div>
           {isEditingTitle ? (
             <div className="space-y-2">
               <input
@@ -439,6 +467,8 @@ export default function NodeDetailDrawer({
               {detailErr}
             </div>
           )}
+
+          <LlmSetupBanner featureName="AI 节点深入剖析与追问" className="!py-2 !text-xs" />
 
           {currentDetail ? (
             <div className="msg-md text-xs leading-relaxed text-gray-800 dark:text-gray-200 bg-gray-50/50 dark:bg-gray-900/40 rounded-lg p-3 border border-gray-100 dark:border-gray-800">

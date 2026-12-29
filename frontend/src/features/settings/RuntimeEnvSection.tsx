@@ -17,13 +17,13 @@ const ROWS: { key: RuntimeComponentName; title: string; desc: string; installLab
   {
     key: "python",
     title: "Python",
-    desc: "运行文档里的 ```python 代码块；打包版通常已随包内置，无需下载",
+    desc: "运行文档里的 Python 代码块；打包版通常已随包内置，无需下载",
     installLabel: "⬇ 下载安装（约 11MB）",
   },
   {
     key: "cpp",
     title: "C++ 编译器（g++）",
-    desc: "运行文档里的 ```cpp 代码块；系统装过 g++ / clang++ 时优先用系统的",
+    desc: "运行文档里的 C++ 代码块；系统装过 g++ / clang++ 时优先用系统的",
     installLabel: "⬇ 下载安装（约 92MB）",
   },
 ];

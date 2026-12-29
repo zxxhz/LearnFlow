@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Button, Input, Modal } from "./ui";
 import { getAccessToken } from "../lib/api";
 import { APP_BASE } from "../lib/basePath";
+import { clearOfflineCache } from "../lib/offlineCache";
 
 function extractToken(input: string): string | null {
   const t = input.trim();
@@ -67,6 +68,7 @@ export default function AuthGate() {
         } catch {
           /* ignore */
         }
+        await clearOfflineCache();
         setOpen(false);
         window.location.reload();
         return;
@@ -105,17 +107,43 @@ export default function AuthGate() {
           ? "当前访问密钥已失效或已被重置。请粘贴管理员分配的新访问密钥重新验证。"
           : "局域网访问令牌已被更换或过期。请在运行 LearnFlow 的电脑上打开「设置 → 局域网访问」，复制最新访问地址（或令牌）粘贴到下方。"}
       </p>
-      <Input
-        className="mt-3"
-        autoFocus
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") void submit();
-        }}
-        placeholder={isCloudSubpath ? "粘贴 lfk_ 开头的访问密钥" : "http://192.168.x.x:8420/?token=… 或直接粘贴令牌"}
-        aria-label="新的访问密钥或地址"
-      />
+      <div className="mt-3 flex items-center gap-2">
+        <Input
+          className="flex-1"
+          autoFocus
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void submit();
+          }}
+          placeholder={isCloudSubpath ? "粘贴 lfk_ 开头的访问密钥" : "http://192.168.x.x:8420/?token=… 或直接粘贴令牌"}
+          aria-label="新的访问密钥或地址"
+        />
+        <Button
+          variant="secondary"
+          type="button"
+          className="shrink-0"
+          onClick={async () => {
+            if (!navigator.clipboard?.readText) {
+              setErr("当前浏览器不支持快捷粘贴，请手动粘贴");
+              return;
+            }
+            try {
+              const txt = (await navigator.clipboard.readText()).trim();
+              if (!txt) {
+                setErr("剪贴板为空");
+                return;
+              }
+              setErr("");
+              setValue(txt);
+            } catch {
+              setErr("未能读取剪贴板权限，请手动粘贴");
+            }
+          }}
+        >
+          粘贴
+        </Button>
+      </div>
       {err && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{err}</p>}
       <div className="mt-4 flex justify-end gap-2">
         <Button variant="secondary" onClick={() => setOpen(false)}>

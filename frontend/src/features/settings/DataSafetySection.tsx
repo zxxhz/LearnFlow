@@ -116,8 +116,15 @@ export default function DataSafetySection() {
                   {b.name} <span className="text-gray-400 dark:text-gray-500">({fmtSize(b.size)})</span>
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
+                  <a
+                    href={`/api/system/backups/${encodeURIComponent(b.name)}/download`}
+                    download={b.name}
+                    className="text-gray-600 underline hover:text-brand-600 dark:text-gray-300 dark:hover:text-brand-400"
+                  >
+                    下载
+                  </a>
                   <button
-                    className="text-brand-600 underline"
+                    className="text-brand-600 underline dark:text-brand-400"
                     onClick={() => setConfirmAsk({ kind: "restore", name: b.name })}
                   >
                     恢复

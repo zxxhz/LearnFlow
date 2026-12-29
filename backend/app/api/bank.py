@@ -39,6 +39,7 @@ from app.schemas.bank import (
     BankCourseReorderIn,
     BankCourseRoundRequest,
     BankCourseUpdateIn,
+    BankCreateIn,
     BankKnowledgeReportOut,
     BankLinkedCourseOptionOut,
     BankOut,
@@ -1009,6 +1010,32 @@ async def replace_bank_confirm(
     )
     stats = await bank_service.bank_stats(db, updated_bank)
     return await _bank_out_one(db, updated_bank)
+
+
+@router.post("", response_model=BankOut)
+async def create_empty_bank(
+    body: BankCreateIn, db: AsyncSession = Depends(get_db)
+):
+    """手动新建空白章节题库（无需传文件或调用 AI），可随后手动添加单题。"""
+    course_id = (body.bank_course_id or "").strip()
+    chapter_order = 0
+    if course_id:
+        course = await db.get(BankCourse, course_id)
+        if course is None:
+            raise HTTPException(status_code=404, detail="指定的题库课程不存在")
+        chapter_order = await bank_course_service.next_chapter_order(db, course_id)
+    bank = QuestionBank(
+        name=body.name,
+        source_file="",
+        bank_course_id=course_id,
+        chapter_order=chapter_order,
+        question_count=0,
+        updated_at=utcnow_iso(),
+    )
+    db.add(bank)
+    await db.commit()
+    await db.refresh(bank)
+    return await _bank_out_one(db, bank)
 
 
 @router.get("", response_model=list[BankOut])

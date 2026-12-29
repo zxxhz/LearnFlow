@@ -151,6 +151,9 @@ export default function BankCourseDetailPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pullInOpen, setPullInOpen] = useState(false);
+  const [newBlankOpen, setNewBlankOpen] = useState(false);
+  const [newBlankName, setNewBlankName] = useState("");
+  const [newBlankErr, setNewBlankErr] = useState("");
   const [renameTarget, setRenameTarget] = useState<Bank | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [promptTarget, setPromptTarget] = useState<Bank | null>(null);
@@ -252,6 +255,19 @@ export default function BankCourseDetailPage() {
       invalidateAll();
     },
     onError: (e) => setToastMsg(`❌ ${(e as Error).message}`),
+  });
+
+  const createBlankBank = useMutation({
+    mutationFn: (name: string) => api.banks.create({ name, bank_course_id: cid }),
+    onSuccess: (created) => {
+      setNewBlankOpen(false);
+      setNewBlankName("");
+      setNewBlankErr("");
+      invalidateAll();
+      setToastMsg(`✅ 已新建空白章节「${created.name}」`);
+      navigate(`/bank/${created.id}`);
+    },
+    onError: (e) => setNewBlankErr((e as Error).message || "创建失败"),
   });
 
   const renameBank = useMutation({
@@ -459,6 +475,16 @@ export default function BankCourseDetailPage() {
           setExamState(null);
           setExamDraft(loadExamDraft(examScope));
           invalidateAll();
+        }}
+        onRetake={() => {
+          const durationSec = examState.durationSec;
+          setExamState(null);
+          setExamDraft(null);
+          start.mutate({
+            mode: "exam",
+            size: Math.max(1, examState.round.questions.length),
+            durationSec,
+          });
         }}
       />
     );
@@ -674,6 +700,17 @@ export default function BankCourseDetailPage() {
           ← 题库列表
         </Link>
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            className="text-xs"
+            onClick={() => {
+              setNewBlankName("");
+              setNewBlankErr("");
+              setNewBlankOpen(true);
+            }}
+          >
+            ✍️ 新建空白章节
+          </Button>
           <Button variant="secondary" className="text-xs" onClick={() => setImportOpen(true)}>
             📥 导入章节
           </Button>
@@ -1028,10 +1065,11 @@ export default function BankCourseDetailPage() {
                   </div>
                   <Button
                     variant="secondary"
-                    disabled={start.isPending || activeChapterIds.length === 0}
+                    disabled={start.isPending || activeChapterIds.length === 0 || s.wrong_count === 0}
+                    title={s.wrong_count === 0 ? "当前没有错题" : undefined}
                     onClick={() => start.mutate({ mode: "today_wrong" })}
                   >
-                    今日错题
+                    {s.wrong_count === 0 ? "今日无错题" : "今日错题"}
                   </Button>
                   <Button
                     variant="secondary"
@@ -1307,6 +1345,40 @@ export default function BankCourseDetailPage() {
           }}
         />
       )}
+      <Modal
+        open={newBlankOpen}
+        title="新建空白章节"
+        onClose={() => setNewBlankOpen(false)}
+      >
+        <p className="text-xs text-gray-500 dark:text-gray-400">
+          无需上传文件或调用 AI，创建后即可直接进入章节「手动添加单题」。
+        </p>
+        <Input
+          className="mt-3"
+          placeholder="例如：第 1 章 栈与队列"
+          value={newBlankName}
+          onChange={(e) => {
+            setNewBlankName(e.target.value);
+            if (newBlankErr) setNewBlankErr("");
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && newBlankName.trim() && !createBlankBank.isPending) {
+              createBlankBank.mutate(newBlankName.trim());
+            }
+          }}
+          autoFocus
+        />
+        {newBlankErr && <div className="mt-2"><ErrorText>{newBlankErr}</ErrorText></div>}
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="secondary" onClick={() => setNewBlankOpen(false)}>取消</Button>
+          <Button
+            disabled={!newBlankName.trim() || createBlankBank.isPending}
+            onClick={() => createBlankBank.mutate(newBlankName.trim())}
+          >
+            {createBlankBank.isPending ? "创建中…" : "创建并去加题"}
+          </Button>
+        </div>
+      </Modal>
       <ConfirmDialog
         open={!!deleteBankTarget}
         title="删除章节题库"

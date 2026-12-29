@@ -60,11 +60,11 @@ export default function AnnotationsDrawer({
             {annotations.length}
           </span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           {onExportNotes && (
             <Button
               variant="ghost"
-              className="text-xs !py-0.5 !px-2 text-brand-600 dark:text-brand-400 hover:text-brand-700"
+              className="text-xs whitespace-nowrap shrink-0 !py-0.5 !px-2 text-brand-600 dark:text-brand-400 hover:text-brand-700"
               onClick={onExportNotes}
               title="导出整门课程的学习笔记与批注汇编（Markdown）"
             >
@@ -74,7 +74,7 @@ export default function AnnotationsDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 ml-1"
+            className="text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 ml-1 shrink-0 px-1"
             title="关闭"
             aria-label="关闭"
           >
@@ -115,15 +115,15 @@ export default function AnnotationsDrawer({
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 {a.status === "orphan" && <Badge color="red">原文已变更</Badge>}
                 {a.status === "orphan" && reAnchoring?.id !== a.id && (
-                  <Button variant="ghost" className="text-[0.8em]" onClick={() => onStartReAnchor(a)}>
+                  <Button variant="ghost" className="text-[0.8em] whitespace-nowrap shrink-0" onClick={() => onStartReAnchor(a)}>
                     重新挂载
                   </Button>
                 )}
                 <button
-                  className="text-[0.8em] text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400 px-1 py-0.5"
+                  className="text-[0.8em] whitespace-nowrap shrink-0 text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400 px-1 py-0.5"
                   onClick={() => onDelete(a)}
                   title="删除标注"
                 >

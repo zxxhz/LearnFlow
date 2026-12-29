@@ -100,6 +100,7 @@ import type {
 } from "./types";
 import { streamSSE, subscribeSSE } from "./sse";
 import { showToast } from "./toast";
+import { getCachedJson, setCachedJson, setOfflineCacheScope } from "./offlineCache";
 
 const BASE = "/api";
 
@@ -336,10 +337,38 @@ function jsonBody(body: unknown): RequestInit {
   return { body: JSON.stringify(body) };
 }
 
+/** 只读 GET 网络优先 + 断网 IndexedDB 回落（绝不吞掉 401/403/4xx 业务错误）。 */
+async function requestWithOfflineCache<T>(path: string, cacheKey: string): Promise<T> {
+  try {
+    const data = await request<T>(path);
+    void setCachedJson(cacheKey, data);
+    return data;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    const isNetworkErr =
+      (typeof navigator !== "undefined" && !navigator.onLine) ||
+      err instanceof TypeError;
+    if (isNetworkErr) {
+      const cached = await getCachedJson<T>(cacheKey);
+      if (cached !== null) {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("learnflow:offline-hit", { detail: { path } }));
+        }
+        return cached;
+      }
+    }
+    throw err;
+  }
+}
+
 // ===== 云端自建中转 (Cloud Relay) API 调用 =====
 
 export async function getRelayConfig(): Promise<RelayConfig> {
-  return request<RelayConfig>("/relay/config");
+  const cfg = await request<RelayConfig>("/relay/config");
+  if (cfg?.current_user?.id) {
+    setOfflineCacheScope(cfg.current_user.id);
+  }
+  return cfg;
 }
 
 export async function updateRelayConfig(config: Partial<RelayConfig>): Promise<RelayConfig> {
@@ -438,6 +467,10 @@ export async function updateServerLLMConfig(data: {
   server_llm_base_url?: string;
   server_llm_api_key?: string;
   server_llm_model?: string;
+  scenes?: {
+    vision?: { base_url?: string; api_key?: string; model?: string };
+    light?: { base_url?: string; api_key?: string; model?: string };
+  };
 }): Promise<any> {
   return request<any>("/relay/server-llm", {
     method: "POST",
@@ -449,11 +482,20 @@ export async function testServerLLMConnection(data: {
   server_llm_base_url?: string;
   server_llm_api_key?: string;
   server_llm_model?: string;
+  scene?: "vision" | "light";
 }): Promise<ServerLLMTestResult> {
   return request<ServerLLMTestResult>("/relay/server-llm/test", {
     method: "POST",
     ...jsonBody(data),
   });
+}
+
+export async function getRelayMe(): Promise<{ ok: boolean; user: RelayConfig["current_user"] }> {
+  return request<{ ok: boolean; user: RelayConfig["current_user"] }>("/relay/me");
+}
+
+export async function exportRelayData(format: "zip" | "json" = "zip"): Promise<void> {
+  await downloadFile(`/relay/export?format=${format}`);
 }
 
 export const api = {
@@ -544,8 +586,8 @@ export const api = {
         method: "POST",
         ...(options ? jsonBody(options) : {}),
       }),
-    list: () => request<CourseListItem[]>("/courses"),
-    get: (id: string) => request<CourseDetail>(`/courses/${id}`),
+    list: () => requestWithOfflineCache<CourseListItem[]>("/courses", "courses:list"),
+    get: (id: string) => requestWithOfflineCache<CourseDetail>(`/courses/${id}`, `courses:${id}`),
     exportMd: (id: string) => downloadFile(`/courses/${id}/export.md`),
     exportHtml: (id: string) => downloadFile(`/courses/${id}/export.html`),
     exportNotesMd: (id: string) => downloadFile(`/courses/${id}/export-notes.md`),
@@ -613,7 +655,7 @@ export const api = {
   },
   documents: {
     getContent: (id: string) =>
-      request<DocumentContent>(`/documents/${id}/content`),
+      requestWithOfflineCache<DocumentContent>(`/documents/${id}/content`, `doc:${id}`),
     regenerate: (id: string, instruction?: string, auto_highlight?: boolean) =>
       request<{ ok: boolean }>(`/documents/${id}/regenerate`, {
         method: "POST",
@@ -641,7 +683,7 @@ export const api = {
       request<Exercise[]>("/exercises/generate", { method: "POST", ...jsonBody(body) }),
     list: (documentId: string) =>
       request<Exercise[]>(`/exercises?document_id=${documentId}`),
-    wrongbook: () => request<Exercise[]>("/exercises/wrongbook"),
+    wrongbook: () => requestWithOfflineCache<Exercise[]>("/exercises/wrongbook", "exercises:wrongbook"),
     submit: (
       id: string,
       content: string,
@@ -724,14 +766,23 @@ export const api = {
       );
     },
     courseOptions: () => request<BankLinkedCourseOption[]>("/banks/course-options"),
-    listCourses: (linkedCourseId?: string) =>
-      request<BankCourse[]>(
+    listCourses: (linkedCourseId?: string) => {
+      const path =
         linkedCourseId !== undefined
           ? `/banks/courses?linked_course_id=${encodeURIComponent(linkedCourseId)}`
-          : "/banks/courses",
-      ),
+          : "/banks/courses";
+      return requestWithOfflineCache<BankCourse[]>(path, `banks:courses:${linkedCourseId ?? "all"}`);
+    },
     getCourse: (courseId: string) =>
-      request<BankCourse>(`/banks/courses/${encodeURIComponent(courseId)}`),
+      requestWithOfflineCache<BankCourse>(
+        `/banks/courses/${encodeURIComponent(courseId)}`,
+        `banks:course:${courseId}`
+      ),
+    create: (body: { name: string; bank_course_id?: string }) =>
+      request<Bank>("/banks", {
+        method: "POST",
+        ...jsonBody(body),
+      }),
     createCourse: (body: { name: string; description?: string; linked_course_id?: string }) =>
       request<BankCourse>("/banks/courses", {
         method: "POST",
@@ -837,7 +888,8 @@ export const api = {
       if (documentId) sp.set("document_id", documentId);
       if (bankCourseId !== undefined) sp.set("bank_course_id", bankCourseId);
       const qs = sp.toString();
-      return request<Bank[]>(qs ? `/banks?${qs}` : "/banks");
+      const path = qs ? `/banks?${qs}` : "/banks";
+      return requestWithOfflineCache<Bank[]>(path, `banks:list:${qs || "all"}`);
     },
     stats: (id: string) => request<BankStats>(`/banks/${id}/stats`),
     questionImages: (id: string, questionIds: string[]) =>

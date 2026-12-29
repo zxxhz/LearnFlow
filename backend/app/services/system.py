@@ -318,6 +318,19 @@ def list_backups() -> list[dict]:
     return out
 
 
+def resolve_backup_path(name: str) -> Path:
+    """严格校验备份文件名并解析到 backups 目录内（防路径穿越）。"""
+    if not name or "/" in name or "\\" in name or ".." in name:
+        raise ValueError("非法的备份文件名")
+    if not (name.startswith("backup-") and name.endswith(".zip")):
+        raise ValueError("仅支持下载 backup-*.zip 备份文件")
+    root = backups_dir().resolve()
+    target = (root / name).resolve()
+    if target.parent != root or not target.is_file():
+        raise LookupError("备份不存在")
+    return target
+
+
 def request_restore(name: str) -> None:
     """标记待恢复：重启应用后生效（live 库不能热替换）。"""
     safe = Path(name).name

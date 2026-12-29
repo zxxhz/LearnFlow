@@ -185,8 +185,7 @@ export default function ExerciseDrawer({
     onError: (e) => showToast(`❌ ${(e as Error).message}`),
   });
 
-  const ladder = exercises.filter((e) => e.kind === "code" && !e.quiz_id);
-  const cleared = ladder.filter((e) => e.ever_passed).length;
+  const totalCleared = exercises.filter((e) => e.ever_passed).length;
   const total = exercises.length;
 
   const isVisible = mounted && !closing;
@@ -212,15 +211,15 @@ export default function ExerciseDrawer({
           <span className="text-[11px] rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-1.5 py-0.5 text-amber-700 dark:text-amber-300 font-medium">
             💡 助教伴学
           </span>
-          {ladder.length > 0 && (
+          {total > 0 && (
             <span
               className={`text-xs font-medium ${
-                cleared === ladder.length
+                totalCleared === total
                   ? "text-green-600 dark:text-green-400"
                   : "text-gray-400 dark:text-gray-500"
               }`}
             >
-              已通关 {cleared}/{ladder.length} 关
+              已通关 {totalCleared}/{total} 关
             </span>
           )}
           {kps.length > 0 && (

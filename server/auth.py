@@ -33,6 +33,7 @@ PUBLIC_EXACT = {
     "/",
     "/health",
     "/favicon.ico",
+    "/favicon.svg",
     "/robots.txt",
     "/auth/verify",
     "/auth/logout",
@@ -93,6 +94,7 @@ def render_token_entry_html(title: str = "访问验证 · LearnFlow", error_msg:
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="robots" content="noindex,nofollow">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <title>{safe_title}</title>
     <style>
         :root {{
@@ -229,7 +231,7 @@ def render_token_entry_html(title: str = "访问验证 · LearnFlow", error_msg:
         }}
         .input-wrap input {{
             width: 100%;
-            padding: 11px 42px 11px 13px;
+            padding: 11px 92px 11px 13px;
             border: 1px solid var(--border-strong);
             background: var(--card);
             color: var(--text);
@@ -249,11 +251,31 @@ def render_token_entry_html(title: str = "访问验证 · LearnFlow", error_msg:
             box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15);
         }}
         .input-wrap input:focus-visible {{ outline: none; }}
-        .toggle-vis {{
+        .input-actions {{
             position: absolute;
             right: 6px;
-            width: 32px;
-            height: 32px;
+            display: inline-flex;
+            align-items: center;
+            gap: 2px;
+        }}
+        .paste-btn {{
+            height: 28px;
+            padding: 0 8px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            background: #f8fafc;
+            color: var(--text-2);
+            font: inherit;
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+        }}
+        .paste-btn:hover {{ color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }}
+        .paste-btn:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
+        .toggle-vis {{
+            width: 30px;
+            height: 30px;
             border: none;
             border-radius: 7px;
             background: transparent;
@@ -339,12 +361,15 @@ def render_token_entry_html(title: str = "访问验证 · LearnFlow", error_msg:
                     <label for="token-input">访问密钥</label>
                     <div class="input-wrap">
                         <input id="token-input" type="password" placeholder="粘贴 lfk_ 开头的访问密钥" autofocus autocomplete="off" spellcheck="false" />
-                        <button type="button" id="toggle-vis" class="toggle-vis" aria-label="显示密钥" aria-pressed="false">
-                            <svg id="eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>
-                                <circle cx="12" cy="12" r="3"/>
-                            </svg>
-                        </button>
+                        <div class="input-actions">
+                            <button type="button" id="paste-btn" class="paste-btn" aria-label="从剪贴板粘贴密钥">粘贴</button>
+                            <button type="button" id="toggle-vis" class="toggle-vis" aria-label="显示密钥" aria-pressed="false">
+                                <svg id="eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>
+                                    <circle cx="12" cy="12" r="3"/>
+                                </svg>
+                            </button>
+                        </div>
                     </div>
                 </div>
                 <button type="submit" id="submit-btn" class="btn-submit">验证并进入应用</button>
@@ -360,9 +385,35 @@ def render_token_entry_html(title: str = "访问验证 · LearnFlow", error_msg:
             var errBox = document.getElementById('client-error');
             var errText = document.getElementById('client-error-text');
             var toggle = document.getElementById('toggle-vis');
+            var pasteBtn = document.getElementById('paste-btn');
             var eyeIcon = document.getElementById('eye-icon');
             var eyeOpen = '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>';
             var eyeOff = '<path d="M10.6 10.6a2 2 0 1 0 2.8 2.8"/><path d="M9.9 4.2A10.6 10.6 0 0 1 12 4c6.5 0 10 8 10 8a17.6 17.6 0 0 1-2.8 4"/><path d="M6.6 6.6C3.9 8.5 2 12 2 12s3.5 8 10 8a9.8 9.8 0 0 0 5.4-1.6"/><line x1="2" y1="2" x2="22" y2="22"/>';
+
+            if (pasteBtn && input) {{
+                pasteBtn.addEventListener('click', function () {{
+                    if (!navigator.clipboard || !navigator.clipboard.readText) {{
+                        showErr('当前浏览器不支持快捷粘贴，请手动长按或按 Ctrl+V 粘贴');
+                        input.focus();
+                        return;
+                    }}
+                    navigator.clipboard.readText()
+                        .then(function (txt) {{
+                            var v = (txt || '').trim();
+                            if (!v) {{
+                                showErr('剪贴板为空');
+                                return;
+                            }}
+                            errBox.hidden = true;
+                            input.value = v;
+                            input.focus();
+                        }})
+                        .catch(function () {{
+                            showErr('未能读取剪贴板权限，请直接粘贴到输入框');
+                            input.focus();
+                        }});
+                }});
+            }}
 
             if (toggle && input && eyeIcon) {{
                 toggle.addEventListener('click', function () {{

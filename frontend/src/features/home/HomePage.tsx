@@ -1,6 +1,7 @@
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "../../lib/api";
+import { api, getRelayConfig, getRelayStatus } from "../../lib/api";
+import { resolveRelayAiMode } from "../../lib/relayAiMode";
 import { Badge, Button, EmptyState, Spinner } from "../../components/ui";
 import { TodayStudyHub } from "./TodayStudyHub";
 
@@ -16,6 +17,31 @@ export default function HomePage() {
     queryKey: ["courses"],
     queryFn: api.courses.list,
   });
+  const { data: relayConfig } = useQuery({
+    queryKey: ["relay-config"],
+    queryFn: getRelayConfig,
+    staleTime: 30_000,
+    retry: 1,
+  });
+  const { data: relayStatus } = useQuery({
+    queryKey: ["relay-status"],
+    queryFn: getRelayStatus,
+    enabled: Boolean(relayConfig?.is_relay_server || relayConfig?.service === "LearnFlow-Relay-Server"),
+    staleTime: 15_000,
+    retry: 1,
+  });
+  const isRelayServer = Boolean(
+    relayConfig?.is_relay_server ||
+      relayStatus?.is_relay_server ||
+      relayConfig?.service === "LearnFlow-Relay-Server" ||
+      relayStatus?.service === "LearnFlow-Relay-Server"
+  );
+  const resolvedAi = resolveRelayAiMode({
+    config: relayConfig,
+    status: relayStatus,
+    isRelayServer,
+  });
+  const showCloudSetupBanner = isRelayServer && relayConfig !== undefined && !resolvedAi.available;
 
   const handleCourseClick = (c: { id: string; status: string; first_document_id?: string | null }) => {
     if (c.status === "ready" && c.first_document_id) {
@@ -42,6 +68,22 @@ export default function HomePage() {
           <Button onClick={() => navigate("/courses/new")}>＋ 新建课程</Button>
         </div>
       </div>
+
+      {/* 云端模式冷启动引导：尚未配置云端大模型或本地节点离线时给出直接入口 */}
+      {showCloudSetupBanner && (
+        <button
+          type="button"
+          onClick={() => navigate("/settings")}
+          className="mb-5 flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-left text-sm text-amber-900 transition hover:bg-amber-100/80 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200 dark:hover:bg-amber-900/40"
+        >
+          <span className="min-w-0 flex-1">
+            {resolvedAi.unavailableReason || "尚未配置云端大模型 API Key，新建课程与 AI 答疑暂不可用。"}
+          </span>
+          <span className="shrink-0 text-xs font-semibold text-amber-800 dark:text-amber-300">
+            去设置配置 →
+          </span>
+        </button>
+      )}
 
       {/* 首页「今天」学习行动中枢 */}
       <TodayStudyHub />

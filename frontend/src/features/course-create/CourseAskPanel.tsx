@@ -1,6 +1,7 @@
 // 全课程问答：章节摘要 + 全文检索命中的原文拼接上下文，LLM 流式回答（不落对话记录）
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 import { Button, Spinner } from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
 import { createStreamFlusher } from "../../lib/streamFlusher";
@@ -70,6 +71,7 @@ export default function CourseAskPanel({ courseId }: { courseId: string }) {
     <div className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4">
       <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">💬 问整门课</h2>
       <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">带着全课程结构与全文检索命中作答；课程没讲到的会明说。</p>
+      <LlmSetupBanner featureName="整课 AI 问答" className="mt-2 !py-2 !text-xs" />
       {turns.length > 0 && (
         <div className="mt-3 max-h-96 space-y-3 overflow-auto">
           {turns.map((t, i) => (

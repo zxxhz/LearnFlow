@@ -150,6 +150,38 @@ export default function DashboardPage() {
     return "bg-green-700";
   };
 
+  // 计算连续学习天数（合并阅读时长日、学习热力图与题库作答活动日）
+  const activeDateSet = new Set<string>();
+  for (const d of data.study_days) if (d.minutes > 0) activeDateSet.add(d.date);
+  for (const d of data.heatmap) if (d.count > 0) activeDateSet.add(d.date);
+  for (const d of bankDays) if (d.total > 0) activeDateSet.add(d.date);
+  const todayLocal = new Date();
+  const fmtLocal = (dt: Date) =>
+    `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  let currentStreak = 0;
+  const cursor = new Date(todayLocal.getFullYear(), todayLocal.getMonth(), todayLocal.getDate());
+  if (!activeDateSet.has(fmtLocal(cursor))) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  while (activeDateSet.has(fmtLocal(cursor))) {
+    currentStreak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  const sortedActive = [...activeDateSet].sort();
+  let longestStreak = 0;
+  let runStreak = 0;
+  let prevTime: number | null = null;
+  for (const ds of sortedActive) {
+    const t = new Date(`${ds}T00:00:00`).getTime();
+    if (prevTime !== null && Math.round((t - prevTime) / 86_400_000) === 1) {
+      runStreak += 1;
+    } else {
+      runStreak = 1;
+    }
+    if (runStreak > longestStreak) longestStreak = runStreak;
+    prevTime = t;
+  }
+
   return (
     <div className="mx-auto max-w-5xl p-8">
       <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">学习仪表盘</h1>
@@ -237,12 +269,12 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* 学习时长 */}
+      {/* 学习时长与连续学习天数 */}
       <div className="mt-8 grid gap-4 md:grid-cols-2">
         <div className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4">
           <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">阅读时长</h3>
           <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-brand-600">{data.study_minutes_7d}</span>
+            <span className="text-2xl font-bold text-brand-600 dark:text-brand-400">{data.study_minutes_7d}</span>
             <span className="text-xs text-gray-400 dark:text-gray-500">分钟 / 近 7 天</span>
           </div>
           <div className="mt-2 flex h-12 items-end gap-0.5">
@@ -257,6 +289,21 @@ export default function DashboardPage() {
                 />
               );
             })}
+          </div>
+        </div>
+        <div className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4">
+          <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">连续学习天数</h3>
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">{currentStreak}</span>
+            <span className="text-xs text-gray-400 dark:text-gray-500">天当前连击</span>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
+            <span>
+              历史最长 <strong className="text-gray-800 dark:text-gray-200">{longestStreak}</strong> 天
+            </span>
+            <span>
+              累计活跃 <strong className="text-gray-800 dark:text-gray-200">{activeDateSet.size}</strong> 天
+            </span>
           </div>
         </div>
       </div>
@@ -439,7 +486,7 @@ export default function DashboardPage() {
         <p className="mt-2 text-[10px] leading-relaxed text-gray-400 dark:text-gray-500">
           说明：
           {usageData?.note ||
-            "estimated_cost 为本地估算，仅供参考，以各模型官方账单为准。"}
+            "估算费用为本地估算，仅供参考，以各模型官方账单为准。"}
           {" "}
           （口径与上方「Token 用量（近 30 天）」一致，本卡片补充按日 / 按模型明细与费用估算）
         </p>

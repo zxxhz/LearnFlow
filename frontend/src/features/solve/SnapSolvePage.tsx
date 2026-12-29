@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { api } from "../../lib/api";
 import type { SolveSSEEvent } from "../../lib/types";
 import { Button, ErrorText, Input, Spinner } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 import MarkdownLite from "../../components/MarkdownLite";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 
@@ -152,6 +153,12 @@ export default function SnapSolvePage() {
       <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
         拍下题目照片（教材例题、试卷习题、手写题均可），AI 直接给出答案与分步解析。手机点「拍照」即可拉起相机。
       </p>
+
+      <LlmSetupBanner
+        featureName="拍照解题"
+        note="需要配置支持图像识别的多模态模型。"
+        className="mt-4"
+      />
 
       {/* 拍照 / 相册入口 */}
       <div className="mt-4 grid grid-cols-2 gap-3">

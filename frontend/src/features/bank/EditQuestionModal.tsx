@@ -601,26 +601,26 @@ export default function EditQuestionModal({
         </div>
 
         {errorMsg && <ErrorText>{errorMsg}</ErrorText>}
+      </div>
 
-        <div className="flex justify-end gap-2 pt-2 border-t border-gray-100 dark:border-gray-800">
-          {/* 取消与 Esc/✕/遮罩同口径：脏数据时二次确认（v0.5.9 体检 P2） */}
-          <ModalCancelButton variant="ghost" className="text-xs" />
-          <Button
-            variant="primary"
-            disabled={isSubmitting}
-            onClick={handleSubmit}
-            className="text-xs font-medium"
-          >
-            {isSubmitting ? (
-              <>
-                <Spinner className="h-3 w-3 inline mr-1.5" />
-                正在保存并校准…
-              </>
-            ) : (
-              "保存修改"
-            )}
-          </Button>
-        </div>
+      <div className="mt-3 flex shrink-0 justify-end gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
+        {/* 取消与 Esc/✕/遮罩同口径：脏数据时二次确认（v0.5.9 体检 P2） */}
+        <ModalCancelButton variant="ghost" className="text-xs" />
+        <Button
+          variant="primary"
+          disabled={isSubmitting}
+          onClick={handleSubmit}
+          className="text-xs font-medium"
+        >
+          {isSubmitting ? (
+            <>
+              <Spinner className="h-3 w-3 inline mr-1.5" />
+              正在保存并校准…
+            </>
+          ) : (
+            "保存修改"
+          )}
+        </Button>
       </div>
     </Modal>
   );

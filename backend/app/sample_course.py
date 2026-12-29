@@ -54,7 +54,8 @@ print(len(a))  # 输出 4：改 b 就是改 a
 ## 1.3 图像：平方函数
 
 ```plot
-y = x^2, sin(x)/x
+y = x^2
+sin(x)/x
 ```
 """
 

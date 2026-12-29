@@ -49,6 +49,7 @@ from server.tenancy import (
     get_current_ai_usage_summary,
     get_current_llm_config,
     is_current_llm_configured,
+    resolve_scene_llm_config,
 )
 from server.tunnel import (
     WorkerOfflineError,
@@ -1565,7 +1566,8 @@ async def solve_photo_endpoint(request: Request):
 
     if mode == "local" and not tunnel_manager.is_worker_online():
         raise HTTPException(status_code=503, detail="本地 AI 节点未连接，当前设置为「强制本地模式 (local)」")
-    if not cfg.get("configured"):
+    vision_cfg = resolve_scene_llm_config(cfg, "vision")
+    if not vision_cfg.get("configured"):
         raise HTTPException(status_code=400, detail="当前账号尚未配置云端大模型，请在设置中配置支持视觉能力的云端模型 API Key")
 
     form = await request.form()
@@ -1601,6 +1603,7 @@ async def solve_photo_endpoint(request: Request):
                 [{"role": "user", "content": parts}],
                 system_prompt="你是一位擅长归纳解题思路的理科与通识名师，请严谨、通俗地分步讲解题目。",
                 scene="/api/solve/photo",
+                scene_override="vision",
             ):
                 yield f"data: {json.dumps({'type': 'delta', 'text': delta}, ensure_ascii=False)}\n\n"
             yield 'data: {"type": "done"}\n\n'
@@ -1905,8 +1908,14 @@ _HOME_PAGE_SCRIPT = """(function () {
     var buffer = 84, limit = 8;
     var x = 0, y = 0, tx = 0, ty = 0, id = 0, last = 0;
     var bounds, radius;
+    var reducedMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+
+    function isReduced() {
+        return Boolean(reducedMotion && reducedMotion.matches);
+    }
 
     function animate(now) {
+        if (isReduced()) { reset(); return; }
         var dt = Math.max(0, Math.min(now - last, 64));
         last = now;
         // 与帧率无关的指数阻尼：离开时回位更慢，靠近时跟随更紧
@@ -1930,6 +1939,7 @@ _HOME_PAGE_SCRIPT = """(function () {
 
     function aim(a, b) {
         tx = a; ty = b;
+        if (isReduced()) { reset(); return; }
         if (!id && (x !== tx || y !== ty)) {
             last = performance.now();
             id = requestAnimationFrame(animate);
@@ -1943,6 +1953,7 @@ _HOME_PAGE_SCRIPT = """(function () {
     }
 
     function follow(event) {
+        if (isReduced()) return;
         if (event.pointerType && event.pointerType !== 'mouse') return;
         if (event.sourceCapabilities && event.sourceCapabilities.firesTouchEvents) return;
         // 始终以静止外框为基准，沿圆角轮廓计算缓冲带距离；鼠标在卡片哪侧，卡片就朝相反方向倾斜躲开
@@ -1974,6 +1985,11 @@ _HOME_PAGE_SCRIPT = """(function () {
     }
 
     measure();
+    if (reducedMotion && reducedMotion.addEventListener) {
+        reducedMotion.addEventListener('change', function () {
+            if (isReduced()) reset();
+        });
+    }
     window.addEventListener('pointerdown', function (event) {
         if (event.pointerType === 'touch') reset();
     }, { passive: true });
@@ -1985,6 +2001,16 @@ _HOME_PAGE_SCRIPT = """(function () {
     window.addEventListener('blur', center);
     document.addEventListener('visibilitychange', reset);
 })();"""
+
+
+_BRAND_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="8" fill="#4f46e5"/>'
+    '<path d="M9.5 22.5A2.5 2.5 0 0 1 12 20h10.5V7.5H12A2.5 2.5 0 0 0 9.5 10v12.5z" '
+    'fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+    '<path d="M9.5 22.5V24a1 1 0 0 0 1 1h12" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>'
+    '</svg>'
+)
 
 
 def _render_blank_homepage(nonce: str = "") -> str:
@@ -2019,6 +2045,11 @@ def _render_blank_homepage(nonce: str = "") -> str:
         if links
         else ""
     )
+    app_entry = (
+        '<a class="app-entry" href="/app/">进入学习 <span aria-hidden="true">→</span></a>'
+        if str(site.get("show_app_entry") or "0") == "1"
+        else ""
+    )
     script_tag = f'<script nonce="{nonce}">{_HOME_PAGE_SCRIPT}</script>'
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2026,6 +2057,7 @@ def _render_blank_homepage(nonce: str = "") -> str:
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="robots" content="noindex,nofollow">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <title>LearnFlow</title>
     <style>
         :root {{ color-scheme: light; }}
@@ -2161,6 +2193,34 @@ def _render_blank_homepage(nonce: str = "") -> str:
         .filing a:hover {{ color: #4f46e5; text-decoration: underline; }}
         .filing a:focus-visible {{ outline: 2px solid #4f46e5; outline-offset: 2px; }}
         .filing .sep {{ margin: 0 8px; color: #cbd5e1; }}
+        .home-wrap {{
+            position: relative;
+            z-index: 1;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 28px;
+        }}
+        .app-entry {{
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 7px 16px;
+            border-radius: 999px;
+            border: 1px solid rgba(203, 213, 225, 0.9);
+            background: rgba(255, 255, 255, 0.88);
+            color: #334155;
+            font-size: 13.5px;
+            font-weight: 500;
+            text-decoration: none;
+            transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+        }}
+        .app-entry:hover {{
+            color: #4f46e5;
+            border-color: #c7d2fe;
+            background: #eef2ff;
+        }}
+        .app-entry:focus-visible {{ outline: 2px solid #4f46e5; outline-offset: 2px; }}
         @media (max-width: 420px) {{
             body {{ padding-bottom: 76px; }}
             .lf-stage {{ width: min(86vw, 135vh); }}
@@ -2168,7 +2228,10 @@ def _render_blank_homepage(nonce: str = "") -> str:
     </style>
 </head>
 <body>
+<div class="home-wrap">
 <main class="lf-stage"><h1 class="lf-card"><span class="lf-title">LearnFlow</span></h1></main>
+{app_entry}
+</div>
 {footer}
 {script_tag}
 </body>
@@ -2228,9 +2291,29 @@ async def serve_public_homepage():
     )
 
 
+@app.get("/favicon.svg", include_in_schema=False)
+async def favicon_svg():
+    return Response(
+        content=_BRAND_FAVICON_SVG,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
 @app.get("/favicon.ico", include_in_schema=False)
-async def favicon_empty():
-    return Response(status_code=204)
+async def favicon_ico():
+    ico_path = (settings.static_dir / "favicon.ico").resolve()
+    try:
+        ico_path.relative_to(settings.static_dir.resolve())
+        if ico_path.is_file():
+            return FileResponse(ico_path, media_type="image/x-icon", headers={"Cache-Control": "public, max-age=86400"})
+    except ValueError:
+        pass
+    return Response(
+        content=_BRAND_FAVICON_SVG,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/robots.txt", include_in_schema=False)

@@ -12,6 +12,12 @@ interface Props {
   onGoHome: () => void;
 }
 
+function formatChapterHeading(index: number, title: string): string {
+  const trimmed = (title || "").trim();
+  if (/^第\s*\d+\s*章/.test(trimmed)) return trimmed;
+  return `第 ${index} 章 《${trimmed}》`;
+}
+
 export function ChapterSummaryCard({
   chapterIndex,
   chapterTitle,
@@ -35,7 +41,7 @@ export function ChapterSummaryCard({
               本章学习达成与结构复盘
             </h3>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              第 {chapterIndex} 章 《{chapterTitle}》
+              {formatChapterHeading(chapterIndex, chapterTitle)}
             </p>
           </div>
         </div>
@@ -94,7 +100,7 @@ export function ChapterSummaryCard({
           {nextChapter ? (
             <p className="text-xs text-gray-600 dark:text-gray-400">
               <span className="font-semibold text-gray-800 dark:text-gray-200">下一章预告：</span>
-              第 {nextChapter.chapter_index} 章 《{nextChapter.title}》
+              {formatChapterHeading(nextChapter.chapter_index, nextChapter.title)}
             </p>
           ) : (
             <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar, Token
 import logging
+import shutil
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -57,6 +58,51 @@ def get_tenant_db_path(user_id: str) -> Path:
     # user_id 由服务端生成 UUID hex；仍防御性过滤路径分隔符
     safe = "".join(ch for ch in str(user_id) if ch.isalnum() or ch in ("-", "_"))
     return get_tenants_root() / safe / "relay.db"
+
+
+def get_tenant_storage_bytes(user_id: str) -> int:
+    """统计指定用户租户库文件（含 WAL/SHM）磁盘占用，绝不读取库内内容。"""
+    db_path = get_tenant_db_path(user_id)
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(db_path) + suffix)
+        try:
+            if candidate.is_file():
+                total += candidate.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def delete_tenant_storage(user_id: str) -> bool:
+    """关闭并移除指定用户的租户库缓存句柄与目录。"""
+    safe = "".join(ch for ch in str(user_id) if ch.isalnum() or ch in ("-", "_"))
+    if not safe:
+        return False
+    tenants_root = get_tenants_root()
+    tenant_dir = (tenants_root / safe).resolve()
+    try:
+        tenant_dir.relative_to(tenants_root)
+    except ValueError:
+        return False
+    if tenant_dir == tenants_root:
+        return False
+
+    key = str((tenant_dir / "relay.db").resolve())
+    db = None
+    with _db_lock:
+        db = _db_cache.pop(key, None)
+        _initialized_paths.discard(key)
+    if db is not None:
+        try:
+            db.close_sync()
+        except Exception:  # noqa: BLE001
+            logger.debug("删除前关闭租户库句柄失败（忽略）", exc_info=True)
+
+    if not tenant_dir.exists():
+        return False
+    shutil.rmtree(tenant_dir)
+    return True
 
 
 def _db_for_path(db_path: Path) -> RelayDatabase:
@@ -116,8 +162,11 @@ def _is_llm_configured(base_url: str, api_key: str) -> bool:
     return any(h in url for h in ("localhost", "127.0.0.1", ":11434", "ollama", "vllm"))
 
 
+SCENE_OVERRIDE_NAMES = ("vision", "light")
+
+
 def _build_llm_config(db: RelayDatabase) -> dict[str, Any]:
-    """从指定库读取私有云端 LLM 配置；绝不回落到全局环境变量。"""
+    """从指定库读取私有云端 LLM 配置（含可选 vision/light 场景覆盖）；绝不回落到全局环境变量。"""
     saved = db.get_user_settings_sync()
     ai_mode = str(saved.get("ai_mode") or "auto").lower()
     if ai_mode not in ("auto", "local", "cloud"):
@@ -133,6 +182,19 @@ def _build_llm_config(db: RelayDatabase) -> dict[str, Any]:
         if saved.get("server_llm_model") is not None
         else settings.server_llm_model
     ).strip()
+    scenes: dict[str, dict[str, Any]] = {}
+    for s_name in SCENE_OVERRIDE_NAMES:
+        s_base = str(saved.get(f"server_llm_{s_name}_base_url") or "").strip().rstrip("/")
+        s_key = str(saved.get(f"server_llm_{s_name}_api_key") or "").strip()
+        s_model = str(saved.get(f"server_llm_{s_name}_model") or "").strip()
+        scenes[s_name] = {
+            "base_url": s_base,
+            "api_key": s_key,
+            "model": s_model,
+            "has_api_key": bool(s_key),
+            "api_key_masked": mask_key(s_key),
+            "configured": bool(s_base or s_key or s_model),
+        }
     return {
         "ai_mode": ai_mode,
         "base_url": base_url,
@@ -142,6 +204,32 @@ def _build_llm_config(db: RelayDatabase) -> dict[str, Any]:
         "has_api_key": bool(api_key),
         "api_key_masked": mask_key(api_key),
         "has_custom_api_key": bool(saved.get("server_llm_api_key")),
+        "scenes": scenes,
+    }
+
+
+def resolve_scene_llm_config(
+    cfg: dict[str, Any], scene_name: Optional[str] = None
+) -> dict[str, Any]:
+    """按字段级继承解析主配置或指定场景（vision / light）的实际调用配置。"""
+    base_url = str(cfg.get("base_url") or "").strip().rstrip("/")
+    api_key = str(cfg.get("api_key") or "").strip()
+    model = str(cfg.get("model") or "").strip()
+    if scene_name in SCENE_OVERRIDE_NAMES:
+        scenes = cfg.get("scenes") or {}
+        override = scenes.get(scene_name) or {}
+        if isinstance(override, dict):
+            if str(override.get("base_url") or "").strip():
+                base_url = str(override["base_url"]).strip().rstrip("/")
+            if str(override.get("api_key") or "").strip():
+                api_key = str(override["api_key"]).strip()
+            if str(override.get("model") or "").strip():
+                model = str(override["model"]).strip()
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "configured": _is_llm_configured(base_url, api_key),
     }
 
 
@@ -171,6 +259,16 @@ def save_current_llm_config(updates: dict[str, Optional[str]]) -> dict[str, Any]
         clean["server_llm_api_key"] = str(updates["server_llm_api_key"]).strip()
     if updates.get("server_llm_model") is not None:
         clean["server_llm_model"] = str(updates["server_llm_model"]).strip()
+    for s_name in SCENE_OVERRIDE_NAMES:
+        b_key = f"server_llm_{s_name}_base_url"
+        k_key = f"server_llm_{s_name}_api_key"
+        m_key = f"server_llm_{s_name}_model"
+        if updates.get(b_key) is not None:
+            clean[b_key] = str(updates[b_key]).strip().rstrip("/")
+        if updates.get(k_key) is not None:
+            clean[k_key] = str(updates[k_key]).strip()
+        if updates.get(m_key) is not None:
+            clean[m_key] = str(updates[m_key]).strip()
     if clean:
         db.set_user_settings_sync(clean)
     return get_current_llm_config()

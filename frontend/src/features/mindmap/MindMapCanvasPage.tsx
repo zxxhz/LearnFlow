@@ -762,36 +762,36 @@ export default function MindMapCanvasPage() {
 
   return (
     <div className="relative flex h-full w-full select-none overflow-hidden bg-gray-50/60 dark:bg-gray-950">
-      {/* 画布主工作区：当右侧 Agent 面板或详情抽屉滑出时平滑向左避让，关闭时丝滑复原 */}
+      {/* 画布主工作区：仅宽屏(xl+)右侧面板打开时避让，窄屏浮层覆盖不压碎顶部工具栏 */}
       <div
         className={`relative flex-1 h-full min-w-0 overflow-hidden flex flex-col transition-all duration-300 ease-out ${
           agentPanelOpen && !isClosingAgent
-            ? "mr-0 md:mr-[420px]"
+            ? "mr-0 xl:mr-[420px]"
             : detailDrawerOpen && !isClosingDetail
-            ? "mr-0 md:mr-[500px]"
+            ? "mr-0 xl:mr-[500px]"
             : "mr-0"
         }`}
       >
         {/* 顶部悬浮控制条 */}
-        <header className="z-20 flex items-center justify-between border-b border-gray-200/80 dark:border-gray-800 bg-white/90 dark:bg-gray-900/90 px-4 py-2.5 backdrop-blur shadow-2xs shrink-0">
-          <div className="flex items-center gap-3">
+        <header className="z-20 flex flex-wrap items-center justify-between gap-2 border-b border-gray-200/80 dark:border-gray-800 bg-white/90 dark:bg-gray-900/90 px-4 py-2 backdrop-blur shadow-2xs shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
             <Link
               to="/mindmap"
-              className="flex items-center gap-1 text-xs font-medium text-gray-500 hover:text-brand-600 dark:text-gray-400 dark:hover:text-brand-400 transition"
+              className="flex shrink-0 whitespace-nowrap items-center gap-1 text-xs font-medium text-gray-500 hover:text-brand-600 dark:text-gray-400 dark:hover:text-brand-400 transition"
               title="返回导图列表"
             >
               <span>←</span>
               <span>导图列表</span>
             </Link>
-            <span className="text-gray-300 dark:text-gray-700">|</span>
-            <div className="flex items-center gap-2">
-              <span className="text-base">🧠</span>
-              <h1 className="text-sm font-bold text-gray-900 dark:text-gray-100 truncate max-w-xs sm:max-w-md">
+            <span className="shrink-0 text-gray-300 dark:text-gray-700">|</span>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0 text-base">🧠</span>
+              <h1 className="text-sm font-bold text-gray-900 dark:text-gray-100 truncate max-w-[180px] sm:max-w-xs md:max-w-md">
                 {/* 列表页重命名只改 map.title 不动 root：标题以 mapDetail.title 为准，否则改名后进画布仍显示旧名 */}
                 {mapDetail.title || treeData.title}
               </h1>
               <span
-                className={`text-[10px] rounded px-1.5 py-0.5 font-medium transition ${
+                className={`shrink-0 whitespace-nowrap text-[10px] rounded px-1.5 py-0.5 font-medium transition ${
                   saveStatus === "saving"
                     ? "bg-amber-50 text-amber-600 dark:bg-amber-950/40"
                     : saveStatus === "unsaved"
@@ -804,13 +804,15 @@ export default function MindMapCanvasPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <FontSizeControl
-              value={fontSize}
-              onChange={setFontSize}
-              defaultValue={16}
-              label="字号"
-            />
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="shrink-0">
+              <FontSizeControl
+                value={fontSize}
+                onChange={setFontSize}
+                defaultValue={16}
+                label="字号"
+              />
+            </div>
 
             {/* 跨分支横向关系连线模式开关 */}
             <button
@@ -824,7 +826,7 @@ export default function MindMapCanvasPage() {
                   showToast(`❌ ${"请先在画布上点击选中一个起点节点，再开启横向连线。"}`);
                 }
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold shadow-2xs transition ${
+              className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold shadow-2xs transition ${
                 linkingFromId
                   ? "border-amber-500 bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 ring-2 ring-amber-400"
                   : "border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:border-amber-400 hover:text-amber-600"
@@ -845,7 +847,7 @@ export default function MindMapCanvasPage() {
                   openAgent();
                 }
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-2xs transition ${
+              className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-2xs transition ${
                 agentPanelOpen && !isClosingAgent
                   ? "border-brand-500 bg-brand-50 text-brand-700 dark:bg-brand-950/50 dark:text-brand-300"
                   : "border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:border-brand-400"
@@ -1052,12 +1054,18 @@ export default function MindMapCanvasPage() {
                   {/* 节点标题 */}
                   <div className="flex-1 min-w-0 pr-1.5">
                     <span
-                      className={`block truncate text-xs leading-snug ${
+                      className={`flex items-center gap-1.5 truncate text-xs leading-snug ${
                         isRoot ? "text-sm text-white" : ""
                       }`}
                       title={p.node.title}
                     >
-                      {p.node.title}
+                      {!isRoot && p.node.mastery === "mastered" && (
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" title="已掌握" />
+                      )}
+                      {!isRoot && p.node.mastery === "learning" && (
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400" title="学习中" />
+                      )}
+                      <span className="truncate">{p.node.title}</span>
                     </span>
                     {p.node.summary && !isRoot && (
                       <span className="block truncate text-[10px] text-gray-400 dark:text-gray-500">
@@ -1066,12 +1074,17 @@ export default function MindMapCanvasPage() {
                     )}
                   </div>
 
-                  {/* 右侧折叠按钮（含子节点时） */}
+                  {/* 右侧折叠按钮（含子节点时）：拦截按下与点击冒泡，避免误触打开详情抽屉 */}
                   {p.hasChildren && (
                     <button
                       type="button"
-                      onClick={(e) => handleToggleCollapse(e, p.node.id)}
-                      className={`flex items-center justify-center rounded-full text-[10px] font-bold h-4.5 px-1.5 transition-transform shrink-0 ${
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleToggleCollapse(e, p.node.id);
+                      }}
+                      className={`flex items-center justify-center rounded-full text-[10px] font-bold h-5 min-w-[24px] px-1.5 transition-transform shrink-0 ${
                         p.collapsed
                           ? "bg-brand-500 text-white hover:bg-brand-600 scale-105"
                           : isRoot

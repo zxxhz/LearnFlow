@@ -96,7 +96,7 @@ async def rebuild_sections(
     await db.flush()
 
     # 全文搜索索引同步（FTS5，幂等替换该文档的全部行）
-    from app.services.search import ensure_fts, sync_document_fts
+    from app.services.search import _clean, ensure_fts, sync_document_fts
 
     await ensure_fts(db)
     try:
@@ -104,7 +104,7 @@ async def rebuild_sections(
             db,
             document.id,
             [
-                (r.id, " > ".join(json.loads(r.heading_path)[-3:]), nb.text[:5000])
+                (r.id, " > ".join(json.loads(r.heading_path)[-3:]), _clean(nb.text)[:5000])
                 for r, nb in zip(rows, new_blocks)
             ],
         )

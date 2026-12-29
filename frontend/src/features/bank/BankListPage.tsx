@@ -935,7 +935,19 @@ export function ImportBankModal({
               <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
                 共 <span className="font-bold">{analysis.question_count}</span> 道题
                 {analysis.skipped_total > 0 && (
-                  <>，跳过 {analysis.skipped_total} 行（空行/格式不符）</>
+                  <>
+                    ，跳过 {analysis.skipped_total} 行
+                    {analysis.skipped && analysis.skipped.length > 0 && (
+                      <ul className="mt-1 list-disc pl-4 space-y-0.5 text-[11px] text-amber-600 dark:text-amber-400">
+                        {analysis.skipped.slice(0, 5).map((sk, idx) => (
+                          <li key={`${sk.row}-${idx}`}>第 {sk.row} 行：{sk.reason}</li>
+                        ))}
+                        {analysis.skipped.length > 5 && (
+                          <li>等共 {analysis.skipped.length} 条跳过记录</li>
+                        )}
+                      </ul>
+                    )}
+                  </>
                 )}
               </div>
               <div className="mt-2 flex flex-wrap gap-1.5">

@@ -16,6 +16,10 @@ interface Props {
   level?: number;
   /** 是否从首页复做入口进入（v0.6.4 §5.6.1） */
   revisitMode?: boolean;
+  /** 错题本重做模式：提交前不预填错答、不直接剧透反馈里的正确答案 */
+  wrongBookMode?: boolean;
+  /** 本次提交答对后的回调（如错题本弹 Toast） */
+  onPassed?: () => void;
 }
 
 const STATUS_BADGE: Record<string, { label: string; color: "gray" | "green" | "blue" | "red" | "amber" }> = {
@@ -39,7 +43,7 @@ export function parseOptions(exercise: Exercise): string[] {
   }
 }
 
-export default function ExerciseCard({ exercise, documentId, level, revisitMode }: Props) {
+export default function ExerciseCard({ exercise, documentId, level, revisitMode, wrongBookMode, onPassed }: Props) {
   const queryClient = useQueryClient();
   const assistant = useReaderAssistant();
   const isCode = exercise.kind === "code";
@@ -52,6 +56,8 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
   const [answer, setAnswer] = useState("");
   const [choicePick, setChoicePick] = useState<string | null>(null);
   const [revealed, setRevealed] = useState(false);
+  const [submittedInSession, setSubmittedInSession] = useState(false);
+  const [showPrevFeedback, setShowPrevFeedback] = useState(false);
   // 复做模式默认不展示提示（需主动查看，才能区分独立通过/辅助通过）；普通模式沿用首条默认给出
   const [hintsShown, setHintsShown] = useState(revisitMode ? 0 : 1);
   const [showRef, setShowRef] = useState(false);
@@ -133,10 +139,11 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
 
 
 
-  // 打开时回显最近一次作答（提交后 invalidate 拉到新 attempt，同 BlockView 模式）
+  // 打开时回显最近一次作答（错题本重做模式下提交前保持空白，避免直接把错答/答案摆在面前）
   useEffect(() => {
     const a = exercise.latest_attempt;
     if (!a || adoptedAttempt.current === a.id) return;
+    if (wrongBookMode && !submittedInSession) return;
     adoptedAttempt.current = a.id;
     if (isCode) {
       // 复做模式代码题默认清空编辑区（历史提交保留在复做历史中主动查看）
@@ -147,7 +154,7 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
       setAnswer(a.content);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [exercise.latest_attempt?.id]);
+  }, [exercise.latest_attempt?.id, wrongBookMode, submittedInSession]);
 
   const submit = useMutation({
     mutationFn: () => {
@@ -159,7 +166,9 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
         revisit_mode: !!revisitMode,
       });
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
+      setSubmittedInSession(true);
+      if (res?.passed) onPassed?.();
       queryClient.invalidateQueries({ queryKey: ["exercises", documentId] });
       queryClient.invalidateQueries({ queryKey: ["exercises-wrongbook"] });
       // 小测题同源提交，需刷新 quizzes 缓存才能拿到作答后的参考答案回显
@@ -232,9 +241,28 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
           </div>
         ) : (
           attempt.passed === false && (
-            <div className="rounded-lg bg-red-50 dark:bg-red-900/30 px-3 py-2 exercise-result-banner font-medium text-red-700 dark:text-red-400">
-              ❌ 未通过{attempt.feedback ? `：${attempt.feedback}` : "，再试试。"}
-            </div>
+            wrongBookMode && !submittedInSession && !showPrevFeedback ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-amber-300 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                <span>上次作答未通过，请重新作答（已隐藏原答案避免剧透）</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPrevFeedback(true);
+                    if (!usedAnswer) {
+                      setUsedAnswer(true);
+                      markAssist("answer");
+                    }
+                  }}
+                  className="whitespace-nowrap underline hover:text-amber-900 dark:hover:text-amber-100"
+                >
+                  查看上次提示 / 答案
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-lg bg-red-50 dark:bg-red-900/30 px-3 py-2 exercise-result-banner font-medium text-red-700 dark:text-red-400">
+                ❌ 未通过{attempt.feedback ? `：${attempt.feedback}` : "，再试试。"}
+              </div>
+            )
           )
         )}
         {attempt.passed === false && (
@@ -258,6 +286,7 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
             <div className="mt-1 text-[0.8em] text-gray-400 dark:text-gray-500">
               退出码 {attempt.exit_code ?? "-"}
               {attempt.duration_ms != null && ` · ${attempt.duration_ms}ms`}
+              {attempt.status === "success" && attempt.passed === false && " · 程序正常退出，但输出与目标不符"}
             </div>
           </div>
         )}
@@ -304,8 +333,8 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
 
   return (
     <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-3.5 exercise-card-root">
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           {level != null && <Badge color="blue">🎮 第 {level} 关</Badge>}
           <Badge color={isCode ? "blue" : isMath ? "purple" : isChoice || isFill ? "amber" : "gray"}>
             {isCode ? "💻 代码关" : isMath ? "📐 数学计算关" : isChoice ? "🔤 单选题" : isFill ? "✏️ 填空题" : "💬 概念题"}
@@ -322,10 +351,19 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
             </Badge>
           )}
           {exercise.revisit_in_pool && (
-            <Badge color={exercise.revisit_status === "need_fix" ? "red" : "blue"} title="该关卡在复做池中，到期会在首页「今天」推荐">
+            <Badge
+              color={exercise.revisit_status === "need_fix" ? "red" : "blue"}
+              title={
+                attempt?.passed === true && exercise.revisit_streak === 0
+                  ? "本次已通过，已加入隔天复做巩固计划"
+                  : "该关卡在复做池中，到期会在首页「今天」推荐"
+              }
+            >
               {exercise.revisit_status === "need_fix"
                 ? `⚠ 需加强（连续 ${exercise.revisit_streak}/3）`
-                : `🔁 待复做（连续 ${exercise.revisit_streak}/3）`}
+                : attempt?.passed === true && exercise.revisit_streak === 0
+                  ? `🔁 已入复做计划（次日到期）`
+                  : `🔁 待复做（连续 ${exercise.revisit_streak}/3）`}
             </Badge>
           )}
           {exercise.revisit_status === "consolidated" && (
@@ -343,11 +381,11 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode 
               🧪 输出已校准
             </Badge>
           )}
-          {attempt && isCode && STATUS_BADGE[attempt.status] && (
+          {attempt && isCode && STATUS_BADGE[attempt.status] && !(attempt.passed === false && attempt.status === "success") && (
             <Badge color={STATUS_BADGE[attempt.status].color}>{STATUS_BADGE[attempt.status].label}</Badge>
           )}
         </div>
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+        <div className="flex items-center gap-1.5 flex-wrap max-w-full">
           {isCode && !exercise.parent_exercise_id && (
             <button
               type="button"

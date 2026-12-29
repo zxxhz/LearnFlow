@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Modal, Button, Textarea, Input, Select, Spinner, ModalCancelButton } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 import { api } from "../../lib/api";
 import type { Bank, ParsedTextQuestionItem } from "../../lib/types";
 
@@ -125,6 +126,7 @@ export default function PasteImportModal({
       confirmCloseMessage="粘贴的题目文本或切题结果尚未入库，确定丢弃并关闭？"
     >
       <div className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
+        <LlmSetupBanner featureName="AI 智能切题" className="!py-2 !text-xs" />
         {!questions ? (
           <>
             <div className="flex items-center justify-between">

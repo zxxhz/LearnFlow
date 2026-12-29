@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, downloadFile, saveBlobAs } from "../../lib/api";
 import type { MindMapSummary } from "../../lib/types";
 import { Button, ConfirmDialog, DropdownMenu, EmptyState, Modal, Spinner, Textarea } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 import { showToast } from "../../lib/toast";
 
 export default function MindMapListPage() {
@@ -333,6 +334,7 @@ export default function MindMapListPage() {
       {/* AI 一键生成模态框 */}
       <Modal open={genOpen} onClose={() => setGenOpen(false)} title="✨ AI 生成思维导图">
         <div className="space-y-4">
+          <LlmSetupBanner featureName="AI 生成思维导图" className="!py-2 !text-xs" />
           <div>
             <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
               导图核心主题与领域 <span className="text-red-500">*</span>

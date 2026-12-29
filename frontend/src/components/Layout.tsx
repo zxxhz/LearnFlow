@@ -9,8 +9,9 @@ import { isTauri, openExternalUrl } from "../lib/updater";
 import { isPageAssistantOpen } from "../lib/pageAssistant";
 import UpdateDialog from "./UpdateDialog";
 import AssistantPanel from "./AssistantPanel";
-import { Toast, isModalOpen, _escStack } from "./ui";
+import { Toast, ConfirmDialog, isModalOpen, _escStack } from "./ui";
 import type { ToastPayload } from "../lib/toast";
+import { clearOfflineCache } from "../lib/offlineCache";
 import RelayStatusBadge from "./RelayStatusBadge";
 
 const NAV_ITEMS = [
@@ -41,7 +42,7 @@ function NavLinks({ onNavigate, onOpenAssistant }: { onNavigate?: () => void; on
         >
           <span>🤖</span>
           <span className="flex-1 text-left">AI 助教</span>
-          <kbd className="rounded bg-white/70 px-1 text-[10px] text-gray-400 dark:bg-gray-800/80">Ctrl J</kbd>
+          <kbd className="rounded bg-white/80 px-1 text-[10px] text-gray-500 dark:bg-gray-800 dark:text-gray-300">Ctrl J</kbd>
         </button>
       )}
       {NAV_ITEMS.map((item) => {
@@ -62,8 +63,8 @@ function NavLinks({ onNavigate, onOpenAssistant }: { onNavigate?: () => void; on
             aria-current={isActive ? "page" : undefined}
             className={`flex items-center gap-2 rounded-lg px-3 py-2 text-sm ${
               isActive
-                ? "bg-brand-50 dark:bg-brand-900/40 font-medium text-brand-700 dark:text-brand-300"
-                : "text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800"
+                ? "bg-brand-50 dark:bg-brand-900/50 font-medium text-brand-700 dark:text-brand-200"
+                : "text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800"
             }`}
           >
             <span>{item.icon}</span>
@@ -107,12 +108,14 @@ function MobileNavDrawer({
   onClose,
   onOpenAssistant,
   isRelayServer,
+  currentUserLabel,
   onSwitchKey,
 }: {
   open: boolean;
   onClose: () => void;
   onOpenAssistant: () => void;
   isRelayServer: boolean;
+  currentUserLabel: string;
   onSwitchKey: () => void;
 }) {
   const [render, setRender] = useState(open);
@@ -166,7 +169,7 @@ function MobileNavDrawer({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-5">
-          <span className="text-xl font-bold text-brand-600">LearnFlow</span>
+          <span className="text-xl font-bold text-brand-600 dark:text-brand-400">LearnFlow</span>
           <button
             className="text-gray-400 dark:text-gray-500"
             onClick={onClose}
@@ -180,13 +183,20 @@ function MobileNavDrawer({
         <div className="p-3 border-t border-gray-100 dark:border-gray-800 space-y-2">
           <RelayStatusBadge />
           {isRelayServer && (
-            <button
-              type="button"
-              onClick={onSwitchKey}
-              className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
-            >
-              切换密钥 / 退出
-            </button>
+            <>
+              {currentUserLabel && (
+                <div className="truncate px-1 text-xs text-gray-500 dark:text-gray-400" title={currentUserLabel}>
+                  当前账号：{currentUserLabel}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={onSwitchKey}
+                className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
+              >
+                切换密钥 / 退出
+              </button>
+            </>
           )}
         </div>
       </aside>
@@ -283,8 +293,29 @@ export default function Layout() {
   const isRelayServer = Boolean(
     relayConfig?.is_relay_server || relayConfig?.service === "LearnFlow-Relay-Server"
   );
+  const currentUserLabel = relayConfig?.current_user?.name
+    ? relayConfig.current_user.key_prefix
+      ? `${relayConfig.current_user.name} (${relayConfig.current_user.key_prefix})`
+      : relayConfig.current_user.name
+    : "";
 
-  const handleSwitchKey = async () => {
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [isOffline, setIsOffline] = useState(
+    () => typeof navigator !== "undefined" && !navigator.onLine
+  );
+
+  useEffect(() => {
+    const onOffline = () => setIsOffline(true);
+    const onOnline = () => setIsOffline(false);
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+    };
+  }, []);
+
+  const performLogout = async () => {
     try {
       await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
     } catch {
@@ -295,7 +326,13 @@ export default function Layout() {
     } catch {
       /* ignore */
     }
+    await clearOfflineCache();
     window.location.reload();
+  };
+
+  const handleSwitchKey = () => {
+    setNavOpen(false);
+    setLogoutConfirmOpen(true);
   };
 
   // 1. 桌面端应用内检查更新（仅在本地桌面客户端启用；云端 Web 服务端模式下彻底禁用，避免提示下载 exe）
@@ -416,11 +453,11 @@ export default function Layout() {
   };
 
   return (
-    <div className="flex h-screen bg-gray-50 dark:bg-gray-900">
+    <div className="flex h-screen bg-gray-50 dark:bg-gray-950">
       {/* 桌面/平板侧栏：进入课程阅读或思维导图画布后隐藏，释放全宽给沉浸式工作台；支持自由折叠 */}
       {!isImmersive && (
         <aside
-          className={`hidden shrink-0 flex-col border-r border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 md:flex transition-all duration-300 ease-in-out overflow-hidden ${
+          className={`hidden shrink-0 flex-col border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 md:flex transition-all duration-300 ease-in-out overflow-hidden ${
             // invisible（visibility:hidden）使子树同时退出 Tab 序与无障碍树：
             // 仅 opacity+pointer-events 会让 11 个隐形按钮仍可被键盘聚焦，与 aria-hidden 矛盾
             navCollapsed ? "invisible w-0 border-r-0 opacity-0 pointer-events-none" : "visible w-56 opacity-100"
@@ -428,12 +465,12 @@ export default function Layout() {
           aria-hidden={navCollapsed}
         >
           <div className="flex h-full w-56 flex-col shrink-0">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100 dark:border-gray-800/60">
-              <span className="text-xl font-bold text-brand-600">LearnFlow</span>
+            <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100 dark:border-gray-800">
+              <span className="text-xl font-bold text-brand-600 dark:text-brand-400">LearnFlow</span>
               <button
                 type="button"
                 onClick={toggleNavCollapsed}
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-600 dark:hover:text-gray-200 transition"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-500 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-700 dark:hover:text-white transition"
                 title="折叠导航 (Ctrl+B)"
                 aria-label="折叠导航"
               >
@@ -450,7 +487,7 @@ export default function Layout() {
               <div className="flex items-center justify-between">
                 <button
                   onClick={toggleTheme}
-                  className="flex flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
+                  className="flex flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
                   title="切换深色 / 浅色"
                 >
                   <span>{theme === "dark" ? "☀️" : "🌙"}</span>
@@ -461,13 +498,20 @@ export default function Layout() {
                 <RelayStatusBadge />
               </div>
               {isRelayServer && (
-                <button
-                  type="button"
-                  onClick={handleSwitchKey}
-                  className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
-                >
-                  切换密钥 / 退出
-                </button>
+                <>
+                  {currentUserLabel && (
+                    <div className="truncate px-1 text-xs text-gray-500 dark:text-gray-400" title={currentUserLabel}>
+                      {currentUserLabel}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSwitchKey}
+                    className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
+                  >
+                    切换密钥 / 退出
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -481,6 +525,7 @@ export default function Layout() {
           onClose={() => setNavOpen(false)}
           onOpenAssistant={openGlobalAssistant}
           isRelayServer={isRelayServer}
+          currentUserLabel={currentUserLabel}
           onSwitchKey={handleSwitchKey}
         />
       )}
@@ -521,7 +566,7 @@ export default function Layout() {
               </button>
             )}
 
-            <span className="text-base font-bold text-brand-600">LearnFlow</span>
+            <span className="text-base font-bold text-brand-600 dark:text-brand-400">LearnFlow</span>
 
             <div className="ml-auto flex items-center gap-2">
               <RelayStatusBadge />
@@ -536,11 +581,30 @@ export default function Layout() {
             </div>
           </header>
         )}
+        {isOffline && (
+          <div
+            role="status"
+            className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-center text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/50 dark:text-amber-200"
+          >
+            当前处于离线状态，已打开过的讲义、题库与错题本可继续只读浏览
+          </div>
+        )}
         {/* scrollbar-gutter: 滚动条出现/消失不再让居中内容横移（各页面标题位置保持一致） */}
         <main className={`min-h-0 flex-1 ${isImmersive ? "overflow-hidden" : "overflow-auto [scrollbar-gutter:stable]"}`}>
           <Outlet />
         </main>
       </div>
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title="切换密钥 / 退出登录？"
+        message="将清除当前浏览器的登录状态与本地只读缓存，下次进入需要重新输入访问密钥。"
+        confirmText="退出登录"
+        onCancel={() => setLogoutConfirmOpen(false)}
+        onConfirm={() => {
+          setLogoutConfirmOpen(false);
+          void performLogout();
+        }}
+      />
       {!isRelayServer && <UpdateDialog update={dialogUpdate} onClose={closeUpdateDialog} />}
       {/* 全局 AI 助教抽屉（Ctrl+J / 侧栏入口）：global 会话 */}
       {(assistantOpen || assistantClosing) && (

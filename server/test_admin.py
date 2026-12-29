@@ -250,9 +250,122 @@ def test_tunnel_workers_scoped_per_user():
     print("✅ test_tunnel_workers_scoped_per_user passed")
 
 
+def test_admin_sessions_audit_delete_and_storage():
+    import io
+    import zipfile
+    from server.admin_auth import totp_code
+    from server.main import app
+    from server.tenancy import get_llm_config_for_user, get_tenant_db_path, resolve_scene_llm_config
+    from server._test_support import IsolatedEnv
+
+    env = IsolatedEnv().start()
+    try:
+        ac = TestClient(app)
+        ctx = _bootstrap_admin(ac)
+        csrf = ctx["csrf"]
+
+        # 会话返回剩余恢复码数
+        sess_info = ac.get("/api/admin/session").json()
+        assert sess_info["recovery_codes_remaining"] == 8
+
+        # 多设备登录生成多条会话，支持单项下线与 revoke-others
+        ac2 = TestClient(app)
+        p2 = ac2.post("/api/admin/login", json={"username": ctx["username"], "password": ctx["password"]}).json()["pending_token"]
+        r2 = ac2.post("/api/admin/login/verify", json={"pending_token": p2, "code": totp_code(ctx["secret"])})
+        assert r2.status_code == 200
+        sessions = ac.get("/api/admin/sessions").json()["sessions"]
+        assert len(sessions) == 2
+        other = next(s for s in sessions if not s["is_current"])
+        assert "session_hash" not in json.dumps(sessions)
+        assert ac.delete(f"/api/admin/sessions/{other['id']}", headers={"x-csrf-token": csrf}).status_code == 200
+        assert ac2.get("/api/admin/overview").status_code == 401
+
+        ac3 = TestClient(app)
+        p3 = ac3.post("/api/admin/login", json={"username": ctx["username"], "password": ctx["password"]}).json()["pending_token"]
+        assert ac3.post("/api/admin/login/verify", json={"pending_token": p3, "code": totp_code(ctx["secret"])}).status_code == 200
+        assert ac.post("/api/admin/sessions/revoke-others", headers={"x-csrf-token": csrf}).status_code == 200
+        assert ac3.get("/api/admin/overview").status_code == 401
+        assert ac.get("/api/admin/overview").status_code == 200
+
+        # 审计日志与筛选
+        ac.post("/api/admin/login", json={"username": ctx["username"], "password": "wrong-password"})
+        logs_fail = ac.get("/api/admin/audit-logs?action=admin.login.failed").json()["logs"]
+        assert len(logs_fail) >= 1 and logs_fail[0]["action"] == "admin.login.failed"
+
+        # 公开首页入口开关 + Favicon
+        assert 'class="app-entry"' not in ac.get("/").text
+        assert ac.put("/api/admin/site-settings", headers={"x-csrf-token": csrf}, json={"show_app_entry": True}).status_code == 200
+        home_html = ac.get("/").text
+        assert 'href="/app/"' in home_html and "/admin" not in home_html
+        assert ac.get("/favicon.svg").status_code == 200
+        assert ac.get("/favicon.ico").status_code == 200
+
+        # 用户存储占用、/api/relay/me、场景模型覆盖、导出 ZIP 与永久删除
+        u_resp = ac.post("/api/admin/users", headers={"x-csrf-token": csrf}, json={"name": "导出测试用户"}).json()
+        user_id, key = u_resp["user"]["id"], u_resp["key"]
+        h = {"x-server-token": key}
+        c = TestClient(app)
+
+        me = c.get("/api/relay/me", headers=h).json()
+        assert me["ok"] is True and me["user"]["name"] == "导出测试用户"
+
+        assert c.post("/api/relay/sync/push", headers=h, json={
+            "courses": [{"id": "c1", "title": "线性代数"}],
+            "documents": [{"id": "d1", "course_id": "c1", "title": "第一章 矩阵", "chapter_index": 1, "content_md": "# 矩阵\nhello"}],
+        }).status_code == 200
+
+        # 场景模型覆盖（vision / light）
+        assert c.post("/api/relay/server-llm", headers=h, json={
+            "server_llm_base_url": "https://api.main.example/v1",
+            "server_llm_api_key": "sk-main-secret",
+            "server_llm_model": "deepseek-chat",
+            "scenes": {
+                "vision": {"model": "qwen-vl-plus", "base_url": "https://api.vision.example/v1"},
+                "light": {"model": "glm-4-flash"},
+            },
+        }).status_code == 200
+        user_llm = get_llm_config_for_user(user_id)
+        vis_cfg = resolve_scene_llm_config(user_llm, "vision")
+        assert vis_cfg["base_url"] == "https://api.vision.example/v1"
+        assert vis_cfg["api_key"] == "sk-main-secret"
+        assert vis_cfg["model"] == "qwen-vl-plus"
+        light_cfg = resolve_scene_llm_config(user_llm, "light")
+        assert light_cfg["base_url"] == "https://api.main.example/v1"
+        assert light_cfg["model"] == "glm-4-flash"
+
+        # 管理员列表含 storage_bytes 但绝不含任何私有 LLM 信息
+        listed = ac.get("/api/admin/users").json()["users"]
+        u_row = next(u for u in listed if u["id"] == user_id)
+        assert u_row["storage_bytes"] > 0
+        row_dump = json.dumps(u_row, ensure_ascii=False)
+        for forbidden in ("sk-main-secret", "deepseek-chat", "qwen-vl-plus", "api.vision.example", "server_llm", "ai_usage"):
+            assert forbidden not in row_dump
+
+        # 导出 ZIP
+        exp = c.get("/api/relay/export?format=zip", headers=h)
+        assert exp.status_code == 200 and exp.headers["content-type"].startswith("application/zip")
+        with zipfile.ZipFile(io.BytesIO(exp.content), "r") as zf:
+            names = zf.namelist()
+            assert "backup.json" in names
+            assert any(n.endswith(".md") and "矩阵" in n for n in names)
+
+        # 未禁用不允许删除；禁用后删除并清理租户目录
+        assert ac.delete(f"/api/admin/users/{user_id}", headers={"x-csrf-token": csrf}).status_code == 400
+        assert ac.patch(f"/api/admin/users/{user_id}", headers={"x-csrf-token": csrf}, json={"enabled": False}).status_code == 200
+        tenant_dir = get_tenant_db_path(user_id).parent
+        assert tenant_dir.exists()
+        assert ac.delete(f"/api/admin/users/{user_id}", headers={"x-csrf-token": csrf}).status_code == 200
+        assert not tenant_dir.exists()
+        assert c.get("/api/relay/me", headers=h).status_code == 401
+    finally:
+        env.stop()
+    print("✅ test_admin_sessions_audit_delete_and_storage passed")
+
+
 if __name__ == "__main__":
     test_admin_auth_csrf_and_password()
     test_users_isolation_and_privacy()
     test_homepage_filing_and_routes()
     test_tunnel_workers_scoped_per_user()
+    test_admin_sessions_audit_delete_and_storage()
     print("\n🎉 管理后台核心测试全部通过！")

@@ -29,6 +29,7 @@ DEFAULT_SITE_SETTINGS: dict[str, str] = {
     "icp_url": "https://beian.miit.gov.cn/",
     "police_number": "",
     "police_url": "https://beian.mps.gov.cn/",
+    "show_app_entry": "0",
 }
 
 
@@ -306,6 +307,37 @@ class AdminDatabase:
         with self._get_connection() as conn:
             conn.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (now_iso(),))
 
+    def list_admin_sessions(self, admin_id: int) -> list[dict[str, Any]]:
+        now = now_iso()
+        with self._get_connection() as conn:
+            conn.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (now,))
+            rows = conn.execute(
+                "SELECT id, session_hash, created_at, expires_at, last_seen_at, ip, user_agent "
+                "FROM admin_sessions WHERE admin_id = ? "
+                "ORDER BY COALESCE(last_seen_at, created_at) DESC, created_at DESC",
+                (admin_id,),
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "session_hash": r["session_hash"],
+                    "created_at": r["created_at"],
+                    "expires_at": r["expires_at"],
+                    "last_seen_at": r["last_seen_at"] or r["created_at"],
+                    "ip": r["ip"],
+                    "user_agent": r["user_agent"],
+                }
+                for r in rows
+            ]
+
+    def delete_admin_session_by_id(self, admin_id: int, session_id: int) -> bool:
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM admin_sessions WHERE admin_id = ? AND id = ?",
+                (admin_id, session_id),
+            )
+            return cur.rowcount > 0
+
     # ---------------- 待验证状态（登录第二步 / 首次 setup / 2FA 绑定） ----------------
     def create_pending(
         self,
@@ -472,6 +504,15 @@ class AdminDatabase:
             self._last_touch.pop(user_id, None)
         return self.get_api_user_by_id(user_id)
 
+    def delete_api_user(self, user_id: str) -> bool:
+        with self._get_connection() as conn:
+            cur = conn.execute("DELETE FROM api_users WHERE id = ?", (user_id,))
+            deleted = cur.rowcount > 0
+        if deleted:
+            with self._touch_lock:
+                self._last_touch.pop(user_id, None)
+        return deleted
+
     def touch_api_user_last_used(
         self, user_id: str, ip: str = "", min_interval: float = 30.0, force: bool = False
     ) -> None:
@@ -550,6 +591,35 @@ class AdminDatabase:
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning("写审计日志失败: %s", exc)
+
+    def list_audit_logs(self, limit: int = 50, action_prefix: str = "") -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit or 50), 200))
+        prefix = (action_prefix or "").strip()
+        with self._get_connection() as conn:
+            if prefix:
+                rows = conn.execute(
+                    "SELECT id, created_at, admin_username, action, target, ip, detail "
+                    "FROM audit_logs WHERE action LIKE ? ORDER BY id DESC LIMIT ?",
+                    (f"{prefix}%", safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, created_at, admin_username, action, target, ip, detail "
+                    "FROM audit_logs ORDER BY id DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "created_at": r["created_at"],
+                    "admin_username": r["admin_username"],
+                    "action": r["action"],
+                    "target": r["target"],
+                    "ip": r["ip"],
+                    "detail": r["detail"],
+                }
+                for r in rows
+            ]
 
 
 admin_db = AdminDatabase()

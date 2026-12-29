@@ -1055,6 +1055,8 @@ export interface RevisitPlanOut {
 }
 
 // ===== 思维导图 (Mind Map 独立模块) =====
+export type MindMapNodeMastery = "unlearned" | "learning" | "mastered";
+
 export interface MindMapNode {
   id: string;
   title: string;
@@ -1062,6 +1064,7 @@ export interface MindMapNode {
   detail?: string;
   children?: MindMapNode[];
   collapsed?: boolean;
+  mastery?: MindMapNodeMastery;
 }
 
 export interface MindMapSummary {
@@ -1165,6 +1168,13 @@ export type RelayAiMode = "cloud" | "local" | "auto";
 /** 服务端统一下发的实际生效模式；unavailable 表示当前配置无法提供 AI 服务 */
 export type RelayEffectiveAiMode = "cloud" | "local" | "unavailable";
 
+export interface RelayCurrentUser {
+  id: string;
+  name: string;
+  key_prefix: string;
+  note?: string;
+}
+
 export interface RelayConfig {
   enabled: boolean;
   server_url: string;
@@ -1187,6 +1197,7 @@ export interface RelayConfig {
   server_llm_configured?: boolean;
   server_llm_model?: string;
   server_llm_base_url?: string;
+  current_user?: RelayCurrentUser | null;
 }
 
 export interface RelayStatus {
@@ -1207,6 +1218,7 @@ export interface RelayStatus {
   service?: string;
   worker_online?: boolean;
   server_llm_configured?: boolean;
+  current_user?: RelayCurrentUser | null;
   tunnel?: {
     worker_online?: boolean;
     worker_count?: number;
@@ -1314,6 +1326,14 @@ export interface ServerAIUsageSummary {
   note?: string;
 }
 
+export interface ServerLLMSceneConfig {
+  base_url: string;
+  model: string;
+  has_api_key?: boolean;
+  api_key_masked?: string;
+  configured?: boolean;
+}
+
 export interface ServerLLMConfig {
   ai_mode: RelayAiMode;
   effective_ai_mode?: RelayEffectiveAiMode;
@@ -1324,6 +1344,10 @@ export interface ServerLLMConfig {
   server_llm_base_url: string;
   server_llm_api_key_masked?: string;
   worker_online?: boolean;
+  scenes?: {
+    vision?: ServerLLMSceneConfig;
+    light?: ServerLLMSceneConfig;
+  };
   ai_usage?: ServerAIUsageSummary | null;
 }
 

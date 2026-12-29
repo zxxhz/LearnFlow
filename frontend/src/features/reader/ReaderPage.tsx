@@ -335,43 +335,54 @@ export default function ReaderPage() {
     }, 300);
   }, []);
 
+  // 中窄屏(<1280px)打开右侧面板时自动收起左侧目录，避免左右双栏同时展开压挤正文
+  const collapseSidebarIfNarrow = useCallback(() => {
+    if (typeof window !== "undefined" && window.innerWidth < 1280) {
+      setSidebarOpen(false);
+    }
+  }, []);
+
   // 互斥打开
   const openDrawer = useCallback(() => {
     if (assistantOpen || activeAnn) closeAnnotation();
     if (exerciseOpen) closeExercise();
     if (kpOpen) closeKp();
+    collapseSidebarIfNarrow();
     clearCloseTimer("drawer");
     setIsClosingDrawer(false);
     setDrawerOpen(true);
-  }, [assistantOpen, activeAnn, exerciseOpen, kpOpen, closeAnnotation, closeExercise, closeKp]);
+  }, [assistantOpen, activeAnn, exerciseOpen, kpOpen, closeAnnotation, closeExercise, closeKp, collapseSidebarIfNarrow]);
 
   const openExercise = useCallback(
     (focusId?: string | null) => {
       if (assistantOpen || activeAnn) closeAnnotation();
       if (drawerOpen) closeDrawer();
       if (kpOpen) closeKp();
+      collapseSidebarIfNarrow();
       clearCloseTimer("exercise");
       setIsClosingExercise(false);
       setExerciseOpen(true);
       setExerciseFocus(focusId ?? null);
     },
-    [assistantOpen, activeAnn, drawerOpen, kpOpen, closeAnnotation, closeDrawer, closeKp]
+    [assistantOpen, activeAnn, drawerOpen, kpOpen, closeAnnotation, closeDrawer, closeKp, collapseSidebarIfNarrow]
   );
 
   const openKp = useCallback(() => {
     if (assistantOpen || activeAnn) closeAnnotation();
     if (drawerOpen) closeDrawer();
     if (exerciseOpen) closeExercise();
+    collapseSidebarIfNarrow();
     clearCloseTimer("kp");
     setIsClosingKp(false);
     setKpOpen(true);
-  }, [assistantOpen, activeAnn, drawerOpen, exerciseOpen, closeAnnotation, closeDrawer, closeExercise]);
+  }, [assistantOpen, activeAnn, drawerOpen, exerciseOpen, closeAnnotation, closeDrawer, closeExercise, collapseSidebarIfNarrow]);
 
   // 统一助教面板打开（划线入口 / 练习卡入口共用）：与左侧抽屉互斥，练习抽屉保持
   const openAssistantPanel = useCallback(
     (scene: AssistantSceneContext, label: string, ann?: Annotation | null) => {
       if (drawerOpen) closeDrawer();
       if (kpOpen) closeKp();
+      collapseSidebarIfNarrow();
       clearCloseTimer("card");
       setIsClosingCard(false);
       setActiveAnn(ann ?? null);
@@ -379,12 +390,13 @@ export default function ReaderPage() {
       setAssistantLabel(label);
       setAssistantOpen(true);
     },
-    [drawerOpen, kpOpen, closeDrawer, closeKp]
+    [drawerOpen, kpOpen, closeDrawer, closeKp, collapseSidebarIfNarrow]
   );
 
   // 练习卡等子组件经上下文唤起：练习抽屉保持打开，助教面板浮于其上
   const openAssistantFromChild = useCallback(
     (scene: AssistantSceneContext, label: string) => {
+      collapseSidebarIfNarrow();
       clearCloseTimer("card");
       setIsClosingCard(false);
       setActiveAnn(null);
@@ -392,7 +404,7 @@ export default function ReaderPage() {
       setAssistantLabel(label);
       setAssistantOpen(true);
     },
-    []
+    [collapseSidebarIfNarrow]
   );
 
   // Rules of Hooks：必须位于所有条件 return 之前（首个 hook 数须与数据到达后的完整渲染一致），
@@ -408,7 +420,10 @@ export default function ReaderPage() {
 
   useEffect(() => {
     let selTimer: ReturnType<typeof setTimeout> | null = null;
-    const onMouseUp = () => {
+    const onMouseUp = (e: Event) => {
+      // 点击划选悬浮工具条内部（如切到「批注」输入框）时保留工具条，不被清空选区误卸载
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('[data-selection-toolbar="true"]')) return;
       if (selTimer) clearTimeout(selTimer);
       selTimer = setTimeout(captureSelection, 0);
     };
@@ -868,27 +883,27 @@ export default function ReaderPage() {
         </div>
       </aside>
 
-      {/* 正文主区域：独立纵向滚动，右侧面板打开时平滑向左避让，关闭或全屏时丝滑复原 */}
+      {/* 正文主区域：独立纵向滚动，仅宽屏(xl+)右侧面板打开时向左避让，窄屏浮层覆盖不压碎正文与工具栏 */}
       <main
         ref={scrollRef}
         className={`flex-1 h-full overflow-y-auto min-w-0 transition-all duration-300 ease-out ${
-          isRightPanelOpen && !isExerciseFullscreen ? "md:mr-[420px]" : "mr-0"
+          isRightPanelOpen && !isExerciseFullscreen ? "xl:mr-[420px]" : "mr-0"
         }`}
       >
         <div className="relative mx-auto w-full max-w-3xl px-4 py-8 md:px-10">
         {/* 页头 */}
-        <div className="sticky top-0 z-20 -mx-4 mb-6 flex items-center justify-between gap-2 border-b border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900/90 px-4 py-3 backdrop-blur md:-mx-10 md:px-10">
-          <div className="flex items-center gap-1">
+        <div className="sticky top-0 z-20 -mx-4 mb-6 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900/90 px-4 py-2.5 backdrop-blur md:-mx-10 md:px-10">
+          <div className="flex flex-wrap items-center gap-1 shrink-0">
             <Button
               variant="ghost"
-              className="text-xs md:hidden"
+              className="text-xs whitespace-nowrap shrink-0 md:hidden"
               onClick={() => setTocOpen(true)}
             >
               ☰ 目录
             </Button>
             <Button
               variant="ghost"
-              className="hidden text-xs md:inline-flex items-center gap-1"
+              className="hidden text-xs whitespace-nowrap shrink-0 md:inline-flex items-center gap-1"
               onClick={toggleSidebar}
               title={sidebarOpen ? "折叠目录 (Ctrl+B)" : "展开目录 (Ctrl+B)"}
             >
@@ -897,7 +912,7 @@ export default function ReaderPage() {
             </Button>
             <Button
               variant="ghost"
-              className="hidden text-xs sm:inline-flex"
+              className="hidden text-xs whitespace-nowrap shrink-0 sm:inline-flex"
               disabled={!prevDoc}
               onClick={() => prevDoc && navigate(`/read/${prevDoc.document_id}`)}
             >
@@ -905,17 +920,17 @@ export default function ReaderPage() {
             </Button>
             <Button
               variant="ghost"
-              className="hidden text-xs sm:inline-flex"
+              className="hidden text-xs whitespace-nowrap shrink-0 sm:inline-flex"
               disabled={!nextDoc}
               onClick={() => nextDoc && navigate(`/read/${nextDoc.document_id}`)}
             >
               下一章 →
             </Button>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             <Button
               variant="ghost"
-              className={`text-xs transition-colors ${
+              className={`text-xs whitespace-nowrap shrink-0 transition-colors ${
                 kpOpen && !isClosingKp
                   ? "bg-brand-50 text-brand-700 dark:bg-brand-950/40 dark:text-brand-300 font-semibold"
                   : ""
@@ -926,7 +941,7 @@ export default function ReaderPage() {
             </Button>
             <Button
               variant="ghost"
-              className={`text-xs transition-colors ${
+              className={`text-xs whitespace-nowrap shrink-0 transition-colors ${
                 exerciseOpen && !isClosingExercise
                   ? "bg-brand-50 text-brand-700 dark:bg-brand-950/40 dark:text-brand-300 font-semibold"
                   : ""
@@ -937,7 +952,7 @@ export default function ReaderPage() {
             </Button>
             <Button
               variant="ghost"
-              className={`text-xs transition-colors ${
+              className={`text-xs whitespace-nowrap shrink-0 transition-colors ${
                 drawerOpen && !isClosingDrawer
                   ? "bg-brand-50 text-brand-700 dark:bg-brand-950/40 dark:text-brand-300 font-semibold"
                   : ""
@@ -954,7 +969,7 @@ export default function ReaderPage() {
                 const next = adhdMode === "off" ? "a" : adhdMode === "a" ? "b" : "off";
                 setAdhdMode(next);
               }}
-              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition disabled:opacity-50 ${
+              className={`inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-lg border px-2.5 py-1 text-xs font-medium transition disabled:opacity-50 ${
                 adhdMode === "a"
                   ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
                   : adhdMode === "b"
@@ -969,18 +984,20 @@ export default function ReaderPage() {
               </span>
             </button>
             {/* 字号调节组件 */}
-            <FontSizeControl
-              value={courseFontSize}
-              onChange={setCourseFontSize}
-              defaultValue={16}
-              label="字号"
-            />
+            <div className="shrink-0">
+              <FontSizeControl
+                value={courseFontSize}
+                onChange={setCourseFontSize}
+                defaultValue={16}
+                label="字号"
+              />
+            </div>
             {doc.source === "imported" ? (
-              <span className="rounded-full bg-blue-100 px-2.5 py-1 text-xs text-blue-700">
-                导入文档 · 原文保留
+              <span className="whitespace-nowrap shrink-0 rounded-full bg-blue-100 px-2.5 py-1 text-xs text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
+                导入 · 原文保留
               </span>
             ) : (
-              <Button variant="ghost" className="text-xs" onClick={() => setRegenOpen(true)}>
+              <Button variant="ghost" className="text-xs whitespace-nowrap shrink-0" onClick={() => setRegenOpen(true)}>
                 ♻️ 重新生成本章
               </Button>
             )}

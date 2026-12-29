@@ -73,6 +73,31 @@ def _parse_line(line: str, x: sp.Symbol) -> sp.Expr:
     return parsed
 
 
+def _split_top_level_commas(line: str) -> list[str]:
+    """按不在圆/方/花括号内的中英文逗号拆分为多条表达式（保护 Piecewise / log(x, 2) 等参数）。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in line:
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch in (",", "，") and depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def render_sync(expressions: str, x_min: float, x_max: float) -> str:
     # 全局 rcParams 供所有 Figure 生效（不经过 pyplot 全局状态机）
     matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "sans-serif"]
@@ -100,7 +125,8 @@ def render_sync(expressions: str, x_min: float, x_max: float) -> str:
                     continue
             except (ValueError, TypeError):
                 pass
-        lines.append(line)
+        # 兼容老库或手写的单行逗号分隔多函数（如 y = x^2, sin(x)/x）
+        lines.extend(_split_top_level_commas(line))
 
     lines = lines[:MAX_LINES]
     if not lines:

@@ -72,6 +72,13 @@ export default function SelectionToolbar({
     return (
       <div
         ref={ref}
+        data-selection-toolbar="true"
+        onMouseDown={(e) => {
+          if ((e.target as HTMLElement).tagName !== "INPUT") e.preventDefault();
+          e.stopPropagation();
+        }}
+        onMouseUp={(e) => e.stopPropagation()}
+        onTouchEnd={(e) => e.stopPropagation()}
         className="fixed z-40 flex items-center gap-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2.5 py-1.5 shadow-xl animate-fadeIn"
       >
         <span className="text-xs">📝</span>
@@ -114,6 +121,13 @@ export default function SelectionToolbar({
   return (
     <div
       ref={ref}
+      data-selection-toolbar="true"
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onMouseUp={(e) => e.stopPropagation()}
+      onTouchEnd={(e) => e.stopPropagation()}
       className="fixed z-40 flex items-center gap-1 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1.5 shadow-lg"
     >
       <button

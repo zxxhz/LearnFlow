@@ -16,6 +16,9 @@ class MindMapNode(BaseModel):
     detail: str = Field(default="", description="该节点详尽 Markdown 知识剖析")
     children: list[MindMapNode] = Field(default_factory=list, description="子分支列表")
     collapsed: bool = Field(default=False, description="是否折叠子分支")
+    mastery: Literal["unlearned", "learning", "mastered"] | None = Field(
+        default=None, description="学习掌握状态"
+    )
 
 
 class MindMapCreate(BaseModel):

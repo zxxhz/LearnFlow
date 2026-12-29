@@ -1,5 +1,5 @@
 // 目录侧栏：标题树 + 当前位置高亮（PRD FR-2.2）
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ParsedBlock } from "../../lib/markdown";
 import type { ChapterProgress } from "../../lib/types";
 
@@ -34,6 +34,13 @@ export default function TocSidebar({
   onSelectChapter?: (docId: string) => void;
 }) {
   const [activeId, setActiveId] = useState<string>("");
+  const lockUntilRef = useRef<number>(0);
+
+  const handleJump = (sectionId: string) => {
+    setActiveId(sectionId);
+    lockUntilRef.current = Date.now() + 650;
+    onJump(sectionId);
+  };
 
   useEffect(() => {
     const headings = items
@@ -42,6 +49,7 @@ export default function TocSidebar({
     if (headings.length === 0) return;
     const observer = new IntersectionObserver(
       (entries) => {
+        if (Date.now() < lockUntilRef.current) return;
         for (const e of entries) {
           if (e.isIntersecting) {
             setActiveId((e.target as HTMLElement).dataset.sectionId ?? "");
@@ -49,10 +57,24 @@ export default function TocSidebar({
           }
         }
       },
-      { rootMargin: "-64px 0px -70% 0px", threshold: 0 }
+      { rootMargin: "-64px 0px -65% 0px", threshold: 0 }
     );
     headings.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
+
+    // 滚动触底兜底：短小节在页面底部永远进不了上方观察窗口，触底时高亮最后一节
+    const main = document.querySelector("main");
+    const onScroll = () => {
+      if (!main || Date.now() < lockUntilRef.current) return;
+      if (main.scrollTop + main.clientHeight >= main.scrollHeight - 24) {
+        const last = items[items.length - 1];
+        if (last) setActiveId(last.sectionId);
+      }
+    };
+    main?.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      main?.removeEventListener("scroll", onScroll);
+    };
   }, [items]);
 
   // 如果传入了多章节，以章节列表为主，当前章展开显示节目录
@@ -96,7 +118,7 @@ export default function TocSidebar({
                   {items.map((it) => (
                     <button
                       key={it.sectionId}
-                      onClick={() => onJump(it.sectionId)}
+                      onClick={() => handleJump(it.sectionId)}
                       className={`block w-full truncate rounded px-2 py-1.5 text-left text-xs transition ${
                         activeId === it.sectionId
                           ? "font-medium text-brand-700 dark:text-brand-300 bg-brand-50/60 dark:bg-brand-900/30"
@@ -126,7 +148,7 @@ export default function TocSidebar({
       {items.map((it) => (
         <button
           key={it.sectionId}
-          onClick={() => onJump(it.sectionId)}
+          onClick={() => handleJump(it.sectionId)}
           className={`block w-full truncate rounded-md px-3 py-1.5 text-left transition ${
             activeId === it.sectionId
               ? "bg-brand-50 dark:bg-brand-900/40 font-medium text-brand-700 dark:text-brand-300"

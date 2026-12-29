@@ -174,6 +174,13 @@ class BankQuestionUpdateOut(BaseModel):
     recalibrated_result: BankAttemptResult | None = None
 
 
+class BankCreateIn(BaseModel):
+    """手动新建空白章节题库（无需先上传文件或调用 AI）。"""
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    bank_course_id: str = ""
+
+
 class BankUpdateIn(BaseModel):
     name: str | None = None
     ai_prompt: str | None = None

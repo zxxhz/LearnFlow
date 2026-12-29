@@ -103,6 +103,19 @@ class TunnelManager:
             now - w.last_heartbeat < 60 and w.user_id == user_id for w in self._workers.values()
         )
 
+    def get_user_worker_info(self, user_id: str) -> Optional[dict[str, Any]]:
+        """返回指定用户当前活跃 Worker 的轻量设备元数据。"""
+        now = time.time()
+        for w in reversed(list(self._workers.values())):
+            if now - w.last_heartbeat < 60 and w.user_id == user_id:
+                return {
+                    "client_name": w.client_name,
+                    "version": w.version,
+                    "connected_at": w.connected_at,
+                    "last_heartbeat_seconds_ago": round(now - w.last_heartbeat, 1),
+                }
+        return None
+
     def get_active_worker(self, user_id: Optional[str] = None) -> Optional[WorkerConnection]:
         """获取当前用户最优活跃 Worker。"""
         scope = self._scope_user(user_id)

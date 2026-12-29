@@ -50,11 +50,10 @@ PRICE_TABLE: tuple[tuple[str, float, float], ...] = (
 )
 
 USAGE_COST_NOTE = (
-    "estimated_cost 为本地估算（人民币）：按内置模型单价表以每百万 token 粗略计算，仅供参考，"
+    "估算费用为本地粗略估算（人民币），按内置模型参考单价计算，仅供参考，"
     "请以各模型官方账单为准；未匹配到价格表的模型按 0 计费。"
-    "cache_hit_tokens 为 prompt_tokens 中被供应商命中缓存的子集（非额外 token），"
-    "cache_hit_rate = 窗口内缓存命中输入 tokens / 输入 tokens × 100（供应商口径；"
-    "旧数据无缓存字段按 0 计）。"
+    "缓存命中数为输入 Token 中命中服务端缓存的部分（非额外计费），"
+    "缓存命中率按窗口内命中输入占比计算。"
 )
 
 
