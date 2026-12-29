@@ -311,6 +311,21 @@ async def proxy_relay_system_update() -> dict[str, Any]:
         }
 
 
+def _extract_cloud_error(resp: Any) -> str:
+    """从云端非 200 响应中提取可读错误信息。"""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            for key in ("detail", "message"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:200]
+    except Exception:
+        pass
+    text = (getattr(resp, "text", "") or "").strip()
+    return text[:160]
+
+
 @router.get("/server-llm")
 async def proxy_get_server_llm() -> dict[str, Any]:
     """本地客户端透传获取 VPS 云端服务端的大模型配置。"""
@@ -337,7 +352,9 @@ async def proxy_get_server_llm() -> dict[str, Any]:
             resp = await client.get(target, headers=headers)
             if resp.status_code == 200:
                 return {"ok": True, **resp.json()}
-            return {"ok": False, "message": f"云端服务返回 HTTP {resp.status_code}"}
+            err = _extract_cloud_error(resp)
+            suffix = f": {err}" if err else ""
+            return {"ok": False, "message": f"云端服务返回 HTTP {resp.status_code}{suffix}"}
     except Exception as e:
         return {"ok": False, "message": f"获取云端大模型配置失败: {e}"}
 
@@ -360,7 +377,9 @@ async def proxy_update_server_llm(body: dict[str, Any]) -> dict[str, Any]:
             resp = await client.post(target, headers=headers, json=body)
             if resp.status_code == 200:
                 return resp.json()
-            return {"ok": False, "message": f"云端更新失败 HTTP {resp.status_code}: {resp.text[:120]}"}
+            err = _extract_cloud_error(resp)
+            suffix = f": {err}" if err else ""
+            return {"ok": False, "message": f"云端更新失败 HTTP {resp.status_code}{suffix}"}
     except Exception as e:
         return {"ok": False, "message": f"连接云端服务端失败: {e}"}
 
@@ -383,7 +402,9 @@ async def proxy_test_server_llm(body: dict[str, Any]) -> dict[str, Any]:
             resp = await client.post(target, headers=headers, json=body)
             if resp.status_code == 200:
                 return resp.json()
-            return {"ok": False, "message": f"测试失败 HTTP {resp.status_code}: {resp.text[:120]}"}
+            err = _extract_cloud_error(resp)
+            suffix = f": {err}" if err else ""
+            return {"ok": False, "message": f"测试失败 HTTP {resp.status_code}{suffix}"}
     except Exception as e:
         return {"ok": False, "message": f"连接云端服务端失败: {e}"}
 

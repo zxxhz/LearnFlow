@@ -153,6 +153,14 @@ class AdminDatabase:
                     ip TEXT NOT NULL DEFAULT '',
                     detail TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS admin_login_guards (
+                    guard_key TEXT PRIMARY KEY,
+                    failures INTEGER NOT NULL DEFAULT 0,
+                    first_failed_at REAL NOT NULL DEFAULT 0,
+                    last_failed_at REAL NOT NULL DEFAULT 0,
+                    locked_until REAL NOT NULL DEFAULT 0
+                );
                 """
             )
         self.reload_cache()
@@ -620,6 +628,102 @@ class AdminDatabase:
                 }
                 for r in rows
             ]
+
+
+    # ---------------- 登录防爆破持久化守卫 ----------------
+    def get_login_guard(self, guard_key: str) -> Optional[dict[str, Any]]:
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT guard_key, failures, first_failed_at, last_failed_at, locked_until "
+                    "FROM admin_login_guards WHERE guard_key = ?",
+                    (guard_key,),
+                ).fetchone()
+                if not row:
+                    return None
+                return {
+                    "guard_key": str(row["guard_key"]),
+                    "failures": int(row["failures"] or 0),
+                    "first_failed_at": float(row["first_failed_at"] or 0.0),
+                    "last_failed_at": float(row["last_failed_at"] or 0.0),
+                    "locked_until": float(row["locked_until"] or 0.0),
+                }
+        except sqlite3.OperationalError:
+            return None
+
+    def upsert_login_guard(
+        self,
+        guard_key: str,
+        failures: int,
+        first_failed_at: float,
+        last_failed_at: float,
+        locked_until: float,
+    ) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO admin_login_guards "
+                "(guard_key, failures, first_failed_at, last_failed_at, locked_until) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(guard_key) DO UPDATE SET "
+                "failures = excluded.failures, "
+                "first_failed_at = excluded.first_failed_at, "
+                "last_failed_at = excluded.last_failed_at, "
+                "locked_until = excluded.locked_until",
+                (
+                    guard_key,
+                    int(failures),
+                    float(first_failed_at),
+                    float(last_failed_at),
+                    float(locked_until),
+                ),
+            )
+
+    def delete_login_guard(self, guard_key: str) -> None:
+        try:
+            with self._get_connection() as conn:
+                conn.execute("DELETE FROM admin_login_guards WHERE guard_key = ?", (guard_key,))
+        except sqlite3.OperationalError:
+            pass
+
+    def clear_login_guards(self, prefix: str = "") -> int:
+        try:
+            with self._get_connection() as conn:
+                if prefix:
+                    cur = conn.execute(
+                        "DELETE FROM admin_login_guards WHERE guard_key LIKE ?",
+                        (f"{prefix}%",),
+                    )
+                else:
+                    cur = conn.execute("DELETE FROM admin_login_guards")
+                return int(cur.rowcount or 0)
+        except sqlite3.OperationalError:
+            return 0
+
+    def clear_login_guards_matching(self, patterns: list[str]) -> int:
+        if not patterns:
+            return 0
+        total = 0
+        try:
+            with self._get_connection() as conn:
+                for pat in patterns:
+                    cur = conn.execute(
+                        "DELETE FROM admin_login_guards WHERE guard_key LIKE ?",
+                        (pat,),
+                    )
+                    total += int(cur.rowcount or 0)
+        except sqlite3.OperationalError:
+            return 0
+        return total
+
+    def purge_expired_login_guards(self, stale_before: float) -> None:
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "DELETE FROM admin_login_guards WHERE locked_until <= ? AND last_failed_at < ?",
+                    (time.time(), float(stale_before)),
+                )
+        except sqlite3.OperationalError:
+            pass
 
 
 admin_db = AdminDatabase()

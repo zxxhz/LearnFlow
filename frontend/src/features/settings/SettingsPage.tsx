@@ -385,7 +385,7 @@ export default function SettingsPage() {
               type="password"
               value={llm.api_key}
               onChange={(e) => setLlm({ ...llm, api_key: e.target.value })}
-              placeholder={settings?.llm.api_key ? `已保存：${settings.llm.api_key}` : "sk-…"}
+              placeholder={settings?.llm.api_key || "sk-…"}
             />
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -462,9 +462,8 @@ export default function SettingsPage() {
                         }))
                       }
                       placeholder={
-                        settings?.scenes?.[s.name]?.api_key
-                          ? `已保存：${settings.scenes[s.name].api_key}`
-                          : "API Key（可空，用主配置的）"
+                        settings?.scenes?.[s.name]?.api_key ||
+                        "API Key（可空，用主配置的）"
                       }
                     />
                     <Input

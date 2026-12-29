@@ -4,6 +4,7 @@
   python -m server.admin_cli create-admin --username admin
   python -m server.admin_cli reset-password --username admin
   python -m server.admin_cli reset-2fa --username admin
+  python -m server.admin_cli unlock-login [--username admin]
   python -m server.admin_cli list-users
   python -m server.admin_cli create-user --name "小明"
   python -m server.admin_cli import-legacy --user-id <用户ID>
@@ -19,6 +20,7 @@ import sys
 from pathlib import Path
 
 from server.admin_auth import (
+    admin_login_guard,
     ensure_setup_token,
     hash_password,
 )
@@ -78,7 +80,8 @@ def cmd_reset_password(args: argparse.Namespace) -> int:
     password = _read_password()
     admin_db.update_admin_password(admin["id"], hash_password(password))
     admin_db.delete_admin_sessions(admin["id"])
-    print(f"管理员 {args.username} 的密码已重置，所有登录会话已失效。")
+    admin_login_guard.clear_for_admin(username=admin["username"], admin_id=admin["id"])
+    print(f"管理员 {args.username} 的密码已重置，所有登录会话已失效，登录锁定已解除。")
     return 0
 
 
@@ -89,7 +92,24 @@ def cmd_reset_2fa(args: argparse.Namespace) -> int:
         raise SystemExit("管理员不存在")
     admin_db.reset_admin_2fa(admin["id"])
     admin_db.delete_admin_sessions(admin["id"])
-    print(f"管理员 {args.username} 的 2FA 已重置；下次登录会要求重新绑定验证器。")
+    admin_login_guard.clear_for_admin(username=admin["username"], admin_id=admin["id"])
+    print(f"管理员 {args.username} 的 2FA 已重置，登录锁定已解除；下次登录会要求重新绑定验证器。")
+    return 0
+
+
+def cmd_unlock_login(args: argparse.Namespace) -> int:
+    admin_db.init_db_sync()
+    username = (args.username or "").strip()
+    if username:
+        admin = admin_db.get_admin_by_username(username)
+        cleared = admin_login_guard.clear_for_admin(
+            username=username,
+            admin_id=admin["id"] if admin else None,
+        )
+        print(f"已解除管理员 {username} 的登录/2FA 锁定（清理 {cleared} 条记录）。")
+    else:
+        cleared = admin_login_guard.clear()
+        print(f"已解除全部管理员登录/2FA 锁定（清理 {cleared} 条记录）。")
     return 0
 
 
@@ -303,6 +323,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("reset-2fa", help="重置管理员 2FA 绑定并下线所有会话")
     p.add_argument("--username", required=True)
     p.set_defaults(func=cmd_reset_2fa)
+
+    p = sub.add_parser("unlock-login", help="紧急解除管理员登录/2FA 防爆破锁定")
+    p.add_argument("--username", default="", help="指定用户名；留空则清除全部锁定记录")
+    p.set_defaults(func=cmd_unlock_login)
 
     p = sub.add_parser("list-users", help="列出 API 用户")
     p.set_defaults(func=cmd_list_users)

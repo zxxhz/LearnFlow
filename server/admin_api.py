@@ -20,11 +20,12 @@ from server.admin_auth import (
     ADMIN_SESSION_HOURS,
     MAX_PENDING_ATTEMPTS,
     PENDING_TTL_SECONDS,
-    admin_rate_limiter,
+    admin_login_guard,
     build_otpauth_uri,
     clear_setup_token_cache,
     client_ip_of,
     ensure_setup_token,
+    format_wait_zh,
     generate_recovery_codes,
     generate_totp_secret,
     get_optional_admin_session,
@@ -37,6 +38,7 @@ from server.admin_auth import (
     require_admin,
     session_expiry_iso,
     verify_password,
+    verify_password_constant_time,
     verify_recovery_code,
     verify_totp,
 )
@@ -107,6 +109,15 @@ def _audit(request: Request, action: str, target: str = "", detail: str = "", ad
     )
 
 
+def _raise_rate_limited(retry_after: int, scene: str = "登录") -> None:
+    wait_s = max(1, int(retry_after))
+    raise HTTPException(
+        status_code=429,
+        detail=f"{scene}失败次数过多，已临时锁定，请 {format_wait_zh(wait_s)} 后再试",
+        headers={"Retry-After": str(wait_s)},
+    )
+
+
 def _mask_recovery_count(stored_json: str) -> int:
     import json
 
@@ -147,11 +158,15 @@ async def admin_setup(req: SetupRequest, request: Request):
     if admin_db.has_admin():
         raise HTTPException(status_code=409, detail="管理员已初始化，请直接登录")
     ip = _client_ip(request)
-    rl_key = f"setup:{ip}"
-    if admin_rate_limiter.is_blocked(rl_key):
-        raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
+    setup_keys = [(f"setup:{ip}", "setup_ip")]
+    retry = admin_login_guard.check_keys(setup_keys)
+    if retry > 0:
+        _raise_rate_limited(retry, "初始化")
     if not _verify_setup_token(req.setup_token):
-        admin_rate_limiter.record_failure(rl_key)
+        res = admin_login_guard.record_failure(setup_keys)
+        if res["locked"]:
+            _audit(request, "admin.login.locked", target="setup", detail=f"setup_token retry_after={res['retry_after']}s")
+            _raise_rate_limited(res["retry_after"], "初始化")
         raise HTTPException(status_code=400, detail="初始化码错误")
     username = req.username.strip()
     if not USERNAME_RE.match(username):
@@ -171,7 +186,7 @@ async def admin_setup(req: SetupRequest, request: Request):
         ttl_seconds=PENDING_TTL_SECONDS,
     )
     clear_setup_token_cache()
-    admin_rate_limiter.reset(rl_key)
+    admin_login_guard.reset_keys([f"setup:{ip}"])
     _audit(request, "admin.setup.created", target=username, admin_username=username)
     uri = build_otpauth_uri(secret, username)
     return {
@@ -194,9 +209,10 @@ class PendingVerifyRequest(BaseModel):
 @router.post("/setup/verify")
 async def admin_setup_verify(req: PendingVerifyRequest, request: Request):
     ip = _client_ip(request)
-    rl_key = f"setup-verify:{ip}"
-    if admin_rate_limiter.is_blocked(rl_key):
-        raise HTTPException(status_code=429, detail="验证尝试次数过多，请稍后再试")
+    verify_keys = [(f"setup_verify:{ip}", "setup_ip")]
+    retry = admin_login_guard.check_keys(verify_keys)
+    if retry > 0:
+        _raise_rate_limited(retry, "绑定验证")
     pending_hash = hash_pending_token(req.pending_token)
     pending = admin_db.get_pending(pending_hash)
     if not pending or pending["kind"] != "setup" or not pending.get("admin_id"):
@@ -205,8 +221,13 @@ async def admin_setup_verify(req: PendingVerifyRequest, request: Request):
         admin_db.delete_pending(pending_hash)
         raise HTTPException(status_code=429, detail="验证尝试次数过多，请重新初始化")
     if not verify_totp(pending["secret"], req.code):
-        admin_db.bump_pending_attempt(pending_hash)
-        admin_rate_limiter.record_failure(rl_key)
+        attempts = admin_db.bump_pending_attempt(pending_hash)
+        if attempts >= MAX_PENDING_ATTEMPTS:
+            admin_db.delete_pending(pending_hash)
+        res = admin_login_guard.record_failure(verify_keys)
+        if res["locked"]:
+            _audit(request, "admin.login.locked", target="setup_verify", detail=f"totp retry_after={res['retry_after']}s")
+            _raise_rate_limited(res["retry_after"], "绑定验证")
         raise HTTPException(status_code=400, detail="验证码错误，请检查验证器时间后重试")
 
     admin = admin_db.get_admin_by_id(int(pending["admin_id"]))
@@ -216,7 +237,7 @@ async def admin_setup_verify(req: PendingVerifyRequest, request: Request):
     admin_db.update_admin_totp(admin["id"], pending["secret"], True, codes_hash)
     admin_db.delete_pending(pending_hash)
     admin_db.mark_admin_login(admin["id"])
-    admin_rate_limiter.reset(rl_key)
+    admin_login_guard.reset_keys([f"setup_verify:{ip}"])
     _audit(request, "admin.setup.completed", target=admin["username"], admin_username=admin["username"])
     return _session_response(
         {"ok": True, "recovery_codes": codes, "message": "2FA 绑定成功，请妥善保存恢复码"},
@@ -235,15 +256,41 @@ class LoginRequest(BaseModel):
 async def admin_login(req: LoginRequest, request: Request):
     ip = _client_ip(request)
     username = req.username.strip()
-    rl_key = f"login:{ip}:{username.lower()}"
-    if admin_rate_limiter.is_blocked(rl_key):
-        raise HTTPException(status_code=429, detail="登录失败次数过多，请 5 分钟后再试")
+    uname_lc = username.lower()
+    login_keys = [
+        (f"login:ip_user:{ip}:{uname_lc}", "login_ip_user"),
+        (f"login:acct:{uname_lc}", "login_account"),
+        (f"login:ip:{ip}", "login_ip"),
+    ]
+    retry = admin_login_guard.check_keys(login_keys)
+    if retry > 0:
+        _raise_rate_limited(retry, "登录")
     admin = admin_db.get_admin_by_username(username)
-    if not admin or not verify_password(req.password, admin["password_hash"]):
-        admin_rate_limiter.record_failure(rl_key)
+    if not verify_password_constant_time(req.password, admin["password_hash"] if admin else None):
+        res = admin_login_guard.record_failure(login_keys)
         _audit(request, "admin.login.failed", target=username, detail="password", admin_username=username)
+        if res["locked"]:
+            _audit(
+                request,
+                "admin.login.locked",
+                target=username,
+                detail=f"password retry_after={res['retry_after']}s",
+                admin_username=username,
+            )
+            _raise_rate_limited(res["retry_after"], "登录")
         raise HTTPException(status_code=401, detail="用户名或密码错误")
-    admin_rate_limiter.reset(rl_key)
+    admin_login_guard.reset_keys(
+        [f"login:ip_user:{ip}:{uname_lc}", f"login:acct:{uname_lc}", f"login:ip:{ip}"]
+    )
+
+    # 关键防绕过：2FA 已处于锁定时，即便密码正确也不签发新的 pending_token
+    totp_keys = [
+        (f"totp:ip_admin:{ip}:{admin['id']}", "totp_ip_admin"),
+        (f"totp:acct:{admin['id']}", "totp_account"),
+    ]
+    totp_retry = admin_login_guard.check_keys(totp_keys)
+    if totp_retry > 0:
+        _raise_rate_limited(totp_retry, "两步验证")
 
     pending = new_pending_token()
     if admin["totp_enabled"] and admin["totp_secret"]:
@@ -286,12 +333,16 @@ async def admin_login_verify(req: PendingVerifyRequest, request: Request):
     admin = admin_db.get_admin_by_id(int(pending["admin_id"]))
     if not admin:
         raise HTTPException(status_code=400, detail="管理员账号不存在")
-    rl_key = f"totp:{ip}:{admin['id']}"
-    if admin_rate_limiter.is_blocked(rl_key):
-        raise HTTPException(status_code=429, detail="验证码尝试次数过多，请稍后再试")
+    totp_keys = [
+        (f"totp:ip_admin:{ip}:{admin['id']}", "totp_ip_admin"),
+        (f"totp:acct:{admin['id']}", "totp_account"),
+    ]
+    retry = admin_login_guard.check_keys(totp_keys)
+    if retry > 0:
+        _raise_rate_limited(retry, "两步验证")
     if pending["attempts"] >= MAX_PENDING_ATTEMPTS:
         admin_db.delete_pending(pending_hash)
-        raise HTTPException(status_code=429, detail="验证码尝试次数过多，请重新登录")
+        raise HTTPException(status_code=429, detail="本次验证失败次数过多，请重新登录")
 
     code = req.code.strip()
     ok = False
@@ -313,14 +364,28 @@ async def admin_login_verify(req: PendingVerifyRequest, request: Request):
                 ok = True
 
     if not ok:
-        admin_db.bump_pending_attempt(pending_hash)
-        admin_rate_limiter.record_failure(rl_key)
+        attempts = admin_db.bump_pending_attempt(pending_hash)
+        if attempts >= MAX_PENDING_ATTEMPTS:
+            admin_db.delete_pending(pending_hash)
+        res = admin_login_guard.record_failure(totp_keys)
         _audit(request, "admin.login.failed", target=admin["username"], detail="totp", admin_username=admin["username"])
-        raise HTTPException(status_code=401, detail="验证码或恢复码错误")
+        if res["locked"]:
+            _audit(
+                request,
+                "admin.login.locked",
+                target=admin["username"],
+                detail=f"totp retry_after={res['retry_after']}s",
+                admin_username=admin["username"],
+            )
+            _raise_rate_limited(res["retry_after"], "两步验证")
+        if attempts >= MAX_PENDING_ATTEMPTS:
+            raise HTTPException(status_code=429, detail="本次验证失败次数过多，请重新输入账号密码登录")
+        rem = min(MAX_PENDING_ATTEMPTS - attempts, res["remaining_until_lock"] or MAX_PENDING_ATTEMPTS)
+        raise HTTPException(status_code=401, detail=f"验证码或恢复码错误（还可尝试 {rem} 次）")
 
     admin_db.delete_pending(pending_hash)
     admin_db.mark_admin_login(admin["id"])
-    admin_rate_limiter.reset(rl_key)
+    admin_login_guard.reset_keys([f"totp:ip_admin:{ip}:{admin['id']}", f"totp:acct:{admin['id']}"])
     _audit(request, "admin.login.success", target=admin["username"], admin_username=admin["username"])
     payload: dict[str, Any] = {"ok": True}
     if new_codes_plain is not None:
@@ -567,11 +632,26 @@ class ChangePasswordRequest(BaseModel):
 async def admin_change_password(
     req: ChangePasswordRequest, request: Request, sess: dict = Depends(require_admin)
 ):
+    sens_keys = [(f"sensitive:{sess['admin_id']}", "sensitive_admin")]
+    retry = admin_login_guard.check_keys(sens_keys)
+    if retry > 0:
+        _raise_rate_limited(retry, "密码校验")
     admin = admin_db.get_admin_by_id(sess["admin_id"])
     if not admin or not verify_password(req.current_password, admin["password_hash"]):
+        res = admin_login_guard.record_failure(sens_keys)
+        if res["locked"]:
+            _audit(
+                request,
+                "admin.login.locked",
+                target=sess["admin_username"],
+                detail=f"change_password retry_after={res['retry_after']}s",
+                admin_username=sess["admin_username"],
+            )
+            _raise_rate_limited(res["retry_after"], "密码校验")
         raise HTTPException(status_code=400, detail="当前密码错误")
     if len(req.new_password) < 8:
         raise HTTPException(status_code=400, detail="新密码至少 8 位")
+    admin_login_guard.reset_keys([f"sensitive:{sess['admin_id']}"])
     admin_db.update_admin_password(admin["id"], hash_password(req.new_password))
     admin_db.delete_admin_sessions(admin["id"])
     _audit(request, "admin.password.changed", target=admin["username"], admin_username=admin["username"])
@@ -591,9 +671,24 @@ class RegenerateRecoveryRequest(BaseModel):
 async def admin_regenerate_recovery_codes(
     req: RegenerateRecoveryRequest, request: Request, sess: dict = Depends(require_admin)
 ):
+    sens_keys = [(f"sensitive:{sess['admin_id']}", "sensitive_admin")]
+    retry = admin_login_guard.check_keys(sens_keys)
+    if retry > 0:
+        _raise_rate_limited(retry, "验证码校验")
     admin = admin_db.get_admin_by_id(sess["admin_id"])
     if not admin or not verify_totp(admin["totp_secret"], req.code):
+        res = admin_login_guard.record_failure(sens_keys)
+        if res["locked"]:
+            _audit(
+                request,
+                "admin.login.locked",
+                target=sess["admin_username"],
+                detail=f"recovery_codes retry_after={res['retry_after']}s",
+                admin_username=sess["admin_username"],
+            )
+            _raise_rate_limited(res["retry_after"], "验证码校验")
         raise HTTPException(status_code=400, detail="当前 TOTP 验证码错误")
+    admin_login_guard.reset_keys([f"sensitive:{sess['admin_id']}"])
     codes, codes_hash = generate_recovery_codes()
     admin_db.update_admin_recovery_codes(admin["id"], codes_hash)
     _audit(request, "admin.recovery_codes.regenerated", target=admin["username"], admin_username=admin["username"])

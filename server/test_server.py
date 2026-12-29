@@ -322,6 +322,71 @@ def test_standalone_bank_drilling():
     print("✅ test_standalone_bank_drilling passed")
 
 
+def test_legacy_pre_v065_db_migration_and_server_llm():
+    """回归：升级自 v0.6.4 及更早版本的旧租户库缺少 bank_course_id/chapter_order 时，
+    init_db_sync 不得在 ALTER TABLE 之前建索引而抛出 500。"""
+    import sqlite3
+
+    from server._test_support import IsolatedEnv
+    from server.main import app
+    from server.tenancy import get_tenant_db_path, reset_tenant_cache
+
+    env = IsolatedEnv().start()
+    try:
+        user, key = env.create_user("旧库用户")
+        headers = {"x-server-token": key}
+        legacy_db_path = get_tenant_db_path(user["id"])
+        legacy_db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(legacy_db_path))
+        conn.execute(
+            """CREATE TABLE question_banks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_file TEXT DEFAULT '',
+                question_count INTEGER DEFAULT 0,
+                ai_prompt TEXT DEFAULT '',
+                document_id TEXT DEFAULT '',
+                created_at TEXT,
+                updated_at TEXT,
+                raw_json TEXT
+            )"""
+        )
+        conn.commit()
+        conn.close()
+        reset_tenant_cache()
+
+        client = TestClient(app, raise_server_exceptions=False)
+        r_get = client.get("/api/relay/ai-mode", headers=headers)
+        assert r_get.status_code == 200, r_get.text
+        r_post = client.post(
+            "/api/relay/ai-mode",
+            headers=headers,
+            json={
+                "server_llm_base_url": "https://api.deepseek.com/v1",
+                "server_llm_api_key": "sk-legacy-upgrade-ok",
+                "server_llm_model": "deepseek-chat",
+                "scenes": {
+                    "vision": {"base_url": "", "model": ""},
+                    "light": {"base_url": "", "model": ""},
+                },
+            },
+        )
+        assert r_post.status_code == 200, r_post.text
+        body = r_post.json()
+        assert body["ok"] is True and body["server_llm_configured"] is True
+        assert body["server_llm_model"] == "deepseek-chat"
+        # 验证补列与索引均已创建
+        conn = sqlite3.connect(str(legacy_db_path))
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(question_banks)").fetchall()}
+        idxs = {row[1] for row in conn.execute("PRAGMA index_list(question_banks)").fetchall()}
+        conn.close()
+        assert {"bank_course_id", "chapter_order", "document_id"} <= cols
+        assert "idx_qbanks_course" in idxs
+    finally:
+        env.stop()
+    print("✅ test_legacy_pre_v065_db_migration_and_server_llm passed")
+
+
 if __name__ == "__main__":
     test_auth_and_api()
     test_tunnel()
@@ -329,4 +394,5 @@ if __name__ == "__main__":
     test_cloud_ai_and_sync()
     test_system_version_and_update()
     test_standalone_bank_drilling()
+    test_legacy_pre_v065_db_migration_and_server_llm()
     print("\n🎉 服务端核心测试全部通过！")

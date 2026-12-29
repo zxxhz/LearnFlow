@@ -362,10 +362,94 @@ def test_admin_sessions_audit_delete_and_storage():
     print("✅ test_admin_sessions_audit_delete_and_storage passed")
 
 
+def test_admin_brute_force_guard_and_recovery_codes():
+    import hashlib
+    import re
+    from server.admin_auth import (
+        RECOVERY_ALPHABET,
+        admin_login_guard,
+        totp_code,
+        verify_recovery_code,
+    )
+    from server.admin_cli import main as cli_main
+    from server.main import app
+    from server._test_support import IsolatedEnv
+
+    env = IsolatedEnv().start()
+    try:
+        ac = TestClient(app)
+        ctx = _bootstrap_admin(ac)
+        csrf = ctx["csrf"]
+
+        # 1. 新恢复码为 8 条 12 位无歧义字符（XXXX-XXXX-XXXX），且兼容旧 10 位 XXXXX-XXXXX 哈希
+        codes = ctx["recovery_codes"]
+        assert len(codes) == 8
+        pat = re.compile(rf"^[{RECOVERY_ALPHABET}]{{4}}-[{RECOVERY_ALPHABET}]{{4}}-[{RECOVERY_ALPHABET}]{{4}}$")
+        assert all(pat.match(c) for c in codes), codes
+        legacy_plain = "ABCDE-12345"
+        legacy_hash = hashlib.sha256("ABCDE12345".encode("utf-8")).hexdigest()
+        matched, rem_json = verify_recovery_code("abcde12345", json.dumps([legacy_hash]))
+        assert matched is True and json.loads(rem_json) == []
+        matched2, _ = verify_recovery_code(legacy_plain, rem_json)
+        assert matched2 is False
+
+        # 2. 密码连续失败 5 次触发持久化锁定 + Retry-After + 审计日志
+        c_bf = TestClient(app)
+        for i in range(4):
+            r = c_bf.post("/api/admin/login", json={"username": ctx["username"], "password": f"wrong-{i}"})
+            assert r.status_code == 401, r.text
+        r_lock = c_bf.post("/api/admin/login", json={"username": ctx["username"], "password": "wrong-final"})
+        assert r_lock.status_code == 429, r_lock.text
+        assert int(r_lock.headers.get("retry-after", "0")) >= 1
+        # 锁定期间即使输入正确密码也返回 429
+        r_blocked = c_bf.post("/api/admin/login", json={"username": ctx["username"], "password": ctx["password"]})
+        assert r_blocked.status_code == 429
+        # 审计日志含 admin.login.locked
+        lock_logs = ac.get("/api/admin/audit-logs?action=admin.login.locked").json()["logs"]
+        assert len(lock_logs) >= 1 and lock_logs[0]["action"] == "admin.login.locked"
+        # CLI unlock-login 可解锁（模拟重启场景：直接基于 SQLite 状态）
+        assert cli_main(["unlock-login", "--username", ctx["username"]]) == 0
+        r_ok = c_bf.post("/api/admin/login", json={"username": ctx["username"], "password": ctx["password"]})
+        assert r_ok.status_code == 200, r_ok.text
+
+        # 3. 跨多 IP 失败触发账号级锁定
+        for i in range(10):
+            admin_login_guard.record_failure([(f"login:acct:{ctx['username'].lower()}", "login_account")])
+        r_acct = c_bf.post("/api/admin/login", json={"username": ctx["username"], "password": ctx["password"]})
+        assert r_acct.status_code == 429 and int(r_acct.headers.get("retry-after", "0")) >= 1
+        admin_login_guard.clear_for_admin(username=ctx["username"])
+
+        # 4. 2FA 连续失败 5 次触发锁定，旧 pending_token 失效，重新登录也无法刷新 pending_token
+        p_totp = c_bf.post("/api/admin/login", json={"username": ctx["username"], "password": ctx["password"]}).json()["pending_token"]
+        for i in range(4):
+            rv = c_bf.post("/api/admin/login/verify", json={"pending_token": p_totp, "code": f"00000{i}"})
+            assert rv.status_code == 401 and "还可尝试" in rv.json()["detail"], rv.text
+        rv_lock = c_bf.post("/api/admin/login/verify", json={"pending_token": p_totp, "code": "999999"})
+        assert rv_lock.status_code == 429 and int(rv_lock.headers.get("retry-after", "0")) >= 1
+        # 锁定期间即便密码正确也不再签发 pending_token
+        r_no_refresh = c_bf.post("/api/admin/login", json={"username": ctx["username"], "password": ctx["password"]})
+        assert r_no_refresh.status_code == 429
+        # 即使解锁，旧 pending_token 也因达到上限而被删除
+        admin_login_guard.clear_for_admin(username=ctx["username"], admin_id=1)
+        rv_stale = c_bf.post("/api/admin/login/verify", json={"pending_token": p_totp, "code": totp_code(ctx["secret"])})
+        assert rv_stale.status_code == 400
+
+        # 5. 敏感操作 /api/admin/recovery-codes 连续 5 次输错 TOTP 触发 429
+        for i in range(4):
+            rs = ac.post("/api/admin/recovery-codes", headers={"x-csrf-token": csrf}, json={"code": f"11111{i}"})
+            assert rs.status_code == 400, rs.text
+        rs_lock = ac.post("/api/admin/recovery-codes", headers={"x-csrf-token": csrf}, json={"code": "222222"})
+        assert rs_lock.status_code == 429 and int(rs_lock.headers.get("retry-after", "0")) >= 1
+    finally:
+        env.stop()
+    print("✅ test_admin_brute_force_guard_and_recovery_codes passed")
+
+
 if __name__ == "__main__":
     test_admin_auth_csrf_and_password()
     test_users_isolation_and_privacy()
     test_homepage_filing_and_routes()
     test_tunnel_workers_scoped_per_user()
     test_admin_sessions_audit_delete_and_storage()
+    test_admin_brute_force_guard_and_recovery_codes()
     print("\n🎉 管理后台核心测试全部通过！")

@@ -5,7 +5,9 @@ import base64
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
+import math
 import os
 import secrets
 import struct
@@ -53,6 +55,26 @@ def verify_password(password: str, stored: str) -> bool:
         return hmac.compare_digest(actual, expected)
     except Exception:  # noqa: BLE001
         return False
+
+
+_DUMMY_LOCK = threading.Lock()
+_DUMMY_PASSWORD_HASH: Optional[str] = None
+
+
+def _get_dummy_password_hash() -> str:
+    global _DUMMY_PASSWORD_HASH
+    with _DUMMY_LOCK:
+        if _DUMMY_PASSWORD_HASH is None:
+            _DUMMY_PASSWORD_HASH = hash_password("learnflow-dummy-constant-time-check")
+        return _DUMMY_PASSWORD_HASH
+
+
+def verify_password_constant_time(password: str, stored: Optional[str]) -> bool:
+    """恒定耗时密码校验：账号不存在时同样跑一遍 scrypt，避免时间侧信道枚举用户名。"""
+    if not stored:
+        verify_password(password, _get_dummy_password_hash())
+        return False
+    return verify_password(password, stored)
 
 
 # ---------------- TOTP (RFC 6238) ----------------
@@ -128,13 +150,20 @@ def _recovery_hash(code: str) -> str:
     return hashlib.sha256(_canon_recovery(code).encode("utf-8")).hexdigest()
 
 
+RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
 def generate_recovery_codes(count: int = 8) -> tuple[list[str], str]:
-    """返回 (明文恢复码列表, 存库的哈希 JSON)。明文只返回一次。"""
+    """返回 (明文恢复码列表, 存库的哈希 JSON)。明文只返回一次。
+
+    新生成恢复码为 12 位无歧义字符（XXXX-XXXX-XXXX，60 bit 熵）；
+    校验侧通过 _canon_recovery 自动向后兼容旧版 10 位 XXXXX-XXXXX 哈希。
+    """
     plain: list[str] = []
     hashed: list[str] = []
     for _ in range(count):
-        raw = secrets.token_hex(5).upper()
-        code = f"{raw[:5]}-{raw[5:]}"
+        raw = "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(12))
+        code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
         plain.append(code)
         hashed.append(_recovery_hash(code))
     return plain, json.dumps(hashed)
@@ -189,10 +218,37 @@ def is_https_request(request: Request) -> bool:
     return proto == "https"
 
 
+def _is_trusted_proxy_peer(peer_host: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(peer_host)
+        return addr.is_loopback or addr.is_private
+    except ValueError:
+        return False
+
+
+def _parse_valid_ip(raw: str) -> Optional[str]:
+    cand = (raw or "").strip()
+    if not cand:
+        return None
+    try:
+        return str(ipaddress.ip_address(cand))
+    except ValueError:
+        return None
+
+
 def client_ip_of(request: Request) -> str:
-    if request.client and request.client.host:
-        return str(request.client.host)
-    return "unknown"
+    peer = str(request.client.host) if request.client and request.client.host else "unknown"
+    trust_env = (os.getenv("TRUST_PROXY_HEADERS") or "").strip().lower()
+    if trust_env in ("1", "true", "yes") and _is_trusted_proxy_peer(peer):
+        real_ip = _parse_valid_ip(request.headers.get("x-real-ip") or "")
+        if real_ip:
+            return real_ip
+        xff = request.headers.get("x-forwarded-for") or ""
+        if xff:
+            first = _parse_valid_ip(xff.split(",")[0])
+            if first:
+                return first
+    return peer
 
 
 # ---------------- 首次启动初始化码 ----------------
@@ -222,8 +278,167 @@ def clear_setup_token_cache() -> None:
         _setup_token_cache.clear()
 
 
-# ---------------- 登录限速 ----------------
-admin_rate_limiter = FailureRateLimiter(max_failures=8, window_seconds=300.0)
+# ---------------- 登录防爆破持久化守卫 ----------------
+LOCKOUT_POLICIES: dict[str, dict[str, Any]] = {
+    "login_ip_user": {
+        "decay_seconds": 1800.0,
+        "tiers": ((5, 60), (8, 300), (12, 900), (15, 3600)),
+    },
+    "login_account": {
+        "decay_seconds": 3600.0,
+        "tiers": ((10, 300), (15, 900), (20, 3600)),
+    },
+    "login_ip": {
+        "decay_seconds": 1800.0,
+        "tiers": ((15, 300), (30, 1800)),
+    },
+    "totp_ip_admin": {
+        "decay_seconds": 1800.0,
+        "tiers": ((5, 300), (8, 900), (12, 3600)),
+    },
+    "totp_account": {
+        "decay_seconds": 3600.0,
+        "tiers": ((8, 300), (12, 900), (16, 3600)),
+    },
+    "setup_ip": {
+        "decay_seconds": 1800.0,
+        "tiers": ((5, 300), (10, 1800)),
+    },
+    "sensitive_admin": {
+        "decay_seconds": 1800.0,
+        "tiers": ((5, 300), (10, 900)),
+    },
+}
+
+
+def format_wait_zh(seconds: int) -> str:
+    s = max(1, int(seconds))
+    if s < 60:
+        return f"{s} 秒"
+    if s < 3600:
+        m, rem = divmod(s, 60)
+        return f"{m} 分钟" if rem == 0 else f"{m} 分 {rem} 秒"
+    h, rem = divmod(s, 3600)
+    m = rem // 60
+    return f"{h} 小时" if m == 0 else f"{h} 小时 {m} 分钟"
+
+
+class PersistentLoginGuard:
+    """持久化到 admin.db 的多维度阶梯式防爆破守卫。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._op_count = 0
+
+    def _maybe_purge(self, now: float) -> None:
+        self._op_count += 1
+        if self._op_count >= 200:
+            self._op_count = 0
+            admin_db.purge_expired_login_guards(now - 7200.0)
+
+    def check_keys(self, keys: list[tuple[str, str]]) -> int:
+        now = time.time()
+        max_retry = 0
+        with self._lock:
+            for guard_key, _policy_name in keys:
+                rec = admin_db.get_login_guard(guard_key)
+                if not rec:
+                    continue
+                locked_until = float(rec.get("locked_until") or 0.0)
+                if locked_until > now:
+                    retry = int(math.ceil(locked_until - now))
+                    if retry > max_retry:
+                        max_retry = retry
+        return max_retry
+
+    def record_failure(self, keys: list[tuple[str, str]]) -> dict[str, Any]:
+        now = time.time()
+        max_retry = 0
+        min_remaining: Optional[int] = None
+        with self._lock:
+            self._maybe_purge(now)
+            for guard_key, policy_name in keys:
+                policy = LOCKOUT_POLICIES[policy_name]
+                decay = float(policy["decay_seconds"])
+                tiers: tuple[tuple[int, int], ...] = policy["tiers"]
+
+                rec = admin_db.get_login_guard(guard_key)
+                if (
+                    not rec
+                    or (
+                        float(rec["locked_until"]) <= now
+                        and (now - float(rec["last_failed_at"])) > decay
+                    )
+                ):
+                    failures = 1
+                    first_failed_at = now
+                else:
+                    failures = int(rec["failures"]) + 1
+                    first_failed_at = float(rec["first_failed_at"]) or now
+
+                lock_secs = 0
+                for threshold, secs in tiers:
+                    if failures >= threshold:
+                        lock_secs = secs
+                locked_until = now + lock_secs if lock_secs > 0 else 0.0
+                if lock_secs > 0 and lock_secs > max_retry:
+                    max_retry = lock_secs
+
+                first_threshold = tiers[0][0]
+                if failures < first_threshold:
+                    rem = first_threshold - failures
+                    if min_remaining is None or rem < min_remaining:
+                        min_remaining = rem
+                else:
+                    min_remaining = 0
+
+                admin_db.upsert_login_guard(
+                    guard_key=guard_key,
+                    failures=failures,
+                    first_failed_at=first_failed_at,
+                    last_failed_at=now,
+                    locked_until=locked_until,
+                )
+        return {
+            "locked": max_retry > 0,
+            "retry_after": int(max_retry),
+            "remaining_until_lock": 0 if max_retry > 0 else (min_remaining or 0),
+        }
+
+    def reset_keys(self, keys: list[str]) -> None:
+        with self._lock:
+            for guard_key in keys:
+                admin_db.delete_login_guard(guard_key)
+
+    def clear(self, prefix: str = "") -> int:
+        with self._lock:
+            return admin_db.clear_login_guards(prefix=prefix)
+
+    def clear_for_admin(self, username: str = "", admin_id: Optional[int] = None) -> int:
+        patterns: list[str] = []
+        uname = (username or "").strip().lower()
+        if uname:
+            patterns.append(f"login:acct:{uname}")
+            patterns.append(f"login:ip_user:%:{uname}")
+        if admin_id is not None:
+            patterns.append(f"totp:acct:{int(admin_id)}")
+            patterns.append(f"totp:ip_admin:%:{int(admin_id)}")
+            patterns.append(f"sensitive:{int(admin_id)}")
+        if not patterns:
+            return 0
+        with self._lock:
+            return admin_db.clear_login_guards_matching(patterns)
+
+    # 兼容旧调用接口
+    def is_blocked(self, guard_key: str) -> bool:
+        return self.check_keys([(guard_key, "login_ip_user")]) > 0
+
+    def reset(self, guard_key: str) -> None:
+        self.reset_keys([guard_key])
+
+
+admin_login_guard = PersistentLoginGuard()
+admin_rate_limiter = admin_login_guard
 
 
 # ---------------- FastAPI 依赖 ----------------

@@ -447,7 +447,6 @@ class RelayDatabase:
                 updated_at TEXT,
                 raw_json TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_qbanks_course ON question_banks(bank_course_id);
 
             CREATE TABLE IF NOT EXISTS bank_questions (
                 id TEXT PRIMARY KEY,

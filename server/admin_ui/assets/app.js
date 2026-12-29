@@ -14,7 +14,51 @@
     recoveryCodesRemaining: null,
     auditFilter: "",
     updateProbeTimer: null,
+    lockoutTimer: null,
   };
+
+  function clearLockoutTimer() {
+    if (state.lockoutTimer) {
+      clearInterval(state.lockoutTimer);
+      state.lockoutTimer = null;
+    }
+  }
+
+  function formatCountdown(secs) {
+    var s = Math.max(0, Math.ceil(Number(secs) || 0));
+    var m = Math.floor(s / 60);
+    var rem = s % 60;
+    return m + ":" + (rem < 10 ? "0" : "") + rem;
+  }
+
+  function applyLockoutCountdown(btn, alertEl, seconds, restoreText, baseMsg) {
+    clearLockoutTimer();
+    var remaining = Math.max(1, Math.ceil(Number(seconds) || 0));
+    var update = function () {
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "已锁定（" + formatCountdown(remaining) + "）";
+      }
+      if (alertEl && baseMsg) {
+        setAlert(alertEl, baseMsg);
+      }
+    };
+    update();
+    state.lockoutTimer = setInterval(function () {
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearLockoutTimer();
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = restoreText;
+        }
+        return;
+      }
+      if (btn) {
+        btn.textContent = "已锁定（" + formatCountdown(remaining) + "）";
+      }
+    }, 1000);
+  }
 
   function fmtBytes(bytes) {
     var b = Number(bytes || 0);
@@ -154,7 +198,12 @@
         state.csrf = "";
         renderLogin("登录会话已过期，请重新登录");
       }
-      throw new Error(typeof detail === "string" ? detail : "请求失败 (HTTP " + res.status + ")");
+      var err = new Error(typeof detail === "string" ? detail : "请求失败 (HTTP " + res.status + ")");
+      err.status = res.status;
+      var retryHeader = res.headers && res.headers.get ? res.headers.get("Retry-After") : null;
+      var retryParsed = retryHeader ? parseInt(retryHeader, 10) : NaN;
+      if (!isNaN(retryParsed) && retryParsed > 0) err.retryAfter = retryParsed;
+      throw err;
     }
     return data || {};
   }
@@ -477,6 +526,7 @@
 
   // ---------------- 登录 / 首次初始化 / 2FA ----------------
   function wrapAuth(innerHtml, opts) {
+    clearLockoutTimer();
     opts = opts || {};
     appEl.innerHTML =
       '<div class="auth-shell"><div class="auth-wrap' + (opts.wide ? " wide" : "") + '">' +
@@ -554,9 +604,13 @@
           renderLogin("服务端返回了未知的登录步骤");
         }
       } catch (e) {
-        setAlert(alertEl, e.message || "登录失败");
-        btn.disabled = false;
-        btn.textContent = "继续验证";
+        if (e && e.status === 429 && e.retryAfter > 0) {
+          applyLockoutCountdown(btn, alertEl, e.retryAfter, "继续验证", e.message || "登录已临时锁定");
+        } else {
+          setAlert(alertEl, e.message || "登录失败");
+          btn.disabled = false;
+          btn.textContent = "继续验证";
+        }
       }
     });
   }
@@ -564,11 +618,11 @@
   function renderTotpStep(pending) {
     wrapAuth(
       '<div class="auth-head"><h1 class="card-title">两步验证</h1>' +
-      '<p class="card-desc">输入验证器中的 6 位动态码，或使用一个未用过的恢复码。</p></div>' +
+      '<p class="card-desc">输入验证器中的 6 位动态码，或使用一个 12 位一次性恢复码（如 XXXX-XXXX-XXXX）。</p></div>' +
       '<div class="form-alert"></div>' +
       '<form id="totp-form">' +
       '<div class="form-row"><label for="totp-code">动态码或恢复码</label>' +
-      '<input id="totp-code" class="code-input" type="text" inputmode="text" autocomplete="one-time-code" placeholder="000000" required autofocus></div>' +
+      '<input id="totp-code" class="code-input" type="text" inputmode="text" autocomplete="one-time-code" placeholder="6 位动态码或恢复码" required autofocus></div>' +
       '<div class="right mt-4"><button class="btn secondary" type="button" id="totp-back">返回登录</button>' +
       '<button class="btn" type="submit" id="totp-submit">验证并登录</button></div>' +
       "</form>"
@@ -589,9 +643,13 @@
         });
         afterAuthSuccess(res, function () { renderShell(); });
       } catch (e) {
-        setAlert(alertEl, e.message || "验证失败");
-        btn.disabled = false;
-        btn.textContent = "验证并登录";
+        if (e && e.status === 429 && e.retryAfter > 0) {
+          applyLockoutCountdown(btn, alertEl, e.retryAfter, "验证并登录", e.message || "验证已临时锁定");
+        } else {
+          setAlert(alertEl, e.message || "验证失败");
+          btn.disabled = false;
+          btn.textContent = "验证并登录";
+        }
       }
     });
   }
@@ -678,9 +736,13 @@
         });
         renderEnroll(res, "/setup/verify", "完成绑定并进入后台");
       } catch (e) {
-        setAlert(alertEl, e.message || "初始化失败");
-        btn.disabled = false;
-        btn.textContent = "创建账号并绑定 2FA";
+        if (e && e.status === 429 && e.retryAfter > 0) {
+          applyLockoutCountdown(btn, alertEl, e.retryAfter, "创建账号并绑定 2FA", e.message || "初始化已临时锁定");
+        } else {
+          setAlert(alertEl, e.message || "初始化失败");
+          btn.disabled = false;
+          btn.textContent = "创建账号并绑定 2FA";
+        }
       }
     });
   }
@@ -733,9 +795,13 @@
         });
         afterAuthSuccess(res, renderShell);
       } catch (e) {
-        setAlert(alertEl, e.message || "验证失败");
-        btn.disabled = false;
-        btn.textContent = submitLabel || "验证并绑定";
+        if (e && e.status === 429 && e.retryAfter > 0) {
+          applyLockoutCountdown(btn, alertEl, e.retryAfter, submitLabel || "验证并绑定", e.message || "验证已临时锁定");
+        } else {
+          setAlert(alertEl, e.message || "验证失败");
+          btn.disabled = false;
+          btn.textContent = submitLabel || "验证并绑定";
+        }
       }
     });
   }
@@ -768,6 +834,7 @@
   });
 
   function renderShell() {
+    clearLockoutTimer();
     appEl.innerHTML =
       '<div class="topbar-wrap">' +
       '<header class="topbar">' +
@@ -1262,6 +1329,7 @@
     "admin.setup.completed": "完成 2FA 绑定",
     "admin.login.success": "管理员登录",
     "admin.login.failed": "登录失败",
+    "admin.login.locked": "触发防爆破锁定",
     "admin.logout": "退出登录",
     "admin.password.changed": "修改密码",
     "admin.recovery_codes.regenerated": "重新生成恢复码",
@@ -1349,7 +1417,7 @@
       }
       var rows = logs.map(function (item) {
         var label = AUDIT_LABELS[item.action] || item.action;
-        var isFail = item.action === "admin.login.failed";
+        var isFail = item.action === "admin.login.failed" || item.action === "admin.login.locked";
         var actionHtml = isFail
           ? '<span class="badge danger">' + esc(label) + "</span>"
           : esc(label);

@@ -60,7 +60,6 @@ export default function RelaySettingsCard() {
   const [enabled, setEnabled] = useState(false);
   const [serverUrl, setServerUrl] = useState("");
   const [token, setToken] = useState("");
-  const [showToken, setShowToken] = useState(false);
   const [autoSync, setAutoSync] = useState(true);
   const [aiMode, setAiMode] = useState<RelayAiMode>("auto");
 
@@ -82,7 +81,6 @@ export default function RelaySettingsCard() {
   const [serverLlmBaseUrl, setServerLlmBaseUrl] = useState("");
   const [serverLlmApiKey, setServerLlmApiKey] = useState("");
   const [serverLlmModel, setServerLlmModel] = useState("");
-  const [showServerKey, setShowServerKey] = useState(false);
   const [serverLlmMaskedKey, setServerLlmMaskedKey] = useState("");
   const [serverLlmTesting, setServerLlmTesting] = useState(false);
   const [serverLlmTestResult, setServerLlmTestResult] = useState<ServerLLMTestResult | null>(null);
@@ -566,56 +564,20 @@ export default function RelaySettingsCard() {
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                   中转鉴权 Token
                 </label>
-                <div className="relative">
-                  <Input
-                    type={showToken ? "text" : "password"}
-                    value={token}
-                    onChange={(e) => setToken(e.target.value)}
-                    placeholder={
-                      config?.has_server_token
-                        ? `已保存 (${config.server_token_masked || "****"})，留空则不修改`
-                        : "留空则表示自建服务器免鉴权"
-                    }
-                    disabled={!enabled}
-                    className={`pr-10 ${!enabled ? "opacity-60 bg-gray-50 dark:bg-gray-800" : ""}`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowToken(!showToken)}
-                    disabled={!enabled}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition p-1"
-                    title={showToken ? "隐藏 Token" : "显示 Token"}
-                    aria-label={showToken ? "隐藏 Token" : "显示 Token"}
-                  >
-                    {showToken ? (
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l18 18"
-                        />
-                      </svg>
-                    ) : (
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                        />
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
-                        />
-                      </svg>
-                    )}
-                  </button>
-                </div>
+                <Input
+                  type="password"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder={
+                    config?.has_server_token
+                      ? config.server_token_masked || "****"
+                      : "留空则表示自建服务器免鉴权"
+                  }
+                  disabled={!enabled}
+                  className={!enabled ? "opacity-60 bg-gray-50 dark:bg-gray-800" : ""}
+                />
                 <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">
-                  若云端服务器未开启访问密钥校验，可留空；密码输入框支持明暗切换。
+                  若云端服务器未开启访问密钥校验，可留空；留空保存表示不修改已存密钥。
                 </p>
               </div>
             </div>
@@ -821,6 +783,12 @@ export default function RelaySettingsCard() {
 
             {serverLlmOpen && (
               <div className="mt-3 space-y-3 pt-3 border-t border-gray-200/60 dark:border-gray-800">
+                {enabled && serverLlmConfig && serverLlmConfig.ok === false && serverLlmConfig.message && (
+                  <div className="rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 p-2.5 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
+                    <span className="shrink-0">⚠️</span>
+                    <span>获取云端配置失败：{serverLlmConfig.message}</span>
+                  </div>
+                )}
                 {/* 快捷预设 */}
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs text-gray-500 dark:text-gray-400">快捷预设:</span>
@@ -856,24 +824,12 @@ export default function RelaySettingsCard() {
                     <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">
                       API Key
                     </label>
-                    <div className="relative">
-                      <Input
-                        type={showServerKey ? "text" : "password"}
-                        value={serverLlmApiKey}
-                        onChange={(e) => setServerLlmApiKey(e.target.value)}
-                        placeholder={
-                          serverLlmMaskedKey ? `已配置: ${serverLlmMaskedKey}` : "sk-..."
-                        }
-                        className="pr-10"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowServerKey(!showServerKey)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 transition text-xs"
-                      >
-                        {showServerKey ? "隐藏" : "显示"}
-                      </button>
-                    </div>
+                    <Input
+                      type="password"
+                      value={serverLlmApiKey}
+                      onChange={(e) => setServerLlmApiKey(e.target.value)}
+                      placeholder={serverLlmMaskedKey || "sk-..."}
+                    />
                   </div>
 
                   <div>
@@ -971,7 +927,7 @@ export default function RelaySettingsCard() {
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                           <Input type="text" value={visionBaseUrl} onChange={(e) => setVisionBaseUrl(e.target.value)} placeholder="Base URL（留空继承主配置）" />
-                          <Input type="password" value={visionApiKey} onChange={(e) => setVisionApiKey(e.target.value)} placeholder={visionMaskedKey ? `已配置: ${visionMaskedKey}` : "API Key（留空继承）"} />
+                          <Input type="password" value={visionApiKey} onChange={(e) => setVisionApiKey(e.target.value)} placeholder={visionMaskedKey || "API Key（留空继承）"} />
                           <Input type="text" value={visionModel} onChange={(e) => setVisionModel(e.target.value)} placeholder="如 gpt-4o-mini / qwen-vl-plus" />
                         </div>
                         {sceneTestResult?.scene === "vision" && (
@@ -999,7 +955,7 @@ export default function RelaySettingsCard() {
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                           <Input type="text" value={lightBaseUrl} onChange={(e) => setLightBaseUrl(e.target.value)} placeholder="Base URL（留空继承主配置）" />
-                          <Input type="password" value={lightApiKey} onChange={(e) => setLightApiKey(e.target.value)} placeholder={lightMaskedKey ? `已配置: ${lightMaskedKey}` : "API Key（留空继承）"} />
+                          <Input type="password" value={lightApiKey} onChange={(e) => setLightApiKey(e.target.value)} placeholder={lightMaskedKey || "API Key（留空继承）"} />
                           <Input type="text" value={lightModel} onChange={(e) => setLightModel(e.target.value)} placeholder="如 glm-4-flash" />
                         </div>
                         {sceneTestResult?.scene === "light" && (

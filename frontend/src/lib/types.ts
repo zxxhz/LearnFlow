@@ -1335,6 +1335,8 @@ export interface ServerLLMSceneConfig {
 }
 
 export interface ServerLLMConfig {
+  ok?: boolean;
+  message?: string;
   ai_mode: RelayAiMode;
   effective_ai_mode?: RelayEffectiveAiMode;
   ai_available?: boolean;
