@@ -21,6 +21,7 @@ import { useFontSize } from "../../lib/fontSize";
 import AssistantPanel from "../../components/AssistantPanel";
 import { markPageAssistantOpen } from "../../lib/pageAssistant";
 import BankQuestionCard from "./BankQuestionCard";
+import { WrongQuestionItem } from "./BankDrillPage";
 import BankReciteView from "./BankReciteView";
 import BankExamView from "./BankExamView";
 import BankWrongPanel from "./BankWrongPanel";
@@ -56,6 +57,7 @@ import type {
   BankQuestion,
   BankRound,
   BankRoundMode,
+  BankWrongQuestion,
 } from "../../lib/types";
 
 const SIZES = [10, 20, 50];
@@ -229,6 +231,55 @@ export default function BankCourseDetailPage() {
     qc.invalidateQueries({ queryKey: ["banks"] });
     qc.invalidateQueries({ queryKey: ["bank-course-wrong", cid] });
   }, [qc, cid]);
+
+  const handleQuestionUpdated = useCallback(
+    (updatedQ: BankQuestion, updatedRes?: BankAttemptResult | null) => {
+      const q = updatedQ as BankQuestion & Partial<BankWrongQuestion>;
+      setRound((prev) =>
+        prev
+          ? {
+              ...prev,
+              questions: prev.questions.map((item) =>
+                item.id === updatedQ.id
+                  ? { ...updatedQ, bank_name: updatedQ.bank_name || item.bank_name }
+                  : item,
+              ),
+            }
+          : prev,
+      );
+      if (updatedRes) {
+        setResults((prev) => ({ ...prev, [updatedQ.id]: updatedRes }));
+      } else {
+        setResults((prev) => {
+          const old = prev[updatedQ.id];
+          if (!old) return prev;
+          return {
+            ...prev,
+            [updatedQ.id]: {
+              ...old,
+              answer: q.answer ?? old.answer,
+              correct_answer:
+                q.answer_raw ||
+                (q.qtype === "judge"
+                  ? q.answer === "A"
+                    ? "正确"
+                    : "错误"
+                  : (q.answer ?? old.answer).replace(/,/g, "、")),
+              answer_raw: q.answer_raw ?? old.answer_raw,
+              explanation: q.explanation ?? old.explanation,
+            },
+          };
+        });
+      }
+      invalidateAll();
+      setToastMsg(
+        updatedRes?.passed
+          ? "题目已修正！作答已重新校准为「回答正确」，自动移出错题池"
+          : "题目内容与选项已成功更新！",
+      );
+    },
+    [invalidateAll],
+  );
 
   const chapters = course?.chapters ?? [];
   const standaloneBanks = useMemo(
@@ -500,6 +551,7 @@ export default function BankCourseDetailPage() {
           ["bank-course-wrong", cid],
         ]}
         fontSize={drillFontSize}
+        onFontSizeChange={setDrillFontSize}
         onExit={() => {
           setExamState(null);
           setExamDraft(loadExamDraft(examScope));
@@ -536,26 +588,51 @@ export default function BankCourseDetailPage() {
           答错 <span className="font-bold text-red-600 dark:text-red-400">{roundWrong.length}</span> 题。
         </p>
         {roundWrong.length > 0 && (
-          <div className="mt-4 space-y-2">
+          <div
+            className="mt-4 space-y-3 drill-content-root"
+            style={{ "--drill-font-size": `${drillFontSize}px` } as React.CSSProperties}
+          >
             <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">本轮错题（已自动入池）</h2>
             {roundWrong.map((q) => (
-              <div
+              <WrongQuestionItem
                 key={q.id}
-                className="rounded-xl border border-red-200 bg-white p-3 text-xs dark:border-red-900/60 dark:bg-gray-900"
-              >
-                <div className="flex flex-wrap items-center gap-2 text-gray-400">
-                  {q.bank_name && <Badge color="blue">📑 {q.bank_name}</Badge>}
-                  <span>第 {q.seq} 题</span>
-                </div>
-                <p className="mt-1 font-medium text-gray-900 dark:text-gray-100">{q.title}</p>
-                <p className="mt-1 text-gray-500 dark:text-gray-400">
-                  正确答案：<span className="font-semibold text-green-700 dark:text-green-400">{results[q.id]?.correct_answer}</span>
-                  {" · "}你的作答：{results[q.id]?.user_answer || "（未填）"}
-                </p>
-              </div>
+                question={q}
+                result={results[q.id]}
+                initialAiExplain={aiExplains[q.id] || q.ai_explanation}
+                bankId={q.bank_id || examScope}
+                shuffle={shuffle}
+                onAiExplained={(text) => setAiExplains((prev) => ({ ...prev, [q.id]: text }))}
+                onQuestionUpdated={handleQuestionUpdated}
+                onMarked={(qId, updated) => {
+                  setRound((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          questions: prev.questions.map((item) =>
+                            item.id === qId
+                              ? {
+                                  ...item,
+                                  is_favorite: updated.is_favorite,
+                                  is_key: updated.is_key,
+                                  is_slain: updated.is_slain,
+                                  mastered: updated.mastered,
+                                }
+                              : item,
+                          ),
+                        }
+                      : prev,
+                  );
+                  invalidateAll();
+                }}
+                onRegraded={(qId, r) => {
+                  setResults((prev) => ({ ...prev, [qId]: r }));
+                  invalidateAll();
+                }}
+              />
             ))}
           </div>
         )}
+        <Toast message={toastMsg} onDone={() => setToastMsg("")} />
         <div className="mt-6 flex flex-wrap items-center gap-2">
           <Button
             disabled={start.isPending}
@@ -638,6 +715,8 @@ export default function BankCourseDetailPage() {
               setResults((prev) => ({ ...prev, [current.id]: _r }));
               invalidateAll();
             }}
+            onQuestionUpdated={handleQuestionUpdated}
+            onNext={() => setIdx((i) => i + 1)}
             onAskAssistant={(userAnswer, judgeStatus) =>
               openAssistant(
                 {
@@ -1143,11 +1222,11 @@ export default function BankCourseDetailPage() {
                   </div>
                   <Button
                     variant="secondary"
-                    disabled={start.isPending || activeChapterIds.length === 0 || s.wrong_count === 0}
-                    title={s.wrong_count === 0 ? "当前没有错题" : undefined}
+                    disabled={start.isPending || activeChapterIds.length === 0 || (s.today_wrong_count ?? s.wrong_count ?? 0) === 0}
+                    title={(s.today_wrong_count ?? s.wrong_count ?? 0) === 0 ? "今日暂无错题" : undefined}
                     onClick={() => start.mutate({ mode: "today_wrong" })}
                   >
-                    {s.wrong_count === 0 ? "今日无错题" : "今日错题"}
+                    {(s.today_wrong_count ?? s.wrong_count ?? 0) === 0 ? "今日无错题" : "今日错题"}
                   </Button>
                   <Button
                     variant="secondary"

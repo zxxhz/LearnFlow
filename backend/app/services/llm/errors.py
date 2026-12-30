@@ -16,13 +16,13 @@ class LLMError(Exception):
 class LLMNotConfiguredError(LLMError):
     def __init__(self):
         super().__init__(
-            "尚未配置 LLM 服务，请先到「设置」页填写 base_url、API Key 和模型名。"
+            "尚未配置 LLM 服务，请先到「设置」页填写服务地址（Base URL）、API Key 和模型名。"
         )
 
 
 class LLMConnectionError(LLMError):
     def __init__(self, detail: str = ""):
-        super().__init__("无法连接到 LLM 服务，请检查 base_url 与网络。", detail)
+        super().__init__("无法连接到 LLM 服务，请检查服务地址（Base URL）与网络。", detail)
 
 
 class LLMAuthError(LLMError):

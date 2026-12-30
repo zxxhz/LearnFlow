@@ -34,6 +34,7 @@ export default function BankQuestionCard({
   shuffle = false,
   onMarked,
   onOverlayOpenChange,
+  onNext,
 }: {
   question: BankQuestion;
   onAnswered: (result: BankAttemptResult, picked: string[]) => void;
@@ -53,6 +54,8 @@ export default function BankQuestionCard({
   onMarked?: (updatedQ: BankQuestion) => void;
   /** 打开 AI 解析 / 纠错弹窗等浮层时通知父级（速刷倒计时据此暂停自动跳题） */
   onOverlayOpenChange?: (open: boolean) => void;
+  /** 已判分后按 Enter/→ 快捷进入下一题 */
+  onNext?: () => void;
 }) {
   const [curQuestion, setCurQuestion] = useState(question);
   useEffect(() => {
@@ -124,6 +127,52 @@ export default function BankQuestionCard({
   const [aiStreaming, setAiStreaming] = useState(false);
   const [aiText, setAiText] = useState(existingAi);
   const [aiError, setAiError] = useState("");
+
+  // 统一键盘快捷键：1-8/A-H 选选项，Enter 提交/下一题，→ 下一题（避开输入框与浮层）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (editModalOpen || regradeConflict) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!result && !pending && !essay) {
+        const key = e.key.toUpperCase();
+        let targetOptLetter: string | null = null;
+        if (/^[1-8]$/.test(key)) {
+          const optIdx = Number(key) - 1;
+          if (optIdx >= 0 && optIdx < opts.length) targetOptLetter = opts[optIdx].letter;
+        } else if (/^[A-H]$/.test(key)) {
+          if (opts.some((o) => o.letter === key)) targetOptLetter = key;
+        }
+        if (targetOptLetter) {
+          e.preventDefault();
+          toggle(targetOptLetter);
+          return;
+        }
+        if (e.key === "Enter" && picked.length > 0 && target?.tagName !== "BUTTON") {
+          e.preventDefault();
+          void submit();
+        }
+        return;
+      }
+      if (result && !result.grade_pending && onNext && (e.key === "Enter" || e.key === "ArrowRight")) {
+        if (e.key === "Enter" && target?.tagName === "BUTTON") return;
+        e.preventDefault();
+        onNext();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result, pending, essay, picked, opts, editModalOpen, regradeConflict, onNext]);
 
   // 速刷模式：AI 解析展开或纠错弹窗打开时通知父级暂停自动下一题
   const overlayOpen = aiOpen || editModalOpen;
@@ -516,9 +565,12 @@ export default function BankQuestionCard({
             <MarkdownLite text={result.correct_answer || "（暂无参考答案）"} className="msg-md prose prose-sm max-w-none dark:prose-invert" />
           </div>
           {result.explanation && (
-            <p className="drill-explanation-text mt-2 whitespace-pre-wrap leading-relaxed text-gray-600 dark:text-gray-400">
-              {result.explanation}
-            </p>
+            <div className="drill-explanation-text mt-2 leading-relaxed text-gray-600 dark:text-gray-400">
+              <MarkdownLite
+                text={result.explanation}
+                className="msg-md prose prose-sm max-w-none dark:prose-invert"
+              />
+            </div>
           )}
           <div className="mt-3 flex flex-wrap items-center gap-2">
                 <Button disabled={selfGrading} onClick={() => submitSelfGrade(true)}>
@@ -576,9 +628,12 @@ export default function BankQuestionCard({
             </button>
           </div>
           {result.explanation && (
-            <p className="drill-explanation-text mt-1.5 whitespace-pre-wrap leading-relaxed text-gray-600 dark:text-gray-400">
-              {result.explanation}
-            </p>
+            <div className="drill-explanation-text mt-1.5 leading-relaxed text-gray-600 dark:text-gray-400">
+              <MarkdownLite
+                text={result.explanation}
+                className="msg-md prose prose-sm max-w-none dark:prose-invert"
+              />
+            </div>
           )}
 
           {/* 回答错误时：提供 AI 深度流式解答 */}
@@ -736,6 +791,11 @@ export default function BankQuestionCard({
         </div>
       )}
       <ErrorText>{error}</ErrorText>
+      {!essay && (
+        <div className="mt-2.5 text-[11px] text-gray-400 dark:text-gray-500">
+          快捷键：{result ? "Enter / → 下一题" : "1–8 或 A–H 选答案 · Enter 提交"}
+        </div>
+      )}
 
       <EditQuestionModal
         open={editModalOpen}

@@ -64,10 +64,11 @@ export function Textarea(
 
 export function Select(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
   const { className = "", ...rest } = props;
+  const hasWidth = /(?:^|\s)!?(?:[a-z-]+:)*w-/.test(className);
   return (
     <select
       {...rest}
-      className={`w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 px-3 py-2 text-sm outline-none focus:border-brand-500 dark:focus:border-brand-400 ${className}`}
+      className={`${hasWidth ? "" : "w-full "}rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 px-3 py-2 text-sm outline-none focus:border-brand-500 dark:focus:border-brand-400 ${className}`}
     />
   );
 }

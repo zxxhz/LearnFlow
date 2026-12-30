@@ -1179,6 +1179,11 @@ def _count_by(questions: list[dict], key: str) -> dict:
     return out
 
 
+def _has_answer_for_drill(q: BankQuestion) -> bool:
+    """非背题抽轮过滤：主观题允许空参考答案自查，客观题缺答案无法判分。"""
+    return q.qtype == QUESTION_ESSAY or bool((q.answer or "").strip())
+
+
 def judge_answer(qtype: str, answer: str, submitted: list[str]) -> bool:
     """判分纯函数：提交字母集合与正确答案集合比对（single/judge/multi 统一）。
 
@@ -1886,6 +1891,9 @@ async def bank_stats(db: AsyncSession, bank: QuestionBank) -> dict:
 
 async def _bank_stats_snapshot(db: AsyncSession, bank: QuestionBank) -> dict:
     # 每题最近一次作答（窗口函数取 rn=1，按时间倒序保证是"最近"而非"最早"）
+    from app.services.prefs import local_date_of, local_today, parse_dt
+
+    today = local_today()
     rn = func.row_number().over(
         partition_by=BankAttempt.question_id, order_by=BankAttempt.created_at.desc()
     ).label("rn")
@@ -1894,13 +1902,17 @@ async def _bank_stats_snapshot(db: AsyncSession, bank: QuestionBank) -> dict:
             BankAttempt.question_id.label("qid"),
             BankAttempt.passed.label("ok"),
             BankAttempt.is_doubtful.label("is_doubtful"),
+            BankAttempt.created_at.label("created_at"),
             rn,
         )
         .where(BankAttempt.bank_id == bank.id, BankAttempt.is_revoked.is_(False))
         .subquery()
     )
     latest = (
-        select(ranked.c.qid, ranked.c.ok, ranked.c.is_doubtful).where(ranked.c.rn == 1).subquery().alias("latest")
+        select(ranked.c.qid, ranked.c.ok, ranked.c.is_doubtful, ranked.c.created_at)
+        .where(ranked.c.rn == 1)
+        .subquery()
+        .alias("latest")
     )
 
     # 总作答次数与正确次数（全量 attempt 聚合，排除已撤回）
@@ -1997,6 +2009,21 @@ async def _bank_stats_snapshot(db: AsyncSession, bank: QuestionBank) -> dict:
         # 按指纹去重计数：与 draw_round("new") 的候选池口径一致（重复题算 1 道）
         new_count = len({key for key in fp_by_id.values() if key not in answered_fp})
 
+    # 今日错题计数：与 draw_round("today_wrong") 同口径（最近一次未撤回在本地今天且未过或存疑）
+    today_wrong_count = 0
+    if wrong_count:
+        today_wrong_rows = (
+            await db.execute(
+                select(latest.c.qid, latest.c.created_at).where(
+                    or_(latest.c.ok.is_(False), latest.c.is_doubtful.is_(True))
+                )
+            )
+        ).all()
+        for r in today_wrong_rows:
+            created = parse_dt(r.created_at) if r.created_at else None
+            if created is not None and local_date_of(created) == today:
+                today_wrong_count += 1
+
     return {
         "question_count": question_count,
         "answered": answered,
@@ -2005,6 +2032,7 @@ async def _bank_stats_snapshot(db: AsyncSession, bank: QuestionBank) -> dict:
         "correct": correct_latest,
         "accuracy": round(correct_attempts / total_attempts * 100, 1) if total_attempts else 0,
         "wrong_count": wrong_count,
+        "today_wrong_count": today_wrong_count,
         "by_type": by_type,
         "mastered_count": mastered_count,
         "key_count": key_count,
@@ -2027,6 +2055,7 @@ async def bulk_bank_stats(db: AsyncSession, bank_ids: list[str]) -> dict[str, di
             "correct": 0,
             "accuracy": 0,
             "wrong_count": 0,
+            "today_wrong_count": 0,
             "by_type": {},
             "mastered_count": 0,
             "key_count": 0,
@@ -2038,6 +2067,9 @@ async def bulk_bank_stats(db: AsyncSession, bank_ids: list[str]) -> dict[str, di
     if not bank_ids:
         return out
 
+    from app.services.prefs import local_date_of, local_today, parse_dt
+
+    today = local_today()
     threshold = await get_mastery_threshold(db)
 
     # 1) 全量作答次数/正确次数（GROUP BY bank_id 单条聚合）
@@ -2064,6 +2096,7 @@ async def bulk_bank_stats(db: AsyncSession, bank_ids: list[str]) -> dict[str, di
             BankAttempt.question_id.label("qid"),
             BankAttempt.passed.label("ok"),
             BankAttempt.is_doubtful.label("is_doubtful"),
+            BankAttempt.created_at.label("created_at"),
             rn,
         )
         .where(BankAttempt.bank_id.in_(bank_ids), BankAttempt.is_revoked.is_(False))
@@ -2071,9 +2104,13 @@ async def bulk_bank_stats(db: AsyncSession, bank_ids: list[str]) -> dict[str, di
     )
     latest_rows = (
         await db.execute(
-            select(ranked.c.bid, ranked.c.qid, ranked.c.ok, ranked.c.is_doubtful).where(
-                ranked.c.rn == 1
-            )
+            select(
+                ranked.c.bid,
+                ranked.c.qid,
+                ranked.c.ok,
+                ranked.c.is_doubtful,
+                ranked.c.created_at,
+            ).where(ranked.c.rn == 1)
         )
     ).all()
     latest_by_bank: dict[str, dict[str, object]] = {}
@@ -2100,13 +2137,14 @@ async def bulk_bank_stats(db: AsyncSession, bank_ids: list[str]) -> dict[str, di
     for r in q_rows:
         qs_by_bank.setdefault(r.bid, []).append(r)
 
-    # 4) 掌握度：全部库的未撤回答作按时间倒序，内存计算每题连续通过
+    # 4) 掌握度：全部库的未撤回答作按时间倒序，内存计算每题连续通过（排除存疑，与 mastered_question_ids 同口径）
     attempt_rows = (
         await db.execute(
             select(
                 BankAttempt.bank_id,
                 BankAttempt.question_id,
                 BankAttempt.passed,
+                BankAttempt.is_doubtful,
             )
             .where(BankAttempt.bank_id.in_(bank_ids), BankAttempt.is_revoked.is_(False))
             .order_by(BankAttempt.created_at.desc(), BankAttempt.id.desc())
@@ -2115,7 +2153,7 @@ async def bulk_bank_stats(db: AsyncSession, bank_ids: list[str]) -> dict[str, di
     attempts_by_bank_mastery: dict[str, list[tuple[str, bool]]] = {}
     for r in attempt_rows:
         attempts_by_bank_mastery.setdefault(r.bank_id, []).append(
-            (str(r.question_id), bool(r.passed))
+            (str(r.question_id), bool(r.passed) and not bool(r.is_doubtful))
         )
 
     for bid, stats in out.items():
@@ -2126,6 +2164,13 @@ async def bulk_bank_stats(db: AsyncSession, bank_ids: list[str]) -> dict[str, di
         stats["wrong_count"] = sum(
             1 for r in latest.values() if (not r.ok) or getattr(r, "is_doubtful", False)
         )
+        today_wrong_n = 0
+        for r in latest.values():
+            if (not r.ok) or getattr(r, "is_doubtful", False):
+                created = parse_dt(r.created_at) if r.created_at else None
+                if created is not None and local_date_of(created) == today:
+                    today_wrong_n += 1
+        stats["today_wrong_count"] = today_wrong_n
         stats["correct"] = sum(
             1 for r in latest.values() if r.ok is True and not r.is_doubtful
         )
@@ -2222,6 +2267,9 @@ async def _draw_round_snapshot(
             .order_by(BankQuestion.seq)
         )
     ).all()
+    # 非背题模式默认过滤缺答案客观题（无法判分；背题/编辑/AI 补答案仍可见）
+    if mode != "recite":
+        all_questions = [q for q in all_questions if _has_answer_for_drill(q)]
 
     if mode == "wrong":
         wrong_ids = await wrong_question_ids(db, bank.id)

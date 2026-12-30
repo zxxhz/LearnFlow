@@ -62,11 +62,15 @@ sin(x)/x
 SAMPLE_EXERCISES = [
     {
         "kind": EXERCISE_CODE,
-        "title": "第 1 关：解引用入门",
-        "task_md": "写一个 Python 程序：从字典 `{'value': 7}` 里取出 `'value'` 的值并打印出来，让输出为 `7`。",
+        "title": "第 1 关：引用与字典取值",
+        "task_md": "写一个 Python 程序：创建字典 `d = {'value': 7}`，通过键名取出 `'value'` 对应的值并打印出来，让输出为 `7`。",
         "language": "python",
         "hints": json.dumps(
-            ["字典取值用方括号或 .get()", "print(7) 就能输出 7，关键是先取到它"], ensure_ascii=False
+            [
+                "使用方括号 `d['value']` 或 `d.get('value')` 按键读取字典元素",
+                "先将字典赋给变量，再对取出的值调用 `print(...)`（不要直接写死常量）",
+            ],
+            ensure_ascii=False,
         ),
         "reference_code": "d = {'value': 7}\nprint(d['value'])",
         "expected_output": "7",

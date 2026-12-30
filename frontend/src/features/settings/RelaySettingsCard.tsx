@@ -105,14 +105,6 @@ export default function RelaySettingsCard() {
     message: string;
   } | null>(null);
 
-  // 查询云端大模型配置
-  const { data: serverLlmConfig, refetch: refetchServerLlm } = useQuery<ServerLLMConfig>({
-    queryKey: ["server-llm-config"],
-    queryFn: getServerLLMConfig,
-    enabled: enabled || (typeof window !== "undefined" && !(window as any).__TAURI_INTERNALS__),
-    staleTime: 30_000,
-  });
-
   // 检测是否直接在自建云端中转服务端 (Relay Server) 网页上运行
   const isRelayServer = Boolean(
     config?.is_relay_server ||
@@ -120,6 +112,14 @@ export default function RelaySettingsCard() {
     config?.service === "LearnFlow-Relay-Server" ||
     statusData?.service === "LearnFlow-Relay-Server"
   );
+
+  // 仅在云端服务端模式或用户实际启用中转时请求云端大模型配置，避免单机模式无谓请求
+  const { data: serverLlmConfig, refetch: refetchServerLlm } = useQuery<ServerLLMConfig>({
+    queryKey: ["server-llm-config"],
+    queryFn: getServerLLMConfig,
+    enabled: isRelayServer || enabled,
+    staleTime: 30_000,
+  });
 
   const workerOnline = Boolean(
     statusData?.worker_online ??

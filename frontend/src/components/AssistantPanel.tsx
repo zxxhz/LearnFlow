@@ -17,6 +17,8 @@ import type {
 } from "../lib/types";
 import { Button, ConfirmDialog, Spinner, Textarea } from "./ui";
 import MarkdownLite from "./MarkdownLite";
+import LlmSetupBanner from "./LlmSetupBanner";
+import { useLlmStatus } from "../lib/useLlmStatus";
 import { createStreamFlusher } from "../lib/streamFlusher";
 import { sanitizeSvg } from "../lib/sanitize";
 import { HL_COLOR_KEYS, useHlColors } from "../features/reader/colors";
@@ -138,16 +140,19 @@ export default function AssistantPanel({
   onNoteSave,
   onDeleteAnnotation,
 }: Props) {
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const hlColors = useHlColors();
   const { fontSize: fallbackFontSize } = useFontSize("course");
   const currentFontSize = propFontSize ?? fallbackFontSize;
+  const { isLoaded: llmLoaded, isConfigured: llmConfigured } = useLlmStatus();
 
   const [input, setInput] = useState("");
   const [localMsgs, setLocalMsgs] = useState<Message[]>([]);
   const [isThinking, setIsThinking] = useState(false);
   const [streaming, setStreaming] = useState("");
   const [streamErr, setStreamErr] = useState("");
+  const [streamErrGoSettings, setStreamErrGoSettings] = useState(false);
   const [toolStatus, setToolStatus] = useState<string | null>(null);
   const [turnPlots, setTurnPlots] = useState<string[]>([]);
   const [turnRefs, setTurnRefs] = useState<AssistantReference[]>([]);
@@ -164,8 +169,8 @@ export default function AssistantPanel({
   const [confirmError, setConfirmError] = useState("");
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clearBusy, setClearBusy] = useState(false);
-  // 标注管理（仅阅读页划线入口）
-  const [noteOpen, setNoteOpen] = useState(false);
+  // 标注管理（仅阅读页划线入口）：有个人备注时自动展开编辑区
+  const [noteOpen, setNoteOpen] = useState(Boolean(annotation?.note));
   const [noteDraft, setNoteDraft] = useState(annotation?.note ?? "");
   const [currentColor, setCurrentColor] = useState<AnnotationColor>(annotation?.color ?? "yellow");
   const [confirmDel, setConfirmDel] = useState(false);
@@ -196,6 +201,7 @@ export default function AssistantPanel({
     setLocalMsgs([]);
     setStreaming("");
     setStreamErr("");
+    setStreamErrGoSettings(false);
     setIsThinking(false);
     setToolStatus(null);
     setTurnPlots([]);
@@ -204,7 +210,7 @@ export default function AssistantPanel({
     setConfirmError("");
     setNoteDraft(annotation?.note ?? "");
     setCurrentColor(annotation?.color ?? "yellow");
-    setNoteOpen(false);
+    setNoteOpen(Boolean(annotation?.note));
   }, [convId, annotation?.id]);
 
   useEffect(() => {
@@ -300,6 +306,7 @@ export default function AssistantPanel({
     ]);
     setInput("");
     setStreamErr("");
+    setStreamErrGoSettings(false);
     setIsThinking(true);
     setStreaming("");
     setTurnPlots([]);
@@ -357,7 +364,9 @@ export default function AssistantPanel({
             flusher.cancel();
             setIsThinking(false);
             setToolStatus(null);
-            setStreamErr(ev.detail ?? "生成失败，请重试");
+            const detail = ev.detail ?? "生成失败，请重试";
+            setStreamErr(detail);
+            setStreamErrGoSettings(/设置|LLM|API Key|模型/i.test(detail));
             if (acc) {
               setLocalMsgs((prev) => [
                 ...prev,
@@ -367,10 +376,13 @@ export default function AssistantPanel({
                   role: "assistant",
                   content: `${acc}
 
-> ⚠️ 回复在此中断（${ev.detail ?? "生成失败"}），以上为已完成部分。`,
+> ⚠️ 回复在此中断（${detail}），以上为已完成部分。`,
                   created_at: new Date().toISOString(),
                 },
               ]);
+            } else {
+              setLocalMsgs((prev) => prev.filter((m) => m.id !== tempId));
+              setInput((cur) => (cur.trim() ? cur : content));
             }
             setStreaming("");
           } else if (ev.type === "done") {
@@ -412,7 +424,13 @@ export default function AssistantPanel({
         flusher.cancel();
         setIsThinking(false);
         setToolStatus(null);
-        setStreamErr(`网络错误：${(e as Error).message}`);
+        const msg = (e as Error).message || "请求失败";
+        const isClientErr = e instanceof ApiError && e.status >= 400 && e.status < 500;
+        const needsConfig =
+          (isClientErr && /LLM|设置|API Key|模型|配置/i.test(msg)) ||
+          /尚未配置 LLM/.test(msg);
+        setStreamErr(isClientErr ? msg : `网络错误：${msg}`);
+        setStreamErrGoSettings(needsConfig);
         if (acc && acc.trim()) {
           setLocalMsgs((prev) => [
             ...prev,
@@ -426,6 +444,10 @@ export default function AssistantPanel({
               created_at: new Date().toISOString(),
             },
           ]);
+        } else {
+          // 未落库/未生成回复时保留用户输入到草稿框，避免关闭重开丢失问题
+          setLocalMsgs((prev) => prev.filter((m) => m.id !== tempId));
+          setInput((cur) => (cur.trim() ? cur : content));
         }
         setStreaming("");
       } else {
@@ -465,6 +487,10 @@ export default function AssistantPanel({
   };
 
   const isVisible = open && !closing;
+  const displayContextLabel =
+    annotation && annotation.note && (!annotation.exact?.trim() || contextLabel === "个人批注")
+      ? "📝 个人批注"
+      : contextLabel;
 
   return (
     <div
@@ -479,7 +505,7 @@ export default function AssistantPanel({
           <span className="text-base">🤖</span>
           <span className="drawer-title shrink-0 font-semibold text-gray-900 dark:text-gray-100">AI 助教</span>
           <span className="min-w-0 truncate rounded-full bg-brand-50 px-2 py-0.5 text-[0.78em] text-brand-700 dark:bg-brand-900/40 dark:text-brand-300">
-            {contextLabel}
+            {displayContextLabel}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -577,6 +603,9 @@ export default function AssistantPanel({
         }}
         className="flex-1 space-y-3 overflow-auto px-4 py-3"
       >
+        {llmLoaded && !llmConfigured && (
+          <LlmSetupBanner featureName="AI 助教" onNavigate={onClose} />
+        )}
         {session.isLoading && <Spinner className="mx-auto mt-8 h-5 w-5" />}
         {session.isError && (
           <div className="rounded-lg border border-red-200 bg-red-50 p-2 text-center text-[0.85em] text-red-600 dark:border-red-800 dark:bg-red-950/40 dark:text-red-400">
@@ -747,8 +776,20 @@ export default function AssistantPanel({
         )}
 
         {streamErr && (
-          <div className="rounded-lg border border-red-200 bg-red-50 p-2 text-center text-[0.85em] text-red-600 dark:border-red-800 dark:bg-red-950/40 dark:text-red-400">
-            {streamErr}
+          <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-center text-[0.85em] text-red-600 dark:border-red-800 dark:bg-red-950/40 dark:text-red-400">
+            <p>{streamErr}</p>
+            {streamErrGoSettings && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  navigate("/settings");
+                }}
+                className="mt-1.5 inline-flex items-center text-xs font-semibold text-brand-700 underline underline-offset-2 hover:text-brand-800 dark:text-brand-300"
+              >
+                去设置配置 →
+              </button>
+            )}
           </div>
         )}
         <div ref={bottomRef} />

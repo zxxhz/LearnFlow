@@ -36,6 +36,7 @@ def _empty_stats() -> dict:
         "correct": 0,
         "accuracy": 0,
         "wrong_count": 0,
+        "today_wrong_count": 0,
         "by_type": {},
         "mastered_count": 0,
         "key_count": 0,
@@ -191,6 +192,9 @@ async def course_stats(db: AsyncSession, bank_ids: list[str]) -> dict:
 async def _course_stats_snapshot(db: AsyncSession, bank_ids: list[str]) -> dict:
     if not bank_ids:
         return _empty_stats()
+    from app.services.prefs import local_date_of, local_today, parse_dt
+
+    today = local_today()
     threshold = await bank_service.get_mastery_threshold(db)
 
     totals = (
@@ -216,6 +220,7 @@ async def _course_stats_snapshot(db: AsyncSession, bank_ids: list[str]) -> dict:
             BankAttempt.question_id.label("qid"),
             BankAttempt.passed.label("ok"),
             BankAttempt.is_doubtful.label("is_doubtful"),
+            BankAttempt.created_at.label("created_at"),
             rn,
         )
         .where(
@@ -226,12 +231,14 @@ async def _course_stats_snapshot(db: AsyncSession, bank_ids: list[str]) -> dict:
     )
     latest_rows = (
         await db.execute(
-            select(ranked.c.qid, ranked.c.ok, ranked.c.is_doubtful).where(
+            select(ranked.c.qid, ranked.c.ok, ranked.c.is_doubtful, ranked.c.created_at).where(
                 ranked.c.rn == 1
             )
         )
     ).all()
-    latest_by_q = {str(r.qid): (bool(r.ok), bool(r.is_doubtful)) for r in latest_rows}
+    latest_by_q = {
+        str(r.qid): (bool(r.ok), bool(r.is_doubtful), r.created_at) for r in latest_rows
+    }
 
     q_rows = (
         await db.execute(
@@ -254,6 +261,7 @@ async def _course_stats_snapshot(db: AsyncSession, bank_ids: list[str]) -> dict:
     answered = 0
     correct_latest = 0
     wrong_count = 0
+    today_wrong_count = 0
     mastered_count = 0
     key_count = 0
     favorite_count = 0
@@ -265,10 +273,13 @@ async def _course_stats_snapshot(db: AsyncSession, bank_ids: list[str]) -> dict:
         slot["total"] += 1
         if qid in latest_by_q:
             answered += 1
-            ok, doubt = latest_by_q[qid]
+            ok, doubt, created_at = latest_by_q[qid]
             if (not ok) or doubt:
                 wrong_count += 1
                 slot["wrong"] += 1
+                created = parse_dt(created_at) if created_at else None
+                if created is not None and local_date_of(created) == today:
+                    today_wrong_count += 1
             else:
                 correct_latest += 1
         if qid in mastered_ids:
@@ -296,6 +307,7 @@ async def _course_stats_snapshot(db: AsyncSession, bank_ids: list[str]) -> dict:
         if total_attempts
         else 0,
         "wrong_count": wrong_count,
+        "today_wrong_count": today_wrong_count,
         "by_type": by_type,
         "mastered_count": mastered_count,
         "key_count": key_count,
@@ -318,6 +330,9 @@ async def bulk_course_stats(
         for bid in bids:
             course_by_bank[str(bid)] = cid
 
+    from app.services.prefs import local_date_of, local_today, parse_dt
+
+    today = local_today()
     threshold = await bank_service.get_mastery_threshold(db)
 
     totals = (
@@ -353,6 +368,7 @@ async def bulk_course_stats(
             BankAttempt.question_id.label("qid"),
             BankAttempt.passed.label("ok"),
             BankAttempt.is_doubtful.label("is_doubtful"),
+            BankAttempt.created_at.label("created_at"),
             rn,
         )
         .where(
@@ -363,18 +379,23 @@ async def bulk_course_stats(
     )
     latest_rows = (
         await db.execute(
-            select(ranked.c.bid, ranked.c.qid, ranked.c.ok, ranked.c.is_doubtful).where(
-                ranked.c.rn == 1
-            )
+            select(
+                ranked.c.bid,
+                ranked.c.qid,
+                ranked.c.ok,
+                ranked.c.is_doubtful,
+                ranked.c.created_at,
+            ).where(ranked.c.rn == 1)
         )
     ).all()
-    latest_by_course: dict[str, dict[str, tuple[bool, bool]]] = {}
+    latest_by_course: dict[str, dict[str, tuple[bool, bool, str]]] = {}
     for r in latest_rows:
         cid = course_by_bank.get(str(r.bid))
         if cid:
             latest_by_course.setdefault(cid, {})[str(r.qid)] = (
                 bool(r.ok),
                 bool(r.is_doubtful),
+                r.created_at or "",
             )
 
     q_rows = (
@@ -434,19 +455,24 @@ async def bulk_course_stats(
         stats["accuracy"] = round(ok_att / total_att * 100, 1) if total_att else 0
         by_type: dict[str, dict] = {}
         wrong_count = 0
+        today_wrong_count = 0
         correct_latest = 0
         for r in qs:
             qid = str(r.qid)
             slot = by_type.setdefault(r.qtype, {"total": 0, "wrong": 0})
             slot["total"] += 1
             if qid in latest:
-                ok, doubt = latest[qid]
+                ok, doubt, created_at = latest[qid]
                 if (not ok) or doubt:
                     wrong_count += 1
                     slot["wrong"] += 1
+                    created = parse_dt(created_at) if created_at else None
+                    if created is not None and local_date_of(created) == today:
+                        today_wrong_count += 1
                 else:
                     correct_latest += 1
         stats["wrong_count"] = wrong_count
+        stats["today_wrong_count"] = today_wrong_count
         stats["correct"] = correct_latest
         stats["by_type"] = by_type
         stats["mastered_count"] = sum(1 for r in qs if str(r.qid) in mastered_ids)
@@ -484,6 +510,9 @@ async def draw_round_multi(
         all_questions = sorted(
             raw_questions, key=lambda q: (bank_order.get(q.bank_id, 999999), q.seq)
         )
+        # 非背题模式默认过滤缺答案客观题（无法判分；背题/编辑/AI 补答案仍可见）
+        if mode != "recite":
+            all_questions = [q for q in all_questions if bank_service._has_answer_for_drill(q)]  # noqa: SLF001
 
         if mode == "wrong":
             wrong_id_set = set(await wrong_question_ids_multi(db, ids))

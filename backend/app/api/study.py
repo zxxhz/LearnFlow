@@ -5,7 +5,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
-from app.models import Annotation, Course, Document, Exercise, StudyDay
+from app.models import Annotation, Course, Document, Exercise, ExerciseAttempt, StudyDay
 from app.models.bank import BankAttempt
 from app.models.base import utcnow_iso
 from app.models.study import LearnerMisconception, LearnerProfile
@@ -69,6 +69,7 @@ class LastReadChapter(BaseModel):
     document_id: str
     chapter_index: int
     chapter_title: str
+    has_read_before: bool = False
 
 
 class HardBoneItem(BaseModel):
@@ -82,6 +83,7 @@ class ActiveMisconceptionItem(BaseModel):
     id: str
     topic: str
     tag: str | None = None
+    source_href: str | None = None
 
 
 class RevisitItemOut(BaseModel):
@@ -129,22 +131,48 @@ async def get_today_hub(db: AsyncSession = Depends(get_db)):
     today_row = await db.get(StudyDay, day)
     today_seconds = today_row.seconds if today_row else 0
 
-    # 1. 最近阅读课程与章节
+    # 1. 最近阅读课程与章节：优先使用真实学习动作（批注 / 练习作答），避免新导入未读课抢占
     last_read: LastReadChapter | None = None
+    has_read_before = False
+    target_doc_id: str | None = None
+    candidates: list[tuple[str, str]] = []  # (timestamp, document_id)
+
     last_ann = (
         await db.scalars(
             select(Annotation).order_by(Annotation.updated_at.desc()).limit(1)
         )
     ).first()
-    target_doc_id = last_ann.document_id if last_ann else None
+    if last_ann and last_ann.document_id:
+        candidates.append((last_ann.updated_at or "", last_ann.document_id))
+
+    last_att_row = (
+        await db.execute(
+            select(ExerciseAttempt.created_at, Exercise.document_id)
+            .join(Exercise, Exercise.id == ExerciseAttempt.exercise_id)
+            .order_by(ExerciseAttempt.created_at.desc())
+            .limit(1)
+        )
+    ).first()
+    if last_att_row and last_att_row[1]:
+        candidates.append((last_att_row[0] or "", str(last_att_row[1])))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        target_doc_id = candidates[0][1]
+        has_read_before = True
 
     if not target_doc_id:
         last_done_doc = (
             await db.scalars(
-                select(Document).where(Document.status == "done").order_by(Document.updated_at.desc()).limit(1)
+                select(Document)
+                .where(Document.status == "done")
+                .order_by(Document.updated_at.desc())
+                .limit(1)
             )
         ).first()
-        target_doc_id = last_done_doc.id if last_done_doc else None
+        if last_done_doc:
+            target_doc_id = last_done_doc.id
+            has_read_before = False
 
     if target_doc_id:
         doc = await db.get(Document, target_doc_id)
@@ -157,6 +185,7 @@ async def get_today_hub(db: AsyncSession = Depends(get_db)):
                     document_id=doc.id,
                     chapter_index=doc.chapter_index,
                     chapter_title=doc.title,
+                    has_read_before=has_read_before,
                 )
 
     # 2. 待攻克硬骨头关卡
@@ -170,16 +199,23 @@ async def get_today_hub(db: AsyncSession = Depends(get_db)):
         for e in hard_bones_rows
     ]
 
-    # 3. 待攻坚活跃认知盲区
+    # 3. 待攻坚活跃认知盲区（透传证据溯源 source_href 供首页标签直达）
     misconceptions = await get_active_misconceptions(db, limit=5)
+    misc_outs = await _misconception_outs(db, misconceptions)
     active_misconceptions = [
-        ActiveMisconceptionItem(id=m.id, topic=m.topic, tag=m.tag)
-        for m in misconceptions
+        ActiveMisconceptionItem(
+            id=m.id,
+            topic=m.topic,
+            tag=m.tag,
+            source_href=m.source_href or None,
+        )
+        for m in misc_outs
     ]
 
-    # 4. 题库待清零错题总数
+    # 4. 题库待清零错题总数（按时间+ID 稳定排序，仅计未撤回）
     rn = func.row_number().over(
-        partition_by=BankAttempt.question_id, order_by=BankAttempt.created_at.desc()
+        partition_by=BankAttempt.question_id,
+        order_by=(BankAttempt.created_at.desc(), BankAttempt.id.desc()),
     ).label("rn")
     sq = (
         select(

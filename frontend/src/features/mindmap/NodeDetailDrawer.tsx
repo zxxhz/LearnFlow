@@ -3,11 +3,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { MindMapCrossLink, MindMapNode, MindMapNodeDetailSSEEvent, MindMapNodeQASSEEvent } from "../../lib/types";
 import { api } from "../../lib/api";
 import { findNodeInTree } from "../../lib/mindmap";
-import { Button, Spinner, Textarea } from "../../components/ui";
+import { Button, ConfirmDialog, Spinner, Textarea } from "../../components/ui";
 import LlmSetupBanner from "../../components/LlmSetupBanner";
 import MarkdownLite from "../../components/MarkdownLite";
+import FontSizeControl from "../../components/FontSizeControl";
 import { useFontSize } from "../../lib/fontSize";
 import { createStreamFlusher } from "../../lib/streamFlusher";
+
+const DETAIL_FOCUS_PRESETS = [
+  { label: "通俗类比", instruction: "多用生活或工程类比把抽象概念讲透，并扣回严谨定义。" },
+  { label: "推导与代码", instruction: "给出完整的公式推导步骤或可运行的精炼代码示例。" },
+  { label: "易错点对比", instruction: "重点列出易混淆的相邻概念对比表与常见踩坑点。" },
+];
 
 interface Props {
   mindmapId: string;
@@ -22,6 +29,7 @@ interface Props {
   onDelete?: (nodeId: string) => void;
   crossLinks?: MindMapCrossLink[];
   onStartLink?: (nodeId: string) => void;
+  onUpdateLink?: (linkId: string, label: string) => void;
   onDeleteLink?: (linkId: string) => void;
   onSelectNode?: (nodeId: string) => void;
 }
@@ -47,11 +55,12 @@ export default function NodeDetailDrawer({
   onDelete,
   crossLinks = [],
   onStartLink,
+  onUpdateLink,
   onDeleteLink,
   onSelectNode,
 }: Props) {
   const [mounted, setMounted] = useState(false);
-  const { fontSize } = useFontSize("course");
+  const { fontSize, setFontSize } = useFontSize("course");
 
   const targetNode = useMemo(() => {
     if (!nodeId) return null;
@@ -87,6 +96,11 @@ export default function NodeDetailDrawer({
   const [qaHistory, setQaHistory] = useState<Array<{ role: "user" | "assistant"; content: string }>>([]);
   const qaAbortRef = useRef<AbortController | null>(null);
   const qaBottomRef = useRef<HTMLDivElement>(null);
+
+  // 横向连线编辑 / 删除确认
+  const [editingLinkId, setEditingLinkId] = useState<string | null>(null);
+  const [editingLinkLabel, setEditingLinkLabel] = useState("");
+  const [pendingDeleteLink, setPendingDeleteLink] = useState<MindMapCrossLink | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setMounted(true), 20);
@@ -229,30 +243,39 @@ export default function NodeDetailDrawer({
 
   return (
     <div
-      className={`fixed right-0 top-0 z-40 flex h-full w-full flex-col border-l border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-2xl sm:w-[480px] md:w-[520px] transition-transform duration-300 ease-out transform drawer-content-root ${
+      className={`fixed right-0 top-0 z-40 flex h-full w-full flex-col border-l border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-2xl sm:w-[460px] xl:w-[500px] transition-transform duration-300 ease-out transform drawer-content-root ${
         isVisible ? "translate-x-0" : "translate-x-full"
       }`}
       style={{
         "--course-font-size": `${fontSize}px`,
       } as React.CSSProperties}
     >
-      {/* 头部：面包屑定位与关闭按钮 */}
-      <div className="flex items-center justify-between border-b border-gray-100 dark:border-gray-800 px-4 py-3 shrink-0">
-        <div className="flex items-center gap-1.5 overflow-hidden text-xs text-gray-500 dark:text-gray-400">
-          <span className="shrink-0 text-brand-600 dark:text-brand-400 font-semibold">📍 节点详情</span>
+      {/* 头部：面包屑定位、字号控制与关闭按钮 */}
+      <div className="flex items-center justify-between gap-2 border-b border-gray-100 dark:border-gray-800 px-4 py-2.5 shrink-0">
+        <div className="flex items-center gap-1.5 overflow-hidden text-xs text-gray-500 dark:text-gray-400 min-w-0">
+          <span className="shrink-0 text-brand-600 dark:text-brand-400 font-semibold">节点详情</span>
           <span>·</span>
           <div className="truncate font-mono text-[11px]" title={breadcrumbs.join(" > ")}>
             {breadcrumbs.join(" > ")}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="ml-2 flex h-7 w-7 items-center justify-center rounded-md text-gray-400 dark:text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-600 dark:hover:text-gray-300 transition"
-          title="关闭 (Esc)"
-        >
-          ✕
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <FontSizeControl
+            value={fontSize}
+            onChange={setFontSize}
+            defaultValue={16}
+            className="!shadow-none"
+          />
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭节点详情"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-gray-400 dark:text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-600 dark:hover:text-gray-300 transition"
+            title="关闭 (Esc)"
+          >
+            ✕
+          </button>
+        </div>
       </div>
 
       {/* 滚动容器 */}
@@ -399,36 +422,98 @@ export default function NodeDetailDrawer({
                 const isSource = l.sourceId === nodeId;
                 const partnerId = isSource ? l.targetId : l.sourceId;
                 const partnerNode = findNodeInTree(rootNode, partnerId);
+                const isEditingLink = editingLinkId === l.id;
                 return (
                   <div
                     key={l.id}
                     className="flex items-center justify-between gap-2 rounded-lg bg-white/90 dark:bg-gray-800/90 border border-amber-200/60 dark:border-amber-900/40 px-2.5 py-1.5 shadow-2xs"
                   >
-                    <div className="flex items-center gap-1.5 truncate">
-                      <span className="rounded bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300 shrink-0">
-                        {l.label}
-                      </span>
-                      <span className="text-[11px] text-gray-400">
-                        {isSource ? "➔" : "⬅"}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onSelectNode?.(partnerId)}
-                        className="truncate text-gray-800 dark:text-gray-200 hover:text-brand-600 dark:hover:text-brand-400 font-medium hover:underline text-left"
-                        title="点击聚焦该关联概念"
-                      >
-                        {partnerNode?.title ?? "关联概念"}
-                      </button>
-                    </div>
-                    {onDeleteLink && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteLink(l.id)}
-                        className="text-gray-400 hover:text-red-600 text-xs px-1 shrink-0"
-                        title="删除关联连线"
-                      >
-                        ✕
-                      </button>
+                    {isEditingLink ? (
+                      <div className="flex flex-1 items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={editingLinkLabel}
+                          onChange={(e) => setEditingLinkLabel(e.target.value)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === "Enter" && editingLinkLabel.trim()) {
+                              onUpdateLink?.(l.id, editingLinkLabel.trim());
+                              setEditingLinkId(null);
+                            } else if (e.key === "Escape") {
+                              setEditingLinkId(null);
+                            }
+                          }}
+                          placeholder="关系标签"
+                          autoFocus
+                          className="min-w-0 flex-1 rounded border border-amber-400 bg-white dark:bg-gray-900 px-2 py-0.5 text-[11px] text-gray-800 dark:text-gray-100 outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={!editingLinkLabel.trim()}
+                          onClick={() => {
+                            if (editingLinkLabel.trim()) {
+                              onUpdateLink?.(l.id, editingLinkLabel.trim());
+                            }
+                            setEditingLinkId(null);
+                          }}
+                          className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-amber-600 disabled:opacity-50"
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingLinkId(null)}
+                          className="text-[10px] text-gray-400 hover:text-gray-600"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-1.5 truncate">
+                          <span className="rounded bg-amber-100 dark:bg-amber-900/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300 shrink-0">
+                            {l.label}
+                          </span>
+                          <span className="text-[11px] text-gray-400">
+                            {isSource ? "➔" : "⬅"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onSelectNode?.(partnerId)}
+                            className="truncate text-gray-800 dark:text-gray-200 hover:text-brand-600 dark:hover:text-brand-400 font-medium hover:underline text-left"
+                            title="点击聚焦该关联概念"
+                          >
+                            {partnerNode?.title ?? "关联概念"}
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {onUpdateLink && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingLinkId(l.id);
+                                setEditingLinkLabel(l.label);
+                              }}
+                              className="text-gray-400 hover:text-amber-600 text-[11px] px-1"
+                              title="编辑关联标签"
+                              aria-label="编辑关联标签"
+                            >
+                              ✏️
+                            </button>
+                          )}
+                          {onDeleteLink && (
+                            <button
+                              type="button"
+                              onClick={() => setPendingDeleteLink(l)}
+                              className="text-gray-400 hover:text-red-600 text-xs px-1"
+                              title="删除关联连线"
+                              aria-label="删除关联连线"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      </>
                     )}
                   </div>
                 );
@@ -452,14 +537,57 @@ export default function NodeDetailDrawer({
             >
               {generatingDetail ? (
                 <>
-                  <Spinner className="mr-1 h-3 w-3" /> 正在深度剖析…
+                  <Spinner className="mr-1 h-3 w-3" /> 正在生成…
                 </>
               ) : currentDetail ? (
-                "↻ 重新解析"
+                "重新生成剖析"
               ) : (
-                "✨ AI Agent 深入生成"
+                "✨ 生成深度剖析"
               )}
             </Button>
+          </div>
+
+          {/* 剖析侧重点引导芯片与自定义要求 */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {DETAIL_FOCUS_PRESETS.map((preset) => {
+                const active = genInstruction.trim() === preset.instruction;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    aria-pressed={active}
+                    disabled={generatingDetail}
+                    onClick={() =>
+                      setGenInstruction((prev) =>
+                        prev.trim() === preset.instruction ? "" : preset.instruction
+                      )
+                    }
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] transition disabled:opacity-50 ${
+                      active
+                        ? "border-brand-500 bg-brand-50 text-brand-700 dark:bg-brand-950/60 dark:text-brand-300 font-medium"
+                        : "border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-800/60 text-gray-600 dark:text-gray-300 hover:border-brand-400"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              type="text"
+              value={genInstruction}
+              disabled={generatingDetail}
+              onChange={(e) => setGenInstruction(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleGenerateDetail();
+                }
+              }}
+              placeholder="可选：指定剖析侧重点，如偏重面试 / 底层实现…"
+              className="w-full rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2.5 py-1 text-[11px] text-gray-700 dark:text-gray-200 focus:outline-none focus:border-brand-500 disabled:opacity-60"
+            />
           </div>
 
           {detailErr && (
@@ -478,12 +606,8 @@ export default function NodeDetailDrawer({
               )}
             </div>
           ) : (
-            <div className="rounded-lg border border-dashed border-gray-200 dark:border-gray-700 p-6 text-center text-xs text-gray-400 dark:text-gray-500">
-              <div className="text-2xl mb-1.5">💡</div>
-              <p>该节点尚未沉淀详尽剖析文档</p>
-              <p className="mt-1 text-[11px] text-gray-400">
-                点击上方「AI Agent 深入生成」，系统将结合你的学习画像与认知特点，剖析核心定义、工作机制与直观类比。
-              </p>
+            <div className="rounded-lg border border-dashed border-gray-200 dark:border-gray-700 p-5 text-center text-xs text-gray-400 dark:text-gray-500">
+              <p>该节点尚未生成剖析文档，可选择上方侧重点后点击「生成深度剖析」。</p>
             </div>
           )}
         </div>
@@ -557,6 +681,17 @@ export default function NodeDetailDrawer({
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={pendingDeleteLink !== null}
+        title="删除关联关系"
+        message={`删除横向关联关系「${pendingDeleteLink?.label ?? ""}」？`}
+        onCancel={() => setPendingDeleteLink(null)}
+        onConfirm={() => {
+          if (pendingDeleteLink) onDeleteLink?.(pendingDeleteLink.id);
+          setPendingDeleteLink(null);
+        }}
+      />
     </div>
   );
 }

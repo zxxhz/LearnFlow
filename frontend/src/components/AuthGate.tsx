@@ -105,7 +105,7 @@ export default function AuthGate() {
       <p className="text-sm text-gray-600 dark:text-gray-400">
         {isCloudSubpath
           ? "当前访问密钥已失效或已被重置。请粘贴管理员分配的新访问密钥重新验证。"
-          : "局域网访问令牌已被更换或过期。请在运行 LearnFlow 的电脑上打开「设置 → 局域网访问」，复制最新访问地址（或令牌）粘贴到下方。"}
+          : "局域网访问令牌已被更换或过期。请在运行 LearnFlow 的电脑上打开「设置 → 数据与安全」，复制最新访问地址（或令牌）粘贴到下方。"}
       </p>
       <div className="mt-3 flex items-center gap-2">
         <Input
@@ -116,7 +116,7 @@ export default function AuthGate() {
           onKeyDown={(e) => {
             if (e.key === "Enter") void submit();
           }}
-          placeholder={isCloudSubpath ? "粘贴 lfk_ 开头的访问密钥" : "http://192.168.x.x:8420/?token=… 或直接粘贴令牌"}
+          placeholder={isCloudSubpath ? "粘贴 lfk_ 开头的访问密钥" : "粘贴完整访问地址（?token=…）或令牌"}
           aria-label="新的访问密钥或地址"
         />
         <Button

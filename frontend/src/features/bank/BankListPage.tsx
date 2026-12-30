@@ -1,6 +1,6 @@
 // 题库列表页：统一展示全部题库，归属课程的题库以课程标题外框包裹其章节题库
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import {
@@ -272,14 +272,17 @@ export function DeleteBankCourseModal({
 
 export default function BankListPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const documentIdFilter = (searchParams.get("document_id") || "").trim();
   const qc = useQueryClient();
   const { data: coursesData, isLoading: loadingCourses, error: coursesError } = useQuery({
     queryKey: ["bank-courses"],
     queryFn: () => api.banks.listCourses(),
+    enabled: !documentIdFilter,
   });
   const { data: banksData, isLoading: loadingBanks, error: banksError } = useQuery({
-    queryKey: ["banks"],
-    queryFn: () => api.banks.list(),
+    queryKey: ["banks", documentIdFilter],
+    queryFn: () => api.banks.list(documentIdFilter ? { document_id: documentIdFilter } : undefined),
   });
 
   const [courseFormOpen, setCourseFormOpen] = useState(false);
@@ -342,7 +345,7 @@ export default function BankListPage() {
     },
   });
 
-  const courses = coursesData ?? [];
+  const courses = documentIdFilter ? [] : coursesData ?? [];
   const courseIdSet = useMemo(() => new Set(courses.map((c) => c.id)), [courses]);
   const standaloneBanks = useMemo(
     () => (banksData ?? []).filter((b) => !b.bank_course_id || !courseIdSet.has(b.bank_course_id)),
@@ -499,8 +502,13 @@ export default function BankListPage() {
     return out;
   }, [reordering, unifiedItems, courses, standaloneBanks, draftTopOrder, draftChapterOrder]);
 
-  const isLoading = loadingCourses || loadingBanks;
-  const error = coursesError || banksError;
+  const isLoading = (!documentIdFilter && loadingCourses) || loadingBanks;
+  const error = (!documentIdFilter && coursesError) || banksError;
+  const matchedChapterLabel = documentIdFilter
+    ? (banksData ?? []).find((b) => b.chapter_label || b.document_title)?.chapter_label ||
+      (banksData ?? []).find((b) => b.document_title)?.document_title ||
+      documentIdFilter
+    : "";
 
   return (
     <div className="mx-auto max-w-5xl p-8">
@@ -559,6 +567,26 @@ export default function BankListPage() {
         </div>
       </div>
 
+      {documentIdFilter && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-200 bg-brand-50/60 px-3.5 py-2.5 text-xs text-brand-800 dark:border-brand-800 dark:bg-brand-950/30 dark:text-brand-200">
+          <span>
+            🔎 当前按课程章节筛选：<span className="font-semibold">{matchedChapterLabel}</span>
+            （共 {banksData?.length ?? 0} 个关联题库）
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const next = new URLSearchParams(searchParams.toString());
+              next.delete("document_id");
+              setSearchParams(next, { replace: true });
+            }}
+            className="font-medium underline hover:text-brand-600 dark:hover:text-brand-100"
+          >
+            清除筛选
+          </button>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="mt-6 space-y-3" aria-label="正在加载题库列表">
           {[0, 1, 2].map((i) => (
@@ -576,10 +604,26 @@ export default function BankListPage() {
       ) : unifiedItems.length === 0 ? (
         <EmptyState
           icon="🗂️"
-          title="还没有题库"
-          hint={`支持导入 ${BANK_FILE_SUPPORT_TEXT}，或直接粘贴文本自动切题。`}
+          title={documentIdFilter ? "该章节暂无关联题库" : "还没有题库"}
+          hint={
+            documentIdFilter
+              ? "可清除筛选查看全部题库，或新建/导入题库。"
+              : `支持导入 ${BANK_FILE_SUPPORT_TEXT}，或直接粘贴文本自动切题。`
+          }
           action={
             <div className="mt-3 flex flex-wrap justify-center gap-2">
+              {documentIdFilter && (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    const next = new URLSearchParams(searchParams.toString());
+                    next.delete("document_id");
+                    setSearchParams(next, { replace: true });
+                  }}
+                >
+                  清除筛选
+                </Button>
+              )}
               <Button variant="secondary" onClick={() => setPasteImportOpen(true)}>
                 📋 粘贴切题
               </Button>

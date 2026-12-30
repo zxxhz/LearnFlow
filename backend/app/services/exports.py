@@ -232,16 +232,11 @@ def render_bank_export_html(bank, questions) -> str:
         diff_html = (
             f'<span class="tag">难度：{esc(q.difficulty)}</span>' if (q.difficulty or "").strip() else ""
         )
-        ans_extra = (
-            f'<span class="answer-raw">（字母：{esc(q.answer)}）</span>'
-            if q.qtype == "judge"
-            else ""
-        )
         answer_html = (
             f'<div class="answer"><span class="label">参考答案：</span>'
             f'<span class="answer-text">{esc(answer_text).replace(chr(10), "<br>")}</span></div>'
             if q.qtype == "essay"
-            else f'<div class="answer"><span class="label">答案：</span>{esc(answer_text)}{ans_extra}</div>'
+            else f'<div class="answer"><span class="label">答案：</span>{esc(answer_text)}</div>'
         )
         parts.append(
             '<section class="question">'

@@ -2,21 +2,24 @@
 // 局域网手机经 <input capture> 拉起相机（HTTP 非安全上下文 getUserMedia 不可用）
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import type { SolveSSEEvent } from "../../lib/types";
-import { Button, ErrorText, Input, Spinner } from "../../components/ui";
+import { Button, ErrorText, Input, Modal, Spinner } from "../../components/ui";
 import LlmSetupBanner from "../../components/LlmSetupBanner";
 import MarkdownLite from "../../components/MarkdownLite";
 import { createStreamFlusher } from "../../lib/streamFlusher";
+import { useLlmStatus } from "../../lib/useLlmStatus";
 
 const MAX_PHOTOS = 3;
 const MAX_PHOTO_MB = 10;
 
 export default function SnapSolvePage() {
+  const { isLoaded: llmLoaded, isConfigured: llmConfigured } = useLlmStatus();
   const cameraRef = useRef<HTMLInputElement>(null);
   const albumRef = useRef<HTMLInputElement>(null);
   const [photos, setPhotos] = useState<File[]>([]);
   const [previews, setPreviews] = useState<string[]>([]);
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
   const [hint, setHint] = useState("");
   const [answer, setAnswer] = useState("");
   const [thinking, setThinking] = useState(false);
@@ -76,6 +79,14 @@ export default function SnapSolvePage() {
     previewsRef.current = previewsRef.current.filter((_, k) => k !== i);
     setPhotos(photos.filter((_, k) => k !== i));
     setPreviews(previews.filter((_, k) => k !== i));
+    setPreviewIdx((cur) => (cur === null ? null : cur === i ? null : cur > i ? cur - 1 : cur));
+  };
+
+  const stopSolve = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setThinking(false);
+    setStreaming(false);
   };
 
   const clearAll = () => {
@@ -83,6 +94,7 @@ export default function SnapSolvePage() {
     revokeAllPreviews();
     setPhotos([]);
     setPreviews([]);
+    setPreviewIdx(null);
     setAnswer("");
     setError("");
     setThinking(false);
@@ -92,7 +104,7 @@ export default function SnapSolvePage() {
   };
 
   const solve = () => {
-    if (photos.length === 0 || thinking) return;
+    if (photos.length === 0 || thinking || (llmLoaded && !llmConfigured)) return;
     setError("");
     setAnswer("");
     setThinking(true);
@@ -135,7 +147,9 @@ export default function SnapSolvePage() {
         flusher.flushNow();
         setThinking(false);
         setStreaming(false);
-        setError(`网络或服务异常：${(e as Error).message}`);
+        const msg = (e as Error).message || "请求失败";
+        const isClientErr = e instanceof ApiError && e.status >= 400 && e.status < 500;
+        setError(isClientErr ? msg : `网络或服务异常：${msg}`);
       })
       .finally(() => {
         // 服务端干净关流但没发 done/error 事件时不能永久卡在思考/流式态
@@ -216,16 +230,24 @@ export default function SnapSolvePage() {
           </div>
           <div className="grid grid-cols-3 gap-2">
             {photos.map((p, i) => (
-              <div key={i} className="group relative">
-                <img
-                  src={previews[i]}
-                  alt={`题目图片 ${i + 1}`}
-                  className="h-28 w-full rounded-lg border border-gray-200 dark:border-gray-700 object-cover"
-                />
+              <div key={i} className="group relative overflow-hidden rounded-lg border border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-900">
+                <button
+                  type="button"
+                  onClick={() => setPreviewIdx(i)}
+                  className="block w-full"
+                  title="点击放大查看图片"
+                >
+                  <img
+                    src={previews[i]}
+                    alt={`题目图片 ${i + 1}`}
+                    className="h-28 w-full object-contain bg-gray-50 dark:bg-gray-900"
+                  />
+                </button>
                 <button
                   type="button"
                   onClick={() => removePhoto(i)}
-                  className="absolute right-1 top-1 rounded-full bg-black/60 px-1.5 text-xs text-white opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                  aria-label={`移除图片 ${i + 1}`}
+                  className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-xs text-white opacity-100 transition md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 focus-visible:opacity-100"
                   title="移除"
                 >
                   ✕
@@ -246,19 +268,50 @@ export default function SnapSolvePage() {
         />
       </div>
 
-      <Button
-        className="mt-4 w-full"
-        disabled={photos.length === 0 || thinking || streaming}
-        onClick={solve}
-      >
-        {thinking || streaming ? (
-          <>
-            <Spinner className="border-white/40" /> AI 解答中（照片越清晰越准）…
-          </>
-        ) : (
-          `🤖 开始解答${photos.length ? `（${photos.length} 张图片）` : ""}`
+      <div className="mt-4 flex gap-2">
+        <Button
+          className="flex-1"
+          disabled={photos.length === 0 || thinking || streaming || (llmLoaded && !llmConfigured)}
+          onClick={solve}
+          title={llmLoaded && !llmConfigured ? "请先到设置页配置多模态大模型" : undefined}
+        >
+          {thinking || streaming ? (
+            <>
+              <Spinner className="border-white/40" /> AI 解答中（照片越清晰越准）…
+            </>
+          ) : llmLoaded && !llmConfigured ? (
+            "请先配置大模型后再解答"
+          ) : (
+            `🤖 开始解答${photos.length ? `（${photos.length} 张图片）` : ""}`
+          )}
+        </Button>
+        {(thinking || streaming) && (
+          <Button
+            className="shrink-0 bg-red-600 text-white hover:bg-red-700"
+            onClick={stopSolve}
+            title="停止当前生成，保留已选照片"
+          >
+            停止生成
+          </Button>
         )}
-      </Button>
+      </div>
+
+      <Modal
+        open={previewIdx !== null && Boolean(previews[previewIdx])}
+        onClose={() => setPreviewIdx(null)}
+        title={`题目图片 ${previewIdx !== null ? previewIdx + 1 : ""}`}
+        width="max-w-3xl"
+      >
+        {previewIdx !== null && previews[previewIdx] && (
+          <div className="flex justify-center bg-gray-50 p-2 rounded-lg dark:bg-gray-900">
+            <img
+              src={previews[previewIdx]}
+              alt={`题目大图 ${previewIdx + 1}`}
+              className="max-h-[70vh] w-auto object-contain"
+            />
+          </div>
+        )}
+      </Modal>
 
       {error && <div className="mt-3"><ErrorText>{error}</ErrorText></div>}
 

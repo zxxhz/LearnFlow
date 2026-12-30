@@ -30,6 +30,7 @@ export function ChapterSummaryCard({
 }: Props) {
   const passedCount = exercises.filter((e) => e.ever_passed).length;
   const hardBoneCount = exercises.filter((e) => e.is_hard_bone).length;
+  const isEmptyChapter = activeKps.length === 0 && exercises.length === 0;
 
   return (
     <div className="mt-10 mb-8 rounded-2xl border border-emerald-200 dark:border-emerald-800/60 bg-gradient-to-br from-emerald-50/50 via-white to-brand-50/30 dark:from-emerald-950/20 dark:via-gray-900/40 dark:to-brand-950/20 p-6 shadow-sm transition-all">
@@ -45,8 +46,14 @@ export function ChapterSummaryCard({
             </p>
           </div>
         </div>
-        <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 px-3 py-1 text-xs font-bold text-emerald-800 dark:text-emerald-300">
-          达成完成
+        <span
+          className={`rounded-full px-3 py-1 text-xs font-bold border ${
+            isEmptyChapter
+              ? "bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300"
+              : "bg-emerald-100 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300"
+          }`}
+        >
+          {isEmptyChapter ? "已读完本章" : "达成完成"}
         </span>
       </div>
 
@@ -67,7 +74,11 @@ export function ChapterSummaryCard({
             </span>
           ))}
           {activeKps.length === 0 && (
-            <span className="text-xs text-gray-400">（本章未提取出结构化知识点）</span>
+            <span className="text-xs text-gray-400">
+              {isEmptyChapter
+                ? "本章暂未提取知识点与练习；在「设置」页配置大模型后，可自动提取知识点并生成闯关题目。"
+                : "（本章未提取出结构化知识点）"}
+            </span>
           )}
         </div>
       </div>

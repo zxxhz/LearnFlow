@@ -59,6 +59,19 @@ export default function SettingsPage() {
     auto_highlight: false,
     adhd_mode: "off",
   });
+  const [chapterLengthDraft, setChapterLengthDraft] = useState("3000");
+  const [exercisesPerKpDraft, setExercisesPerKpDraft] = useState("3");
+
+  const clampChapterLength = (raw: string): number => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 500;
+    return Math.min(20000, Math.max(500, Math.round(n)));
+  };
+  const clampExercisesPerKp = (raw: string): number => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 1;
+    return Math.min(4, Math.max(1, Math.round(n)));
+  };
 
   const [ollamaModels, setOllamaModels] = useState<string[] | null>(null);
   const [saveMsg, setSaveMsg] = useState("");
@@ -83,7 +96,10 @@ export default function SettingsPage() {
           ]),
         ) as Record<SceneName, SceneLLMConfig>,
       );
-      setPrefs({ auto_highlight: false, ...settings.preferences });
+      const nextPrefs = { auto_highlight: false, ...settings.preferences };
+      setPrefs(nextPrefs);
+      setChapterLengthDraft(String(nextPrefs.chapter_length ?? 3000));
+      setExercisesPerKpDraft(String(nextPrefs.exercises_per_kp ?? 3));
     }
   }, [settings]);
 
@@ -116,7 +132,7 @@ export default function SettingsPage() {
   const [saveErr, setSaveErr] = useState("");
 
   const savePrefs = useMutation({
-    mutationFn: () => api.settings.update({ preferences: prefs }),
+    mutationFn: (override?: Preferences) => api.settings.update({ preferences: override ?? prefs }),
     onSuccess: () => {
       // 字号本地缓存在保存成功后才写入：失败时本地与服务端保持一致，不会"本地已变、服务端没存"
       try {
@@ -217,11 +233,17 @@ export default function SettingsPage() {
         .then((v) => setVersion(v.version))
         .catch(() => {});
     }
-  }, [isRelayServer]);  const testLlm = async () => {
+  }, [isRelayServer]);
+
+  const testLlm = async () => {
     setTesting(true);
     setTestResult("");
     try {
-      const r = await api.settings.testLlm();
+      const r = await api.settings.testLlm({
+        base_url: llm.base_url.trim(),
+        model: llm.model.trim(),
+        ...(llm.api_key.trim() ? { api_key: llm.api_key.trim() } : {}),
+      });
       setTestResult(
         r.ok
           ? `✅ 连接正常 · 模型回复「${r.model_reply}」· 延迟 ${r.latency_ms}ms`
@@ -245,12 +267,6 @@ export default function SettingsPage() {
   return (
     <div className="mx-auto max-w-5xl p-8">
       <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">设置</h1>
-      {saveMsg && <span className="ml-3 text-sm text-green-600 dark:text-green-400">{saveMsg}</span>}
-      {saveErr && (
-        <p className="mt-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-sm text-red-700 dark:text-red-300">
-          {saveErr}
-        </p>
-      )}
 
       {/* 云端模式置顶：先完成云端大模型与账号数据管理 */}
       {isRelayServer && (
@@ -388,7 +404,7 @@ export default function SettingsPage() {
               placeholder={settings?.llm.api_key || "sk-…"}
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">模型名</label>
               <Input
@@ -398,7 +414,7 @@ export default function SettingsPage() {
               />
             </div>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <Button
               disabled={saveLlm.isPending}
               onClick={() => {
@@ -406,7 +422,7 @@ export default function SettingsPage() {
                 saveLlm.mutate();
               }}
             >
-              保存
+              {saveLlm.isPending ? "保存中…" : "保存"}
             </Button>
             <Button variant="secondary" disabled={testing} onClick={testLlm}>
               {testing ? (
@@ -417,13 +433,18 @@ export default function SettingsPage() {
                 "测试连接"
               )}
             </Button>
+            {saveMsg.startsWith("LLM") && (
+              <span className="text-sm text-green-600 dark:text-green-400">{saveMsg}</span>
+            )}
+            {saveErr.startsWith("LLM") && (
+              <span className="text-sm text-red-600 dark:text-red-400">{saveErr}</span>
+            )}
           </div>
           {testResult && (
             <p className={`text-sm ${testResult.startsWith("✅") ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}>
               {testResult}
             </p>
           )}
-          {saveLlm.isError && <p className="text-sm text-red-600 dark:text-red-400">{saveLlm.error.message}</p>}
 
           {/* 场景化模型（PRD §5.7：便宜模型做生成）——默认折叠，点开展开 */}
           <div className="border-t border-gray-100 dark:border-gray-800 pt-4">
@@ -495,12 +516,14 @@ export default function SettingsPage() {
             <Input
               type="number"
               min={500}
+              max={20000}
               step={500}
-              value={prefs.chapter_length}
-              onChange={(e) => {
-                // 数字输入无钳制会漏进 LENGTH=0 之类提示词灾难值；清空输入框时 Number("") === 0
-                const v = Math.max(500, Number(e.target.value) || 500);
-                setPrefs({ ...prefs, chapter_length: Math.min(20000, v) });
+              value={chapterLengthDraft}
+              onChange={(e) => setChapterLengthDraft(e.target.value)}
+              onBlur={() => {
+                const v = clampChapterLength(chapterLengthDraft);
+                setChapterLengthDraft(String(v));
+                setPrefs((prev) => ({ ...prev, chapter_length: v }));
               }}
             />
           </div>
@@ -510,10 +533,12 @@ export default function SettingsPage() {
               type="number"
               min={1}
               max={4}
-              value={prefs.exercises_per_kp}
-              onChange={(e) => {
-                const v = Math.max(1, Math.round(Number(e.target.value) || 1));
-                setPrefs({ ...prefs, exercises_per_kp: Math.min(4, v) });
+              value={exercisesPerKpDraft}
+              onChange={(e) => setExercisesPerKpDraft(e.target.value)}
+              onBlur={() => {
+                const v = clampExercisesPerKp(exercisesPerKpDraft);
+                setExercisesPerKpDraft(String(v));
+                setPrefs((prev) => ({ ...prev, exercises_per_kp: v }));
               }}
             />
           </div>
@@ -647,7 +672,11 @@ export default function SettingsPage() {
               >
                 <div className="font-semibold text-[1.15em] mb-1">预览：章节段落与公式</div>
                 <div className="leading-relaxed">
-                  欧拉公式 <span className="font-serif italic font-bold">e^{"\\pi i"} + 1 = 0</span> 与微积分定理。
+                  欧拉公式{" "}
+                  <span className="font-serif italic font-semibold">
+                    e<sup>πi</sup> + 1 = 0
+                  </span>{" "}
+                  与微积分定理。
                 </div>
               </div>
             </div>
@@ -686,7 +715,22 @@ export default function SettingsPage() {
         </div>
 
         <div className="mt-4 flex items-center gap-3">
-          <Button disabled={savePrefs.isPending} onClick={() => savePrefs.mutate()}>
+          <Button
+            disabled={savePrefs.isPending}
+            onClick={() => {
+              const chapterLen = clampChapterLength(chapterLengthDraft);
+              const exPerKp = clampExercisesPerKp(exercisesPerKpDraft);
+              setChapterLengthDraft(String(chapterLen));
+              setExercisesPerKpDraft(String(exPerKp));
+              const nextPrefs: Preferences = {
+                ...prefs,
+                chapter_length: chapterLen,
+                exercises_per_kp: exPerKp,
+              };
+              setPrefs(nextPrefs);
+              savePrefs.mutate(nextPrefs);
+            }}
+          >
             {savePrefs.isPending ? "保存中…" : "保存偏好"}
           </Button>
           {/* 就近反馈：成功/失败提示紧贴按钮，不再只出现在页面顶部 */}

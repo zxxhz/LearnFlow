@@ -138,8 +138,10 @@ export default function BankDrillPage() {
   const qc = useQueryClient();
   const { fontSize: drillFontSize, setFontSize: setDrillFontSize } = useFontSize("drill");
   const wantsTodayWrong = searchParams.get("mode") === "today_wrong";
-  // URL ?mode=today_wrong 直达意图只消费一次：防重复触发 / 返回模式选择后再次触发
+  const wantsWrongTab = searchParams.get("tab") === "wrong";
+  // URL ?mode=today_wrong / ?tab=wrong 直达意图只消费一次：防重复触发
   const todayWrongAutoRef = useRef<string | null>(null);
+  const wrongTabAutoRef = useRef<string | null>(null);
 
   const { data: banks, isLoading, error: loadError } = useQuery({
     queryKey: ["banks"],
@@ -484,6 +486,32 @@ export default function BankDrillPage() {
     setSearchParams,
   ]);
 
+  // 错题本「题库胶囊」直达：/bank/:bankId?tab=wrong 自动展开并滚动至错题分组区
+  useEffect(() => {
+    if (!wantsWrongTab) {
+      wrongTabAutoRef.current = null;
+      return;
+    }
+    if (!bankId || !bank || isLoading) return;
+    if (wrongTabAutoRef.current === bankId) return;
+    wrongTabAutoRef.current = bankId;
+    const next = new URLSearchParams(searchParams.toString());
+    next.delete("tab");
+    setSearchParams(next, { replace: true });
+    // 若在轮中则先切回模式选择页，才能看到错题分组面板
+    if (round) setRound(null);
+    if (reciteRound) setReciteRound(null);
+    if (examState) setExamState(null);
+    const timer = setTimeout(() => {
+      document.getElementById("bank-wrong-panel")?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    }, 120);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wantsWrongTab, bankId, bank, isLoading, searchParams, setSearchParams]);
+
   const onAnswered = (qId: string, r: BankAttemptResult) => {
     setResults((prev) => ({ ...prev, [qId]: r }));
     if (r.ai_explanation) {
@@ -618,6 +646,7 @@ export default function BankDrillPage() {
         shuffle={examState.shuffle}
         initialDraft={examState.initialDraft}
         fontSize={drillFontSize}
+        onFontSizeChange={setDrillFontSize}
         onExit={() => {
           setExamState(null);
           setExamDraft(bank.id ? loadExamDraft(bank.id) : null);
@@ -773,6 +802,7 @@ export default function BankDrillPage() {
             onAiExplained={(text) => handleAiExplained(current.id, text)}
             onAnswered={(r) => onAnswered(current.id, r)}
             onQuestionUpdated={handleQuestionUpdated}
+            onNext={() => setIdx((i) => i + 1)}
             onAskAssistant={(userAnswer, judgeStatus) => {
               openAssistant({
                 kind: "bank",
@@ -1189,12 +1219,12 @@ export default function BankDrillPage() {
                   </div>
                   <Button
                     variant="secondary"
-                    disabled={start.isPending || (bank.stats?.wrong_count ?? 0) === 0}
-                    title={(bank.stats?.wrong_count ?? 0) === 0 ? "当前没有错题" : undefined}
+                    disabled={start.isPending || (s.today_wrong_count ?? s.wrong_count ?? 0) === 0}
+                    title={(s.today_wrong_count ?? s.wrong_count ?? 0) === 0 ? "今日暂无错题" : undefined}
                     onClick={() => start.mutate({ mode: "today_wrong" })}
                   >
                     {start.isPending ? <Spinner className="h-3.5 w-3.5" /> : null}{" "}
-                    {(bank.stats?.wrong_count ?? 0) === 0 ? "今日无错题" : "开始重刷今日错题"}
+                    {(s.today_wrong_count ?? s.wrong_count ?? 0) === 0 ? "今日无错题" : "开始重刷今日错题"}
                   </Button>
                 </div>
               </div>
@@ -1229,7 +1259,7 @@ export default function BankDrillPage() {
                   <Select
                     value={speedDelay}
                     onChange={(e) => updateSpeedDelay(Number(e.target.value))}
-                    className="!w-40"
+                    className="!w-auto min-w-[11rem]"
                     title="答完一题后自动进入下一题的倒计时秒数"
                   >
                     {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
@@ -1506,7 +1536,7 @@ function StatCard({ label, value, tone }: { label: string; value: string; tone?:
   );
 }
 
-function WrongQuestionItem({
+export function WrongQuestionItem({
   question,
   result,
   initialAiExplain,
@@ -1867,9 +1897,12 @@ function WrongQuestionItem({
             </button>
           </div>
           {result.explanation && (
-            <p className="drill-explanation-text mt-1 whitespace-pre-wrap leading-relaxed text-gray-600 dark:text-gray-400">
-              {result.explanation}
-            </p>
+            <div className="drill-explanation-text mt-1 leading-relaxed text-gray-600 dark:text-gray-400">
+              <MarkdownLite
+                text={result.explanation}
+                className="msg-md prose prose-sm max-w-none dark:prose-invert"
+              />
+            </div>
           )}
 
           {/* AI 深度流式解答 */}

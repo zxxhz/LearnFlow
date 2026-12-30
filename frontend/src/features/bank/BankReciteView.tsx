@@ -1,5 +1,5 @@
 // 背题模式：直接展示题目 / 选项 / 答案 / 解析，不提交作答，支持上一题 / 下一题浏览
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { CSSProperties } from "react";
 import { Badge, Button } from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
@@ -26,6 +26,33 @@ export default function BankReciteView({
   const [idx, setIdx] = useState(0);
   const current = questions[idx];
   const total = questions.length;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setIdx((i) => Math.max(0, i - 1));
+      } else if (e.key === "ArrowRight" || e.key === "Enter") {
+        if (target?.tagName === "BUTTON") return;
+        e.preventDefault();
+        if (idx < total - 1) setIdx((i) => Math.min(total - 1, i + 1));
+        else if (e.key === "Enter") onExit();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [idx, total, onExit]);
 
   if (!current) {
     return (
@@ -180,7 +207,7 @@ export default function BankReciteView({
           ← 上一题
         </Button>
         <span className="text-xs text-gray-400 dark:text-gray-500">
-          {idx + 1} / {total} · 背题不记录作答
+          {idx + 1} / {total} · 背题不记录作答 · 快捷键：← / → / Enter 切题
         </span>
         {idx < total - 1 ? (
           <Button onClick={() => setIdx((i) => Math.min(total - 1, i + 1))}>下一题 →</Button>

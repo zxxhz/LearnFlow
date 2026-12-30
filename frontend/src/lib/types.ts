@@ -470,6 +470,9 @@ export interface SearchHit {
   section_id: string;
   heading: string;
   snippet: string;
+  kind?: "document" | "annotation" | "bank" | "mindmap";
+  href?: string;
+  subtitle?: string;
 }
 
 export interface BackupItem {
@@ -702,6 +705,7 @@ export interface BankWrongQuestion extends BankQuestion {
   is_key: boolean;
   is_slain: boolean;
   mastered: boolean;
+  is_doubtful?: boolean;
   /** 最近一次未撤回作答内容（主观题错题重新自评时作为作答原文） */
   last_answer?: string;
 }
@@ -728,6 +732,7 @@ export interface BankStats {
   correct: number;
   accuracy: number;
   wrong_count: number;
+  today_wrong_count?: number;
   by_type: Record<string, { total: number; wrong: number }>;
   mastered_count: number;
   key_count: number;
@@ -1002,6 +1007,7 @@ export interface LastReadChapter {
   document_id: string;
   chapter_index: number;
   chapter_title: string;
+  has_read_before?: boolean;
 }
 
 export interface HardBoneItem {
@@ -1015,6 +1021,7 @@ export interface ActiveMisconceptionItem {
   id: string;
   topic: string;
   tag?: string | null;
+  source_href?: string | null;
 }
 
 export interface RevisitItemOut {

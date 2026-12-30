@@ -71,18 +71,14 @@ export default function MindMapAgentPanel({
     return () => clearTimeout(t);
   }, []);
 
-  // 注册页内助教标记，避免与全局 Ctrl+J 助教抽屉重叠；并支持 Esc 关闭
+  // 注册页内助教标记，避免与全局 Ctrl+J 助教抽屉重叠；
+  // Esc 退栈统一交由 MindMapCanvasPage 按优先级处理，避免连关其他浮层与面板
   useEffect(() => {
     markPageAssistantOpen(!closing);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("keydown", onKey);
       markPageAssistantOpen(false);
     };
-  }, [closing, onClose]);
+  }, [closing]);
 
   const [messages, setMessages] = useState<MessageItem[]>(() => loadStoredMessages(mindmapId));
 

@@ -71,6 +71,7 @@ async def import_mindmap(data: MindMapImportRequest, db: AsyncSession = Depends(
 
     tree: dict[str, Any]
     detected_title = data.title.strip()
+    imported_settings: dict[str, Any] = {}
 
     is_json = False
     if data.format == "json" or (data.format == "auto" and raw_content.startswith("{")):
@@ -83,6 +84,8 @@ async def import_mindmap(data: MindMapImportRequest, db: AsyncSession = Depends(
                 )
                 if not detected_title and parsed.get("title"):
                     detected_title = str(parsed["title"]).strip()
+                if isinstance(parsed.get("settings"), dict):
+                    imported_settings = parsed["settings"]
                 is_json = True
         except json.JSONDecodeError:
             pass
@@ -105,6 +108,7 @@ async def import_mindmap(data: MindMapImportRequest, db: AsyncSession = Depends(
         title=final_title,
         topic="导入知识体系",
         root=tree,
+        settings=imported_settings,
         source="import",
     )
     try:
@@ -212,19 +216,30 @@ async def export_mindmap_json(mindmap_id: str, db: AsyncSession = Depends(get_db
     if not mm:
         raise HTTPException(status_code=404, detail="思维导图不存在")
     import json as _json
+    import re as _re
+    from urllib.parse import quote
 
     from fastapi.responses import Response
 
-    payload = _json.dumps({"title": mm.title, "topic": mm.topic, "root": mm.root}, ensure_ascii=False, indent=2)
-    from urllib.parse import quote
+    payload = _json.dumps(
+        {
+            "title": mm.title,
+            "topic": mm.topic,
+            "root": mm.root,
+            "settings": mm.settings or {},
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    safe_title = _re.sub(r'[\\/:*?"<>|]+', "_", (mm.title or "思维导图")).strip() or "思维导图"
 
     return Response(
         content=payload,
         media_type="application/json",
-    headers={
-        # RFC 5987：filename* 值内不允许裸空格，整名一起编码
-        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'{mm.title} mindmap.json')}",
-    },
+        headers={
+            # RFC 5987：filename* 值内不允许裸空格，整名一起编码
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'{safe_title} mindmap.json')}",
+        },
     )
 
 

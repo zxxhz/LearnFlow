@@ -6,6 +6,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import type { ImportAnalysis, ImportChapter } from "../../lib/types";
 import { Badge, Button, Input, Spinner, Textarea } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 
 interface EditableChapter extends ImportChapter {
   include: boolean;
@@ -331,6 +332,10 @@ export default function ImportPage() {
       {/* ===== 轻量 PDF 导入 ===== */}
       {tab === "pdf" && !analysis && (
         <>
+          <LlmSetupBanner
+            featureName="扫描版 PDF 视觉转写（有文字层的 PDF 不受影响，仍可直接导入）"
+            className="mt-3"
+          />
           <p className="mt-3 text-sm text-gray-500 dark:text-gray-400">
             选择 PDF 教材或讲义：有文字层的 PDF 直接抽取全文（不消耗 AI）；扫描版/图片型 PDF 自动逐页视觉转写（≤16 页，需配置多模态模型）。
           </p>
@@ -458,6 +463,10 @@ export default function ImportPage() {
             if (e.dataTransfer.files.length > 0) pickPhotoInput(e.dataTransfer.files);
           }}
         >
+          <LlmSetupBanner
+            featureName="拍照识别与 AI 转写"
+            className="mb-3"
+          />
           <p className="text-sm text-gray-500 dark:text-gray-400">
             拍摄书上的内容或例题（手机点「拍照」直接拉起相机），AI 转写为结构化教材并解释扩充——例题自动补全解题过程，建课后即可针对章节出练习题。
           </p>

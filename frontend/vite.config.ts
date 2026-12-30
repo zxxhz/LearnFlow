@@ -19,7 +19,18 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": "http://127.0.0.1:8420",
+      "/api": {
+        target: "http://127.0.0.1:8420",
+        changeOrigin: true,
+        headers: {
+          origin: "http://127.0.0.1:8420",
+        },
+        configure: (proxy) => {
+          proxy.on("proxyReq", (proxyReq) => {
+            proxyReq.setHeader("Origin", "http://127.0.0.1:8420");
+          });
+        },
+      },
     },
   },
   build: {

@@ -164,7 +164,9 @@ def render_sync(expressions: str, x_min: float, x_max: float) -> str:
             if len(seg_x) > 1:
                 ax.plot(seg_x, seg_y, linewidth=1.8, label=line.strip())
     except (ValueError, sp.SympifyError, TypeError, SyntaxError) as e:
-        raise HTTPException(status_code=400, detail=f"表达式无法解析：{e}")
+        msg = str(e).strip()
+        detail = msg if msg.startswith(("表达式", "无法解析")) else f"表达式无法解析：{msg}"
+        raise HTTPException(status_code=400, detail=detail)
 
     ax.axhline(0, color="#9ca3af", linewidth=0.8)
     ax.axvline(0, color="#9ca3af", linewidth=0.8)

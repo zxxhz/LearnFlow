@@ -41,11 +41,28 @@ function RoutedErrorBoundary({ children }: { children: React.ReactNode }) {
 /** 404 兜底：给迷路用户一个回得去的入口 */
 function NotFoundRoute() {
   return (
-    <div className="p-10 text-center text-gray-500 dark:text-gray-400">
-      <p>页面不存在</p>
-      <Link to="/" className="mt-3 inline-block text-brand-600 underline dark:text-brand-400">
-        返回首页
-      </Link>
+    <div className="flex min-h-[60vh] flex-col items-center justify-center p-10 text-center">
+      <div className="text-5xl">🧭</div>
+      <h1 className="mt-4 text-xl font-bold text-gray-900 dark:text-gray-100">
+        页面走丢了（404）
+      </h1>
+      <p className="mt-2 max-w-sm text-sm text-gray-500 dark:text-gray-400">
+        你访问的地址不存在，可能已被移动或输入有误。你可以返回首页继续学习，或使用搜索查找课程与笔记。
+      </p>
+      <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+        <Link
+          to="/"
+          className="inline-flex items-center rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-brand-700"
+        >
+          返回首页
+        </Link>
+        <Link
+          to="/search"
+          className="inline-flex items-center rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-300 dark:hover:bg-gray-800"
+        >
+          搜索内容
+        </Link>
+      </div>
     </div>
   );
 }

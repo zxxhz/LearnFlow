@@ -50,10 +50,19 @@ def clean_title(title: str) -> str:
     # 仅剥除带点号/顿号/括号的层级序号与列表符；裸数字+空格（如 "8086 架构"）不是序号
     t = re.sub(r"^(?:\d+(?:\.\d+)+\s*|\d+[.、)．]\s*|[-*+•]\s+)+", "", t)
     t = re.sub(r"^[.、\s]+", "", t).strip()
-    # 中文冒号总是键值对分隔符："核心机制：页面置换" -> "页面置换"
+    # 中文冒号：仅当冒号前是通用引导语（如「核心机制：页面置换」「要点：xxx」）时剥离前缀，
+    # 保留「分布式链路追踪：OpenTelemetry 采样策略」等有语义的完整概念标题
     if "：" in t:
         parts = t.split("：", 1)
-        t = parts[1].strip() if len(parts[1].strip()) >= 2 else parts[0].strip()
+        prefix = parts[0].strip()
+        suffix = parts[1].strip()
+        guide_prefixes = {
+            "核心机制", "核心概念", "核心原理", "关键点", "要点", "定义", "说明",
+            "简介", "概述", "总结", "特点", "特征", "注意", "提示", "示例", "例子",
+            "概念", "原理", "机制", "标题", "主题", "分支", "步骤", "注",
+        }
+        if suffix and len(suffix) >= 2 and prefix in guide_prefixes:
+            t = suffix
     else:
         # 英文冒号：跳过 C++ 命名空间（::）与 URL；单冒号且前段像引导语时取后段
         m = re.match(r"^([^:：]{2,14})\s*:\s+(.{2,})$", t)

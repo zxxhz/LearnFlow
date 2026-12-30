@@ -506,7 +506,11 @@ export const api = {
       scenes?: Partial<Record<SceneName, Partial<SceneLLMConfig>>>;
       preferences?: Partial<Preferences>;
     }) => request<SettingsData>("/settings", { method: "PUT", ...jsonBody(body) }),
-    testLlm: () => request<LLMTestResult>("/settings/llm/test", { method: "POST" }),
+    testLlm: (draft?: { base_url?: string; api_key?: string; model?: string }) =>
+      request<LLMTestResult>("/settings/llm/test", {
+        method: "POST",
+        ...(draft ? jsonBody(draft) : {}),
+      }),
     openDataDir: () =>
       request<{ ok: boolean }>("/settings/open-data-dir", { method: "POST" }),
     openDownloadsDir: () =>
@@ -883,10 +887,20 @@ export const api = {
         body: fd,
       });
     },
-    list: (documentId?: string, bankCourseId?: string) => {
+    list: (
+      documentIdOrParams?: string | { document_id?: string; bank_course_id?: string },
+      bankCourseId?: string
+    ) => {
       const sp = new URLSearchParams();
-      if (documentId) sp.set("document_id", documentId);
-      if (bankCourseId !== undefined) sp.set("bank_course_id", bankCourseId);
+      if (documentIdOrParams && typeof documentIdOrParams === "object") {
+        if (documentIdOrParams.document_id) sp.set("document_id", documentIdOrParams.document_id);
+        if (documentIdOrParams.bank_course_id !== undefined) {
+          sp.set("bank_course_id", documentIdOrParams.bank_course_id);
+        }
+      } else {
+        if (documentIdOrParams) sp.set("document_id", documentIdOrParams);
+        if (bankCourseId !== undefined) sp.set("bank_course_id", bankCourseId);
+      }
       const qs = sp.toString();
       const path = qs ? `/banks?${qs}` : "/banks";
       return requestWithOfflineCache<Bank[]>(path, `banks:list:${qs || "all"}`);

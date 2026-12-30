@@ -40,7 +40,7 @@ const GROUPS: {
     countField: "wrong_count",
     activeClass: "border-red-400 bg-red-50 text-red-700 dark:border-red-600 dark:bg-red-950/40 dark:text-red-300",
     emptyText: "错题池是空的，继续保持！",
-    desc: "最近一次未撤回作答失败的题（错题池）",
+    desc: "最近一次未撤回作答失败或存疑的题（错题池）",
   },
   {
     key: "mastered",
@@ -192,9 +192,15 @@ export default function BankWrongPanel({
     onSuccess: () => {
       setThresholdError("");
       qc.invalidateQueries({ queryKey: ["settings"] });
-      // 阈值变化会改变已掌握/未掌握判定
+      // 阈值变化会改变已掌握/未掌握判定（同时刷新单库与题库课程缓存）
+      if (courseId) {
+        qc.invalidateQueries({ queryKey: ["bank-course-wrong", courseId] });
+        qc.invalidateQueries({ queryKey: ["bank-course", courseId] });
+        qc.invalidateQueries({ queryKey: ["bank-courses"] });
+      } else {
+        qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
+      }
       qc.invalidateQueries({ queryKey: ["banks"] });
-      qc.invalidateQueries({ queryKey: ["bank-wrong", bank.id] });
     },
     onError: (e) => setThresholdError((e as Error).message),
   });
@@ -213,7 +219,7 @@ export default function BankWrongPanel({
   const items = wrongQuery.data ?? [];
 
   return (
-    <div className="mt-6 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
+    <div id="bank-wrong-panel" className="mt-6 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
@@ -326,9 +332,13 @@ export default function BankWrongPanel({
               <Button
                 variant="secondary"
                 className="!py-1 text-xs"
-                disabled={wrongBusy || (bank.stats?.wrong_count ?? 0) === 0}
+                disabled={wrongBusy || (bank.stats?.today_wrong_count ?? bank.stats?.wrong_count ?? 0) === 0}
                 onClick={onStartTodayWrong}
-                title={(bank.stats?.wrong_count ?? 0) === 0 ? "当前没有错题" : "只抽今天做错的题（最近一次未撤回作答失败或存疑）"}
+                title={
+                  (bank.stats?.today_wrong_count ?? bank.stats?.wrong_count ?? 0) === 0
+                    ? "今日暂无错题"
+                    : "只抽今天做错的题（最近一次未撤回作答失败或存疑）"
+                }
               >
                 {wrongBusy ? <Spinner className="h-3 w-3" /> : "📅"} 重刷今日错题
               </Button>
@@ -533,6 +543,7 @@ function WrongGroupItem({
         {q.bank_name && <Badge color="blue">📑 {q.bank_name}</Badge>}
         {q.difficulty && <span>难度：{q.difficulty}</span>}
         {q.mastered && <Badge color="green">已掌握</Badge>}
+        {q.is_doubtful && <Badge color="amber">🤔 存疑</Badge>}
         {q.is_key && <Badge color="purple">重点</Badge>}
         {q.is_favorite && <Badge color="amber">收藏</Badge>}
         {q.is_slain && <Badge color="blue">已斩</Badge>}

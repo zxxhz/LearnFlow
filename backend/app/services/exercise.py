@@ -843,8 +843,10 @@ async def submit(
             result["status"] == "success"
             and normalize_output(result["stdout"]) == normalize_output(exercise.expected_output)
         )
+        hardcoded_hit = False
         if passed and is_hardcoded_output(content, exercise.expected_output):
             passed = False
+            hardcoded_hit = True
             result["status"] = "runtime_error"
             result["stderr"] = (
                 (result["stderr"] + "\n" if result["stderr"] else "")
@@ -861,7 +863,15 @@ async def submit(
             duration_ms=result["duration_ms"],
             passed=passed,
             is_doubtful=is_doubtful,
-            feedback="" if passed else _code_fail_hint(result["status"]),
+            feedback=(
+                ""
+                if passed
+                else (
+                    "检测到直接输出目标结果，请通过变量或计算逻辑得出答案"
+                    if hardcoded_hit
+                    else _code_fail_hint(result["status"])
+                )
+            ),
         )
     elif exercise.kind == EXERCISE_CHOICE:
         passed = _norm_choice(content) == exercise.answer.strip().upper()[:1]

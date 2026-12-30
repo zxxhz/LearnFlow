@@ -85,6 +85,7 @@ class BankWrongQuestionOut(BankQuestionOut):
     answer: str
     answer_raw: str
     explanation: str
+    is_doubtful: bool = False
 
 
 class BankAttemptResult(BaseModel):
@@ -109,6 +110,7 @@ class BankStatsOut(BaseModel):
     correct: int  # 最近一次作答正确的题数
     accuracy: float  # 全部未撤回流水的累计正确率（%；已撤回的误触作答不计入）
     wrong_count: int  # 错题池大小
+    today_wrong_count: int = 0  # 今日错题池大小（最近一次未撤回作答在本地今天且未过或存疑）
     by_type: dict[str, dict]
     # v0.6.0 新统计口径
     mastered_count: int = 0

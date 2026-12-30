@@ -157,9 +157,17 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode,
   }, [exercise.latest_attempt?.id, wrongBookMode, submittedInSession]);
 
   const submit = useMutation({
-    mutationFn: () => {
-      const content = isCode ? (draft ?? "") : isChoice ? (choicePick ?? "") : answer;
-      return api.exercises.submit(exercise.id, content, isDoubtful, {
+    mutationFn: (override?: { content?: string; isDoubtful?: boolean }) => {
+      const content =
+        override?.content !== undefined
+          ? override.content
+          : isCode
+            ? (draft ?? "")
+            : isChoice
+              ? (choicePick ?? "")
+              : answer;
+      const doubtful = override?.isDoubtful !== undefined ? override.isDoubtful : isDoubtful;
+      return api.exercises.submit(exercise.id, content, doubtful, {
         used_hint: usedHint,
         used_answer: usedAnswer,
         used_history: usedHistory,
@@ -168,7 +176,7 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode,
     },
     onSuccess: (res) => {
       setSubmittedInSession(true);
-      if (res?.passed) onPassed?.();
+      if (res?.passed && !res?.is_doubtful) onPassed?.();
       queryClient.invalidateQueries({ queryKey: ["exercises", documentId] });
       queryClient.invalidateQueries({ queryKey: ["exercises-wrongbook"] });
       // 小测题同源提交，需刷新 quizzes 缓存才能拿到作答后的参考答案回显
@@ -232,16 +240,40 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode,
     }
   };
 
+  const confirmMastered = () => {
+    const prevContent =
+      attempt?.content || (isCode ? (draft ?? "") : isChoice ? (choicePick ?? "") : answer);
+    if (!prevContent.trim()) return;
+    setIsDoubtful(false);
+    submit.mutate({ content: prevContent, isDoubtful: false });
+  };
+
+  const hideWrongBookSpoilers = Boolean(wrongBookMode && !submittedInSession && !showPrevFeedback);
+
   const renderAttemptResult = () =>
     attempt && (
       <div className="mt-2 space-y-2">
         {attempt.passed === true ? (
-          <div className="rounded-lg bg-green-50 dark:bg-green-900/30 px-3 py-2 exercise-result-banner font-medium text-green-700 dark:text-green-400">
-            ✅ 通过{isCode ? "！输出与目标一致，关卡已通关。" : isMath ? "！公式与参考答案代数等价。" : ""}
-          </div>
+          wrongBookMode && !submittedInSession && attempt.is_doubtful ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
+              <span>🤔 存疑待确认：上次虽答对但标记了不确定，重新独立作答或直接确认掌握。</span>
+              <button
+                type="button"
+                disabled={pending}
+                onClick={confirmMastered}
+                className="shrink-0 whitespace-nowrap rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-700 disabled:opacity-50"
+              >
+                ✓ 我已弄懂，确认掌握
+              </button>
+            </div>
+          ) : (
+            <div className="rounded-lg bg-green-50 dark:bg-green-900/30 px-3 py-2 exercise-result-banner font-medium text-green-700 dark:text-green-400">
+              ✅ 通过{isCode ? "！输出与目标一致，关卡已通关。" : isMath ? "！公式与参考答案代数等价。" : ""}
+            </div>
+          )
         ) : (
           attempt.passed === false && (
-            wrongBookMode && !submittedInSession && !showPrevFeedback ? (
+            hideWrongBookSpoilers ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-amber-300 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
                 <span>上次作答未通过，请重新作答（已隐藏原答案避免剧透）</span>
                 <button
@@ -278,7 +310,7 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode,
           </div>
         )}
 
-        {isCode && (attempt.stdout || attempt.stderr) && (
+        {isCode && !hideWrongBookSpoilers && (attempt.stdout || attempt.stderr) && (
           <div className="rounded-lg bg-gray-900/95 p-2.5 font-mono text-[0.85em]">
             <div className="mb-1 text-[0.8em] text-gray-400 dark:text-gray-500">你的输出</div>
             {attempt.stdout && <pre className="whitespace-pre-wrap text-green-200">{attempt.stdout}</pre>}
@@ -752,14 +784,59 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode,
           {attempt && (
             <div className="mt-2 space-y-2">
               {attempt.passed === true && (
-                <div className="rounded-lg bg-green-50 dark:bg-green-900/30 px-3 py-2 exercise-result-banner font-medium text-green-700 dark:text-green-400">✅ 通过</div>
+                wrongBookMode && !submittedInSession && attempt.is_doubtful ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
+                    <span>🤔 存疑待确认：上次虽通过但标记了不确定，重新作答或直接确认掌握。</span>
+                    <button
+                      type="button"
+                      disabled={pending}
+                      onClick={confirmMastered}
+                      className="shrink-0 whitespace-nowrap rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      ✓ 我已弄懂，确认掌握
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded-lg bg-green-50 dark:bg-green-900/30 px-3 py-2 exercise-result-banner font-medium text-green-700 dark:text-green-400">✅ 通过</div>
+                )
               )}
               {attempt.passed === false && (
-                <div className="rounded-lg bg-red-50 dark:bg-red-900/30 px-3 py-2 exercise-result-banner font-medium text-red-700 dark:text-red-400">❌ 未通过</div>
+                hideWrongBookSpoilers ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-amber-300 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                    <span>上次作答未通过，请重新作答（已隐藏原反馈避免剧透）</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowPrevFeedback(true);
+                        if (!usedAnswer) {
+                          setUsedAnswer(true);
+                          markAssist("answer");
+                        }
+                      }}
+                      className="whitespace-nowrap underline hover:text-amber-900 dark:hover:text-amber-100"
+                    >
+                      查看上次提示 / 答案
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded-lg bg-red-50 dark:bg-red-900/30 px-3 py-2 exercise-result-banner font-medium text-red-700 dark:text-red-400">❌ 未通过</div>
+                )
               )}
-              {attempt.feedback && (
+              {attempt.feedback && !(attempt.passed === false && hideWrongBookSpoilers) && (
                 <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 p-2.5 exercise-task-md text-gray-700 dark:text-gray-300 [&_p]:my-1">
                   <MarkdownLite text={attempt.feedback} />
+                </div>
+              )}
+              {attempt.passed === false && assistant && (
+                <div className="mt-1">
+                  <button
+                    type="button"
+                    onClick={askAssistant}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/40 px-2.5 py-1.5 text-[0.85em] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/60 transition-colors shadow-sm"
+                  >
+                    <span>🤖</span>
+                    <span>问 AI 助教：卡在哪一步了？</span>
+                  </button>
                 </div>
               )}
               <button className="text-[0.85em] text-gray-400 dark:text-gray-500 underline hover:text-gray-600 dark:hover:text-gray-300" onClick={onRevealAnswer}>

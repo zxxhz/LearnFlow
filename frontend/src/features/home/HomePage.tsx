@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api, getRelayConfig, getRelayStatus } from "../../lib/api";
 import { resolveRelayAiMode } from "../../lib/relayAiMode";
 import { Badge, Button, EmptyState, Spinner } from "../../components/ui";
+import LlmSetupBanner from "../../components/LlmSetupBanner";
 import { TodayStudyHub } from "./TodayStudyHub";
 
 const STATUS_BADGE: Record<string, { label: string; color: "gray" | "green" | "blue" | "amber" }> = {
@@ -52,7 +53,7 @@ export default function HomePage() {
   };
 
   return (
-    <div className="mx-auto max-w-5xl p-8">
+    <div className="mx-auto max-w-5xl p-4 sm:p-8">
       <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">我的课程</h1>
@@ -69,8 +70,8 @@ export default function HomePage() {
         </div>
       </div>
 
-      {/* 云端模式冷启动引导：尚未配置云端大模型或本地节点离线时给出直接入口 */}
-      {showCloudSetupBanner && (
+      {/* 冷启动 LLM 引导：云端模式显示云端状态条；本地模式未配置时也给出清晰直达引导 */}
+      {showCloudSetupBanner ? (
         <button
           type="button"
           onClick={() => navigate("/settings")}
@@ -83,6 +84,14 @@ export default function HomePage() {
             去设置配置 →
           </span>
         </button>
+      ) : (
+        !isRelayServer && (
+          <LlmSetupBanner
+            featureName="AI 建课、答疑与拍题"
+            note="仍可先导入本地 Markdown 或刷题库。"
+            className="mb-5"
+          />
+        )
       )}
 
       {/* 首页「今天」学习行动中枢 */}
@@ -118,6 +127,8 @@ export default function HomePage() {
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {courses.map((c) => {
             const badge = STATUS_BADGE[c.status] ?? STATUS_BADGE.draft;
+            const genPct = c.total_chapters > 0 ? Math.round((c.done_chapters / c.total_chapters) * 100) : 0;
+            const allGenerated = c.total_chapters > 0 && c.done_chapters >= c.total_chapters;
             return (
               <div
                 key={c.id}
@@ -143,17 +154,19 @@ export default function HomePage() {
                   </div>
                 </div>
                 <p className="mt-1 line-clamp-2 text-sm text-gray-500 dark:text-gray-400">{c.topic}</p>
-                <div className="mt-4 flex items-center justify-between text-xs text-gray-400 dark:text-gray-500">
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-gray-400 dark:text-gray-500">
                   <span>
-                    {c.total_chapters > 0 ? `进度 ${c.done_chapters}/${c.total_chapters} 章` : "尚未生成"}
+                    {c.total_chapters > 0
+                      ? `已准备 ${c.done_chapters}/${c.total_chapters} 章${allGenerated ? "（点卡片进入研读）" : ""}`
+                      : "尚未生成章节"}
                   </span>
                   <span>{new Date(c.updated_at).toLocaleDateString("zh-CN")}</span>
                 </div>
-                {c.total_chapters > 0 && (
-                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
+                {c.total_chapters > 0 && !allGenerated && (
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800" title={`章节准备进度 ${genPct}%`}>
                     <div
-                      className="h-full rounded-full bg-brand-500"
-                      style={{ width: `${Math.round((c.done_chapters / c.total_chapters) * 100)}%` }}
+                      className="h-full rounded-full bg-emerald-500"
+                      style={{ width: `${genPct}%` }}
                     />
                   </div>
                 )}

@@ -7,6 +7,7 @@ import type { MindMapSummary } from "../../lib/types";
 import { Button, ConfirmDialog, DropdownMenu, EmptyState, Modal, Spinner, Textarea } from "../../components/ui";
 import LlmSetupBanner from "../../components/LlmSetupBanner";
 import { showToast } from "../../lib/toast";
+import { sanitizeFilename } from "./mindmapExport";
 
 export default function MindMapListPage() {
   const navigate = useNavigate();
@@ -98,7 +99,7 @@ export default function MindMapListPage() {
     try {
       const res = await api.mindmaps.exportMarkdown(id);
       const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
-      await saveBlobAs(blob, `${title || "思维导图"}.md`);
+      await saveBlobAs(blob, `${sanitizeFilename(title)}.md`);
     } catch (err) {
       showToast(`❌ 导出失败: ${(err as Error).message}`);
     }

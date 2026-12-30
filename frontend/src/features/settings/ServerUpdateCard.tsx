@@ -84,7 +84,14 @@ export default function ServerUpdateCard({ embedded = false }: { embedded?: bool
     return null;
   }
 
-  const hasUpdate = versionInfo?.has_update ?? false;
+  const rawCurrentVersion = (versionInfo?.current_version || "").trim();
+  const isDisconnected =
+    !rawCurrentVersion ||
+    rawCurrentVersion === "未连接" ||
+    rawCurrentVersion === "无法连接" ||
+    rawCurrentVersion === "未知" ||
+    Boolean(versionInfo?.check_error);
+  const hasUpdate = !isDisconnected && Boolean(versionInfo?.has_update);
 
   return (
     <section
@@ -141,22 +148,36 @@ export default function ServerUpdateCard({ embedded = false }: { embedded?: bool
             <div>
               <div className="text-xs text-gray-400 dark:text-gray-500">当前运行版本</div>
               <div className="text-sm font-semibold text-gray-800 dark:text-gray-200 mt-0.5">
-                v{versionInfo.current_version}
+                {isDisconnected ? (
+                  <span className="text-gray-500 dark:text-gray-400">
+                    {rawCurrentVersion || "未连接"}
+                  </span>
+                ) : (
+                  `v${rawCurrentVersion.replace(/^v/, "")}`
+                )}
               </div>
             </div>
 
             <div>
               <div className="text-xs text-gray-400 dark:text-gray-500">云端最新发布</div>
               <div className="text-sm font-semibold text-gray-800 dark:text-gray-200 mt-0.5 flex items-center gap-2">
-                {versionInfo.latest_version ? `v${versionInfo.latest_version.replace(/^v/, "")}` : "最新"}
-                {hasUpdate ? (
-                  <span className="inline-flex items-center rounded-md bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                    可升级
+                {isDisconnected ? (
+                  <span className="inline-flex items-center rounded-md bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 text-xs font-medium text-gray-500 dark:text-gray-400 border border-gray-200 dark:border-gray-700">
+                    未连接云端服务
                   </span>
                 ) : (
-                  <span className="inline-flex items-center rounded-md bg-green-50 dark:bg-green-950/60 px-1.5 py-0.5 text-xs font-medium text-green-700 dark:text-green-300 border border-green-200 dark:border-green-800">
-                    已是最新
-                  </span>
+                  <>
+                    {versionInfo.latest_version ? `v${versionInfo.latest_version.replace(/^v/, "")}` : "最新"}
+                    {hasUpdate ? (
+                      <span className="inline-flex items-center rounded-md bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                        可升级
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center rounded-md bg-green-50 dark:bg-green-950/60 px-1.5 py-0.5 text-xs font-medium text-green-700 dark:text-green-300 border border-green-200 dark:border-green-800">
+                        已是最新
+                      </span>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -241,8 +262,13 @@ export default function ServerUpdateCard({ embedded = false }: { embedded?: bool
             </div>
           )}
 
-          {/* 如果已是最新版本 */}
-          {!hasUpdate && !updating && (
+          {/* 未连接或已是最新版本 */}
+          {isDisconnected && !updating && (
+            <div className="text-xs text-gray-500 dark:text-gray-400 px-1">
+              {versionInfo.check_error || "尚未连接云端中转服务，连接后可查看远程服务端版本与更新状态。"}
+            </div>
+          )}
+          {!isDisconnected && !hasUpdate && !updating && (
             <div className="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400 px-1">
               <span>当前服务端已处于最新版本状态，无需更新。</span>
               {versionInfo.html_url && (

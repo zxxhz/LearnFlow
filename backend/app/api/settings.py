@@ -145,19 +145,78 @@ async def update_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_d
     return _masked_out(row)
 
 
+class LLMTestRequest(BaseModel):
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+
+
 @router.post("/settings/llm/test", response_model=LLMTestResult)
-async def test_llm(db: AsyncSession = Depends(get_db)):
+async def test_llm(
+    body: LLMTestRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    import re
+    from app.services.llm.openai_compat import OpenAICompatAdapter
+
     t0 = time.perf_counter()
     try:
-        # 测试连接用 15s 短超时：不可达的 base_url 不该把"测试"按钮卡住几分钟
-        adapter = await create_adapter_from_settings(db, request_timeout=15.0)
+        has_draft = body is not None and any(
+            v is not None for v in (body.base_url, body.api_key, body.model)
+        )
+        if has_draft and body is not None:
+            row = await _load_row(db)
+            current = _load_llm_json(row)
+            old_base = (str(current.get("base_url") or "")).rstrip("/")
+            new_base = (
+                str(body.base_url if body.base_url is not None else current.get("base_url") or "")
+            ).strip()
+            new_model = (
+                str(body.model if body.model is not None else current.get("model") or "")
+            ).strip()
+            raw_key = (body.api_key or "").strip()
+            is_local = bool(
+                new_base
+                and re.match(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?(/|$)", new_base, re.I)
+            )
+            if raw_key and "****" not in raw_key:
+                new_key = raw_key
+            elif old_base and new_base.rstrip("/") == old_base:
+                # 仅在服务地址未变更时沿用已保存密钥，防止密钥泄露到新端点
+                new_key = str(current.get("api_key") or "")
+            else:
+                if not is_local and old_base and new_base.rstrip("/") != old_base:
+                    return LLMTestResult(
+                        ok=False,
+                        error="更换服务地址（Base URL）后请重新填写对应的 API Key 再测试。",
+                        latency_ms=0,
+                    )
+                new_key = ""
+            if not new_base or not new_model or (not new_key and not is_local):
+                return LLMTestResult(
+                    ok=False,
+                    error="请填写完整的服务地址（Base URL）、API Key 和模型名（本地 Ollama 可留空 Key）。",
+                    latency_ms=0,
+                )
+            adapter = OpenAICompatAdapter(
+                base_url=new_base,
+                api_key=new_key or "EMPTY",
+                model=new_model,
+                request_timeout=15.0,
+            )
+        else:
+            # 测试连接用 15s 短超时：不可达的 base_url 不该把"测试"按钮卡住几分钟
+            adapter = await create_adapter_from_settings(db, request_timeout=15.0)
         reply = await adapter.chat(
             [{"role": "user", "content": "请只回复两个字母：OK"}]
         )
         latency = int((time.perf_counter() - t0) * 1000)
         return LLMTestResult(ok=True, model_reply=str(reply)[:100], latency_ms=latency)
     except LLMError as e:
-        return LLMTestResult(ok=False, error=e.message, latency_ms=int((time.perf_counter() - t0) * 1000))
+        msg = e.message
+        if "尚未配置 LLM 服务" in msg:
+            msg = "请先填写完整的服务地址（Base URL）、API Key 和模型名（本地 Ollama 可留空 Key）。"
+        return LLMTestResult(ok=False, error=msg, latency_ms=int((time.perf_counter() - t0) * 1000))
     except Exception as e:  # 兜底：测试接口不抛 5xx
         logger.warning("LLM test failed: %r", e)
         return LLMTestResult(ok=False, error="测试失败，请检查配置与网络。")

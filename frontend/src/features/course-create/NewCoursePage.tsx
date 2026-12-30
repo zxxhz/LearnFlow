@@ -38,9 +38,17 @@ export default function NewCoursePage() {
 
       <LlmSetupBanner
         featureName="AI 生成课程大纲与章节"
-        note="若想先免费体验，也可以去「导入课程」上传本地 Markdown 文档。"
         className="mt-4"
       />
+      <div className="mt-2 flex flex-wrap items-center justify-end gap-2 text-xs">
+        <span className="text-gray-500 dark:text-gray-400">想先免配置体验完整阅读与沙箱？</span>
+        <Link
+          to="/import"
+          className="inline-flex items-center gap-1 rounded-lg border border-brand-200 bg-brand-50 px-3 py-1.5 font-medium text-brand-700 transition hover:border-brand-400 hover:bg-brand-100 dark:border-brand-800 dark:bg-brand-950/40 dark:text-brand-300"
+        >
+          📥 改用导入本地文档 →
+        </Link>
+      </div>
 
       <div className="mt-6 space-y-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
         <div>

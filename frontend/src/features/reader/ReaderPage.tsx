@@ -33,6 +33,7 @@ import { useFontSize } from "../../lib/fontSize";
 import { FontSizeControl } from "../../components/FontSizeControl";
 import ErrorBoundary from "../../components/ErrorBoundary";
 import { showToast } from "../../lib/toast";
+import { markPageAssistantOpen } from "../../lib/pageAssistant";
 
 /** 小屏左侧抽屉壳：蒙层淡入 + 内容从左滑入/滑出（20ms 挂载 + 过渡 + 延迟卸载，与全站抽屉一致）。
  *  children 在出场动画期间保持挂载，动画结束后才真正卸载。 */
@@ -124,11 +125,34 @@ export default function ReaderPage() {
     enabled: !!documentId,
   });
 
-  // 阅读时长心跳：页面可见时每 30s 上报一次（后端按本地日聚合，PRD §5.6 延伸）
+  // 阅读时长心跳：页面可见且近 2 分钟有交互时每 30s 上报一次（后端按本地日聚合，PRD §5.6 延伸）
+  const lastActivityRef = useRef<number>(Date.now());
+  useEffect(() => {
+    const markActive = () => {
+      lastActivityRef.current = Date.now();
+    };
+    const events: (keyof WindowEventMap)[] = [
+      "mousemove",
+      "keydown",
+      "scroll",
+      "pointerdown",
+      "touchstart",
+    ];
+    events.forEach((ev) => window.addEventListener(ev, markActive, { passive: true }));
+    const mainEl = scrollRef.current;
+    mainEl?.addEventListener("scroll", markActive, { passive: true });
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, markActive));
+      mainEl?.removeEventListener("scroll", markActive);
+    };
+  }, [contentQuery.data]);
+
   useEffect(() => {
     if (!documentId) return;
+    lastActivityRef.current = Date.now();
     const timer = setInterval(() => {
-      if (document.visibilityState === "visible") {
+      const idleMs = Date.now() - lastActivityRef.current;
+      if (document.visibilityState === "visible" && idleMs < 120_000) {
         api.study.ping(30).catch(() => {});
       }
     }, 30_000);
@@ -190,6 +214,10 @@ export default function ReaderPage() {
   const [assistantScene, setAssistantScene] = useState<AssistantSceneContext | null>(null);
   const [assistantLabel, setAssistantLabel] = useState("");
   const isCardOpen = (assistantOpen || !!currentActiveAnn) && !isClosingCard;
+  useEffect(() => {
+    markPageAssistantOpen(isCardOpen);
+    return () => markPageAssistantOpen(false);
+  }, [isCardOpen]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [isClosingDrawer, setIsClosingDrawer] = useState(false);
   const [kpOpen, setKpOpen] = useState(false);
@@ -573,6 +601,7 @@ export default function ReaderPage() {
   const jumpTo = (sectionId: string, annId?: string) => {
     const el = document.querySelector(`[data-section-id="${sectionId}"]`);
     if (el) {
+      if (scrollRef.current) scrollRef.current.dataset.userScrolled = "1";
       el.scrollIntoView({ behavior: "smooth", block: "center" });
       setFlashSection(sectionId);
       setTimeout(() => setFlashSection(null), 1600);
@@ -630,19 +659,25 @@ export default function ReaderPage() {
     if (!documentId || !content) return;
     const el = scrollRef.current;
     if (!el) return;
+    const hasExplicitTarget = Boolean(searchParams.get("section") || searchParams.get("revisit"));
     const applyRatio = (ratio: number) => {
       const scrollable = el.scrollHeight - el.clientHeight;
       if (scrollable > 0) el.scrollTop = Math.round(ratio * scrollable);
     };
-    try {
-      const saved = JSON.parse(localStorage.getItem(`reading-progress-${documentId}`) || "null");
-      if (saved && typeof saved === "object" && typeof saved.ratio === "number") {
-        applyRatio(saved.ratio);
-      } else if (saved && typeof saved === "number") {
-        el.scrollTop = saved; // 旧版本存的像素值
+    if (hasExplicitTarget) {
+      // 显式深链跳转（搜索定位小节 / 首页复做入口）：标记用户已接管滚动，跳过旧阅读进度恢复
+      el.dataset.userScrolled = "1";
+    } else {
+      try {
+        const saved = JSON.parse(localStorage.getItem(`reading-progress-${documentId}`) || "null");
+        if (saved && typeof saved === "object" && typeof saved.ratio === "number") {
+          applyRatio(saved.ratio);
+        } else if (saved && typeof saved === "number") {
+          el.scrollTop = saved; // 旧版本存的像素值
+        }
+      } catch {
+        /* 损坏的进度记录忽略 */
       }
-    } catch {
-      /* 损坏的进度记录忽略 */
     }
     // 滚动进度写 localStorage 节流：300ms 尾沿合并写（滚动事件高频，逐事件同步写会卡顿）；
     // 卸载/换章时冲刷一次最终位置。键名与数据结构与旧版一致
@@ -666,7 +701,7 @@ export default function ReaderPage() {
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     // 晚到的布局变化（Shiki 高亮/运行结果/图片）会把已恢复位置推走：延迟补偿两次；
-    // 用户已主动滚动（滚轮/触摸）后不再干预
+    // 用户已主动滚动（滚轮/触摸）或显式深链跳转后不再干预
     const reapply = () => {
       if (el.dataset.userScrolled) return;
       try {
@@ -674,8 +709,8 @@ export default function ReaderPage() {
         if (saved?.ratio != null) applyRatio(saved.ratio);
       } catch {}
     };
-    const t1 = setTimeout(reapply, 400);
-    const t2 = setTimeout(reapply, 1200);
+    const t1 = hasExplicitTarget ? null : setTimeout(reapply, 400);
+    const t2 = hasExplicitTarget ? null : setTimeout(reapply, 1200);
     const markUser = () => {
       el.dataset.userScrolled = "1";
     };
@@ -686,11 +721,11 @@ export default function ReaderPage() {
       // 冲刷未落盘的最终滚动位置（换章/卸载都不丢）
       if (progressTimer != null) clearTimeout(progressTimer);
       flushProgress();
-      clearTimeout(t1);
-      clearTimeout(t2);
+      if (t1 != null) clearTimeout(t1);
+      if (t2 != null) clearTimeout(t2);
       delete el.dataset.userScrolled;
     };
-  }, [documentId, content]);
+  }, [documentId, content, searchParams]);
 
   // ===== 切换章节时重置章节级 UI 状态，防止上一章的抽屉/卡片/错误提示残留 =====
   useEffect(() => {
@@ -883,16 +918,21 @@ export default function ReaderPage() {
         </div>
       </aside>
 
-      {/* 正文主区域：独立纵向滚动，仅宽屏(xl+)右侧面板打开时向左避让，窄屏浮层覆盖不压碎正文与工具栏 */}
+      {/* 正文主区域：独立纵向滚动，仅宽屏(xl+)右侧面板打开时向左避让（闯关抽屉 500px，其余 420px），窄屏浮层覆盖不压碎正文与工具栏 */}
       <main
         ref={scrollRef}
         className={`flex-1 h-full overflow-y-auto min-w-0 transition-all duration-300 ease-out ${
-          isRightPanelOpen && !isExerciseFullscreen ? "xl:mr-[420px]" : "mr-0"
+          isExerciseFullscreen
+            ? "mr-0"
+            : exerciseOpen && !isClosingExercise
+              ? "xl:mr-[500px]"
+              : isRightPanelOpen
+                ? "xl:mr-[420px]"
+                : "mr-0"
         }`}
       >
-        <div className="relative mx-auto w-full max-w-3xl px-4 py-8 md:px-10">
-        {/* 页头 */}
-        <div className="sticky top-0 z-20 -mx-4 mb-6 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900/90 px-4 py-2.5 backdrop-blur md:-mx-10 md:px-10">
+        {/* 吸顶工具栏：全宽置顶于 main 内，避免受 max-w-3xl 限制导致 1280/1440px 下换行 */}
+        <div className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-gray-100 dark:border-gray-800 bg-white/95 dark:bg-gray-900/90 px-4 py-2.5 backdrop-blur md:px-8">
           <div className="flex flex-wrap items-center gap-1 shrink-0">
             <Button
               variant="ghost"
@@ -1004,6 +1044,8 @@ export default function ReaderPage() {
           </div>
         </div>
 
+        <div className="relative mx-auto w-full max-w-3xl px-4 py-6 md:px-10">
+
         {regenMsg && (
           <div className="mb-4 flex items-center gap-2 rounded-lg bg-blue-50 px-4 py-2 text-sm text-blue-700">
             {regenMsg.includes("失败") ? "❌" : <Spinner className="h-4 w-4" />} {regenMsg}
@@ -1066,7 +1108,11 @@ export default function ReaderPage() {
                   onRun={onRunCode}
                   adhdMode={adhdMode}
                   pIndex={paragraphIndices[i]}
-                  onReviseSection={(sid, raw) => setReviseTarget({ sectionId: sid, raw })}
+                  onReviseSection={
+                    doc.source === "imported"
+                      ? undefined
+                      : (sid, raw) => setReviseTarget({ sectionId: sid, raw })
+                  }
                 />
               </ErrorBoundary>
             );
@@ -1295,7 +1341,7 @@ export default function ReaderPage() {
       <ConfirmDialog
         open={!!annToDelete}
         title="删除标注"
-        message="将删除该标注及其全部对话，且无法恢复。确定继续吗？"
+        message="将删除该划线及其高亮与备注，对话记录保留在本章助教会话中，确定继续吗？"
         onConfirm={() => {
           const a = annToDelete;
           setAnnToDelete(null);

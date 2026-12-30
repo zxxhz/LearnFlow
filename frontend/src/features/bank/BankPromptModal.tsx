@@ -50,7 +50,8 @@ export default function BankPromptModal({ open, bank, onClose, onSaved }: Props)
       }
     },
     onError: (e) => {
-      setError(`润色失败：${(e as Error).message}`);
+      const msg = (e as Error).message || "请稍后重试";
+      setError(msg.startsWith("AI 润色失败") || msg.startsWith("润色失败") ? msg : `润色失败：${msg}`);
     },
   });
 

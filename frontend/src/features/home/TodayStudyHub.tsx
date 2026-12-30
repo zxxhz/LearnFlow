@@ -1,4 +1,4 @@
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
@@ -25,7 +25,10 @@ export function TodayStudyHub() {
   const [showAllRevisit, setShowAllRevisit] = useState(false);
   const addMoreQuery = useQuery({
     queryKey: ["revisit-today-more", showAllRevisit],
-    queryFn: () => api.revisit.today(showAllRevisit ? Math.max(50, data?.revisit_daily_limit ?? 5) : (data?.revisit_daily_limit ?? 5)),
+    queryFn: () =>
+      api.revisit.today(
+        showAllRevisit ? Math.max(50, data?.revisit_daily_limit ?? 5) : (data?.revisit_daily_limit ?? 5)
+      ),
     enabled: showAllRevisit,
     staleTime: 10_000,
   });
@@ -52,9 +55,10 @@ export function TodayStudyHub() {
   const revisitDueTotal = data.revisit_due_total ?? revisitItems.length;
   const revisitLimit = data.revisit_daily_limit ?? 5;
   const moreItems = addMoreQuery.data?.items ?? [];
+  const hasReadBefore = Boolean(data.last_read?.has_read_before);
 
   return (
-    <div className="mb-8 rounded-2xl border border-brand-200/70 dark:border-brand-800/50 bg-gradient-to-br from-brand-50/40 via-white to-indigo-50/30 dark:from-gray-900/60 dark:via-gray-900/40 dark:to-brand-950/30 p-5 shadow-sm transition-all">
+    <div className="mb-8 rounded-2xl border border-brand-200/70 dark:border-brand-800/50 bg-gradient-to-br from-brand-50/40 via-white to-indigo-50/30 dark:from-gray-900/60 dark:via-gray-900/40 dark:to-brand-950/30 p-4 sm:p-5 shadow-sm transition-all">
       <div className="flex items-center justify-between pb-3.5 border-b border-gray-100 dark:border-gray-800/80 flex-wrap gap-2">
         <div className="flex items-center gap-2">
           <span className="text-base">✨</span>
@@ -66,8 +70,11 @@ export function TodayStudyHub() {
           </span>
         </div>
         {data.today_read_seconds > 0 && (
-          <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-full px-2.5 py-0.5">
-            ⏱ 今日专注投入 {Math.round(data.today_read_seconds / 60)} 分钟
+          <span
+            className="text-xs font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-full px-2.5 py-0.5"
+            title="仅统计讲义阅读页活跃时长（含闲置暂停检测）"
+          >
+            ⏱ 今日阅读专注投入 {Math.round(data.today_read_seconds / 60)} 分钟
           </span>
         )}
       </div>
@@ -95,16 +102,16 @@ export function TodayStudyHub() {
               {(showAllRevisit && moreItems.length > 0 ? moreItems : revisitItems).map((it) => (
                 <div
                   key={it.exercise_id}
-                  className="flex items-center justify-between gap-2 bg-white dark:bg-gray-800/90 p-2 rounded-lg border border-sky-100 dark:border-gray-700 shadow-2xs"
+                  className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-gray-800/90 p-2 rounded-lg border border-sky-100 dark:border-gray-700 shadow-2xs"
                 >
                   <button
                     onClick={() => navigate(`/read/${it.document_id}?revisit=${it.exercise_id}`)}
-                    className="flex items-center gap-2 truncate text-left text-gray-800 dark:text-gray-200 hover:text-sky-700 dark:hover:text-sky-300"
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left text-gray-800 dark:text-gray-200 hover:text-sky-700 dark:hover:text-sky-300"
                     title="进入原关卡复做（代码题默认清空编辑区，保留历史提交）"
                   >
-                    <span>{it.status === "need_fix" ? "⚠" : "🔁"}</span>
-                    <span className="truncate max-w-[220px] font-medium">{it.title}</span>
-                    <span className="text-[10px] text-gray-400 dark:text-gray-500 whitespace-nowrap">
+                    <span className="shrink-0">{it.status === "need_fix" ? "⚠" : "🔁"}</span>
+                    <span className="min-w-0 break-words font-medium">{it.title}</span>
+                    <span className="text-[10px] text-gray-400 dark:text-gray-500 whitespace-nowrap shrink-0">
                       连续 {it.streak}/3 · {it.next_date || "—"}
                     </span>
                   </button>
@@ -141,24 +148,26 @@ export function TodayStudyHub() {
           </div>
         )}
 
-        {/* 1. 继续阅读上次章节 */}
+        {/* 1. 继续阅读上次章节 / 冷启动开始研读 */}
         {data.last_read && (
-          <div className="flex items-center justify-between gap-3 bg-white dark:bg-gray-800/90 p-3 rounded-xl border border-gray-100 dark:border-gray-700 shadow-2xs">
-            <div className="flex items-center gap-2.5 truncate">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 bg-white dark:bg-gray-800/90 p-3 rounded-xl border border-gray-100 dark:border-gray-700 shadow-2xs">
+            <div className="flex min-w-0 items-start sm:items-center gap-2.5">
               <span className="text-lg shrink-0">📖</span>
-              <div className="truncate">
-                <div className="text-[10px] text-gray-400 dark:text-gray-500">继续未完研读</div>
-                <div className="text-xs font-bold text-gray-900 dark:text-gray-100 truncate">
+              <div className="min-w-0">
+                <div className="text-[10px] text-gray-400 dark:text-gray-500">
+                  {hasReadBefore ? "继续未完研读" : "开始第一步研读"}
+                </div>
+                <div className="text-xs font-bold text-gray-900 dark:text-gray-100 break-words">
                   《{data.last_read.course_title}》第 {data.last_read.chapter_index} 章 《{data.last_read.chapter_title}》
                 </div>
               </div>
             </div>
             <Button
               variant="primary"
-              className="text-xs !py-1 !px-3 shrink-0 !bg-brand-600 hover:!bg-brand-700 text-white font-medium shadow-2xs"
+              className="self-end sm:self-auto text-xs !py-1 !px-3 shrink-0 !bg-brand-600 hover:!bg-brand-700 text-white font-medium shadow-2xs"
               onClick={() => navigate(`/read/${data.last_read!.document_id}`)}
             >
-              秒回阅读 ➔
+              {hasReadBefore ? "秒回阅读 ➔" : "开始研读 ➔"}
             </Button>
           </div>
         )}
@@ -176,12 +185,13 @@ export function TodayStudyHub() {
               {(data.hard_bones ?? []).map((hb) => (
                 <button
                   key={hb.id}
-                  onClick={() => navigate(`/read/${hb.document_id}`)}
-                  className="rounded-lg bg-white dark:bg-gray-800 border border-amber-300 dark:border-amber-700 px-2.5 py-1 text-[11px] text-gray-800 dark:text-gray-200 hover:border-amber-500 transition flex items-center gap-1.5 shadow-2xs font-medium"
+                  onClick={() => navigate(`/read/${hb.document_id}?revisit=${hb.id}`)}
+                  className="max-w-full rounded-lg bg-white dark:bg-gray-800 border border-amber-300 dark:border-amber-700 px-2.5 py-1 text-[11px] text-gray-800 dark:text-gray-200 hover:border-amber-500 transition flex items-center gap-1.5 shadow-2xs font-medium"
+                  title="直达该关卡并展开练习抽屉"
                 >
-                  <span>🎯</span>
-                  <span className="truncate max-w-[180px]">{hb.title}</span>
-                  <span className="text-[10px] text-amber-600">➔</span>
+                  <span className="shrink-0">🎯</span>
+                  <span className="break-words text-left">{hb.title}</span>
+                  <span className="text-[10px] text-amber-600 shrink-0">➔</span>
                 </button>
               ))}
             </div>
@@ -190,47 +200,59 @@ export function TodayStudyHub() {
 
         {/* 3. 题库错题待清零 */}
         {data.bank_wrong_count > 0 && (
-          <div className="flex items-center justify-between gap-3 bg-rose-50/40 dark:bg-rose-950/20 p-3 rounded-xl border border-rose-200/60 dark:border-rose-900/40 text-xs">
-            <div className="flex items-center gap-2 truncate">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 bg-rose-50/40 dark:bg-rose-950/20 p-3 rounded-xl border border-rose-200/60 dark:border-rose-900/40 text-xs">
+            <div className="flex min-w-0 items-start sm:items-center gap-2">
               <span className="text-base shrink-0">🎯</span>
-              <span className="text-gray-800 dark:text-gray-200 truncate">
+              <span className="min-w-0 text-gray-800 dark:text-gray-200 break-words leading-relaxed">
                 题库错题待清零：当前共有{" "}
                 <strong className="text-rose-600 dark:text-rose-400 font-bold">
                   {data.bank_wrong_count}
                 </strong>{" "}
-                道错题待专项巩固
+                道待重刷错题
               </span>
             </div>
             <Button
               variant="secondary"
-              className="text-xs !py-1 !px-2.5 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-900/40 shrink-0 font-medium"
-              onClick={() => navigate("/bank")}
+              className="self-end sm:self-auto text-xs !py-1 !px-2.5 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-900/40 shrink-0 font-medium"
+              onClick={() => navigate("/wrongbook")}
             >
-              前往刷题 ➔
+              前往错题本 ➔
             </Button>
           </div>
         )}
 
         {/* 4. 活跃认知盲区 */}
         {(data.active_misconceptions?.length ?? 0) > 0 && (
-          <div className="flex items-center justify-between gap-2 bg-indigo-50/40 dark:bg-indigo-950/20 p-2.5 rounded-xl border border-indigo-200/60 dark:border-indigo-900/40 text-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 bg-indigo-50/40 dark:bg-indigo-950/20 p-2.5 rounded-xl border border-indigo-200/60 dark:border-indigo-900/40 text-xs">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="font-semibold text-indigo-900 dark:text-indigo-200 flex items-center gap-1">
                 <span>🧑‍🎓</span>
                 <span>待攻坚认知盲区：</span>
               </span>
-              {(data.active_misconceptions ?? []).map((m) => (
-                <span
-                  key={m.id}
-                  className="rounded-md bg-white dark:bg-gray-800 border border-indigo-200 dark:border-indigo-800 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-300"
-                >
-                  {m.topic}
-                </span>
-              ))}
+              {(data.active_misconceptions ?? []).map((m) =>
+                m.source_href ? (
+                  <Link
+                    key={m.id}
+                    to={m.source_href}
+                    className="inline-flex items-center gap-1 rounded-md bg-white dark:bg-gray-800 border border-indigo-200 dark:border-indigo-800 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-300 transition hover:border-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/40"
+                    title="点击跳转到该盲区出处巩固"
+                  >
+                    <span>{m.topic}</span>
+                    <span className="text-[10px] opacity-70" aria-hidden>↗</span>
+                  </Link>
+                ) : (
+                  <span
+                    key={m.id}
+                    className="rounded-md bg-white dark:bg-gray-800 border border-indigo-200 dark:border-indigo-800 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-300"
+                  >
+                    {m.topic}
+                  </span>
+                )
+              )}
             </div>
             <button
               onClick={() => navigate("/settings")}
-              className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 ml-1"
+              className="self-end sm:self-auto text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline shrink-0"
             >
               管理档案
             </button>

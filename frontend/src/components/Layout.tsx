@@ -20,6 +20,7 @@ const NAV_ITEMS = [
   { to: "/dashboard", label: "仪表盘", icon: "📊" },
   { to: "/wrongbook", label: "错题本", icon: "📕" },
   { to: "/bank", label: "题库刷题", icon: "🎯" },
+  { to: "/solve", label: "拍照解题", icon: "📸" },
   { to: "/search", label: "搜索", icon: "🔍" },
   { to: "/settings", label: "设置", icon: "⚙️" },
 ];
@@ -78,6 +79,9 @@ function NavLinks({ onNavigate, onOpenAssistant }: { onNavigate?: () => void; on
 
 function NavActions({ onNavigate }: { onNavigate?: () => void }) {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
+  // 首页右上角已提供「导入课程 / 拍照解题 / 新建课程」，避免侧栏重复展示
+  if (pathname === "/") return null;
   return (
     <div className="space-y-2 border-t border-gray-100 dark:border-gray-800 p-3">
       <button
@@ -396,6 +400,19 @@ export default function Layout() {
       setAssistantClosing(false);
     }, 300);
   };
+  // 进入沉浸式页面（阅读器 / 思维导图画布）时自动收起全局助教，避免与页内面板叠层
+  useEffect(() => {
+    if (isImmersive && assistantOpen) {
+      if (assistantCloseTimerRef.current) {
+        clearTimeout(assistantCloseTimerRef.current);
+        assistantCloseTimerRef.current = null;
+      }
+      setAssistantOpen(false);
+      setAssistantClosing(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isImmersive]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") {
@@ -428,7 +445,7 @@ export default function Layout() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assistantOpen]);
+  }, [assistantOpen, isImmersive]);
 
   // 桌面壳模式下全局拦截 target="_blank" 外部链接，唤起系统默认浏览器
   useEffect(() => {

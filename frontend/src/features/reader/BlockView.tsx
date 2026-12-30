@@ -555,7 +555,7 @@ export default function BlockView({
               <span>📐 函数图像（SymPy + Matplotlib）</span>
               {modified && <span className="text-[11px] text-amber-600 dark:text-amber-400">代码已修改，可点击「重新绘图」刷新</span>}
             </div>
-            <div className="plot-svg [&_svg]:h-auto [&_svg]:max-w-full" dangerouslySetInnerHTML={{ __html: sanitizeSvg(plotSvg) }} />
+            <div className="plot-svg [&_svg]:h-auto [&_svg]:max-w-full dark:invert-[.9] dark:hue-rotate-180 dark:rounded" dangerouslySetInnerHTML={{ __html: sanitizeSvg(plotSvg) }} />
           </div>
         )}
         {execution && <ExecResultPanel execution={execution} />}

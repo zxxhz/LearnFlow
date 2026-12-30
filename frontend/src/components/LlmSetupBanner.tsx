@@ -6,10 +6,12 @@ export default function LlmSetupBanner({
   featureName,
   note,
   className = "",
+  onNavigate,
 }: {
   featureName: string;
   note?: string;
   className?: string;
+  onNavigate?: () => void;
 }) {
   const navigate = useNavigate();
   const { isLoaded, isConfigured, reason } = useLlmStatus();
@@ -19,7 +21,10 @@ export default function LlmSetupBanner({
   return (
     <button
       type="button"
-      onClick={() => navigate("/settings")}
+      onClick={() => {
+        onNavigate?.();
+        navigate("/settings");
+      }}
       className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-left text-sm text-amber-900 transition hover:bg-amber-100/80 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200 dark:hover:bg-amber-900/40 ${className}`}
     >
       <span className="min-w-0 flex-1">

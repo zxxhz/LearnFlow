@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, ConfirmDialog, ErrorText, Modal, Spinner } from "../../components/ui";
+import { FontSizeControl } from "../../components/FontSizeControl";
 import MarkdownLite from "../../components/MarkdownLite";
 import { api } from "../../lib/api";
 import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
@@ -58,6 +59,7 @@ export default function BankExamView({
   durationSec,
   shuffle,
   fontSize,
+  onFontSizeChange,
   initialDraft = null,
   draftScopeId,
   fetchQuestionImages,
@@ -71,6 +73,7 @@ export default function BankExamView({
   durationSec: number;
   shuffle: boolean;
   fontSize: number;
+  onFontSizeChange?: (n: number) => void;
   initialDraft?: ExamDraft | null;
   draftScopeId?: string;
   fetchQuestionImages?: (ids: string[]) => Promise<{ images: Record<string, string[]> }>;
@@ -82,6 +85,14 @@ export default function BankExamView({
   const scopeId = draftScopeId || bank.id;
   const qc = useQueryClient();
   const effectiveShuffle = initialDraft?.shuffle ?? shuffle;
+  const [localFontSize, setLocalFontSize] = useState(fontSize);
+  useEffect(() => {
+    setLocalFontSize(fontSize);
+  }, [fontSize]);
+  const handleFontSizeChange = (n: number) => {
+    setLocalFontSize(n);
+    onFontSizeChange?.(n);
+  };
   const [questions, setQuestions] = useState<BankQuestion[]>(round.questions);
   const [idx, setIdx] = useState(() => {
     const n = round.questions.length;
@@ -356,7 +367,7 @@ export default function BankExamView({
       }
     }
     const draftSaved = saveExamDraft(
-      bank.id,
+      scopeId,
       buildExamDraft({
         round: { ...round, questions },
         imageQuestionIds: initialDraft?.imageQuestionIds,
@@ -535,7 +546,52 @@ export default function BankExamView({
     );
   };
 
-  const rootStyle = { "--drill-font-size": `${fontSize}px` } as CSSProperties;
+  const rootStyle = { "--drill-font-size": `${localFontSize}px` } as CSSProperties;
+
+  // 模考作答快捷键：1-8/A-H 选选项，←/→/Enter 切题（避开输入框与确认弹窗）
+  useEffect(() => {
+    if (phase !== "taking" || frozen || confirmSubmitOpen || exitConfirmOpen || !current) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toUpperCase();
+      if (current.qtype !== "essay") {
+        const curOpts = orderedOptions(current, bank.id, effectiveShuffle);
+        let letter: string | null = null;
+        if (/^[1-8]$/.test(key)) {
+          const optIdx = Number(key) - 1;
+          if (optIdx >= 0 && optIdx < curOpts.length) letter = curOpts[optIdx].letter;
+        } else if (/^[A-H]$/.test(key)) {
+          if (curOpts.some((o) => o.letter === key)) letter = key;
+        }
+        if (letter) {
+          e.preventDefault();
+          toggleOption(letter);
+          return;
+        }
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setIdx((i) => Math.max(0, i - 1));
+      } else if (e.key === "ArrowRight" || e.key === "Enter") {
+        if (e.key === "Enter" && target?.tagName === "BUTTON") return;
+        e.preventDefault();
+        setIdx((i) => Math.min(total - 1, i + 1));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, frozen, confirmSubmitOpen, exitConfirmOpen, current, bank.id, effectiveShuffle, total]);
 
   // ---------- 提交中 ----------
   if (phase === "submitting") {
@@ -837,6 +893,12 @@ export default function BankExamView({
         <h1 className="min-w-0 flex-1 truncate text-base font-bold text-gray-900 dark:text-gray-100">
           📝 模考模式 · {bank.name}
         </h1>
+        <FontSizeControl
+          value={localFontSize}
+          onChange={handleFontSizeChange}
+          defaultValue={15}
+          label="字号"
+        />
         <span
           className={`shrink-0 rounded-lg px-2.5 py-1 text-sm font-bold tabular-nums ${
             remaining <= 60
@@ -941,7 +1003,9 @@ export default function BankExamView({
                       }`}
                     >
                       <span
-                        className={`drill-option-badge flex shrink-0 items-center justify-center rounded-full font-bold ${
+                        className={`drill-option-badge flex shrink-0 items-center justify-center font-bold ${
+                          current.qtype === "multi" ? "rounded-md" : "rounded-full"
+                        } ${
                           isPicked
                             ? "bg-brand-600 text-white"
                             : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
@@ -975,6 +1039,9 @@ export default function BankExamView({
             >
               ← 上一题
             </Button>
+            <span className="hidden text-[11px] text-gray-400 sm:inline dark:text-gray-500">
+              快捷键：1–8/A–H 选答案 · ←/→ 切题
+            </span>
             <Button
               disabled={idx >= total - 1}
               onClick={() => setIdx((i) => Math.min(total - 1, i + 1))}
@@ -1067,7 +1134,7 @@ export default function BankExamView({
           <Button
             variant="danger"
             onClick={() => {
-              clearExamDraft(bank.id);
+              clearExamDraft(scopeId);
               setExitConfirmOpen(false);
               onExit();
             }}
@@ -1237,7 +1304,8 @@ function ReportQuestionCard({
           </div>
         )}
         <div className="mt-0.5 font-semibold text-green-700 dark:text-green-400">
-          ✅ 正确答案：{answerLabel || "—"}
+          {q.qtype === "essay" ? "✅ 参考答案：" : "✅ 正确答案："}
+          {answerLabel || "—"}
         </div>
         <div className="mt-1 text-gray-700 dark:text-gray-300">
           <span className="font-semibold">📖 解析：</span>

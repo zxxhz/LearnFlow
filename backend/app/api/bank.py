@@ -132,6 +132,7 @@ def _wrong_out(
     mastered: bool = False,
     last_answer: str = "",
     bank_name: str = "",
+    is_doubtful: bool = False,
 ) -> BankWrongQuestionOut:
     """错题/分组/更新响应形态：必须填满答案、解析、标记与掌握度。"""
     base = _question_out(
@@ -146,6 +147,7 @@ def _wrong_out(
         answer=q.answer or "",
         answer_raw=q.answer_raw or "",
         explanation=q.explanation or "",
+        is_doubtful=bool(is_doubtful),
     )
     return BankWrongQuestionOut(**data)
 
@@ -742,7 +744,16 @@ async def draw_bank_course_round(
         elif body.mode == "essay":
             detail = "所选章节暂无简答/主观题"
         else:
-            detail = "所选章节暂无题目"
+            has_any = await db.scalar(
+                select(BankQuestion.id)
+                .where(BankQuestion.bank_id.in_(selected_ids))
+                .limit(1)
+            )
+            detail = (
+                "所选章节的客观题均缺少标准答案，请先使用「AI 补答案」或手动纠错补充后再刷题"
+                if has_any
+                else "所选章节暂无题目"
+            )
         raise HTTPException(status_code=400, detail=detail)
 
     latest = await bank_course_service.latest_attempts_multi(db, selected_ids)
@@ -833,6 +844,7 @@ async def bank_course_wrong_book(
             mastered=q.id in mastered_ids,
             last_answer=(latest_atts[q.id].content if q.id in latest_atts else ""),
             bank_name=chapter_name_map.get(q.bank_id, ""),
+            is_doubtful=bool(latest_atts[q.id].is_doubtful) if q.id in latest_atts else False,
         )
         for q in picked
     ]
@@ -1124,7 +1136,11 @@ async def draw_round(
         elif body.mode == "essay":
             detail = "该题库暂无简答/主观题"
         else:
-            detail = "题库为空"
+            detail = (
+                "当前题库的客观题均缺少标准答案，请先使用「AI 补答案」或手动纠错补充后再刷题"
+                if bank.question_count > 0
+                else "题库为空"
+            )
         raise HTTPException(status_code=400, detail=detail)
     # 已有 AI 解析仅对"答对过"的题回带（复习时可直接看），未答/答错的不预告
     latest = await bank_service.latest_attempts(db, bank.id)
@@ -1251,6 +1267,11 @@ async def submit_attempt(
                 answer_raw=q.answer_raw,
                 explanation=q.explanation,
                 ai_explanation=q.ai_explanation or "",
+            )
+        if q.qtype != QUESTION_ESSAY and not (q.answer or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="该题尚未设置标准答案，无法自动判分。请先使用「AI 补答案」或点击「纠错」补充答案。",
             )
         passed = bank_service.judge_answer(q.qtype, q.answer, body.content)
         user_ans = ",".join(x.strip().upper() for x in body.content if x and x.strip())
@@ -1399,6 +1420,7 @@ async def wrong_book(
             q,
             q.id in mastered_ids,
             last_answer=(latest_atts[q.id].content if q.id in latest_atts else ""),
+            is_doubtful=bool(latest_atts[q.id].is_doubtful) if q.id in latest_atts else False,
         )
         for q in picked
     ]
@@ -1595,6 +1617,8 @@ async def polish_bank_prompt(
             db, body.prompt, body.bank_name
         )
         return BankPromptPolishOut(polished_prompt=polished)
+    except LLMNotConfiguredError as e:
+        raise HTTPException(status_code=400, detail=e.message) from e
     except LLMError as e:
         logger.exception("Bank prompt polish failed")
         raise HTTPException(status_code=500, detail=f"AI 润色失败：{e.message}") from e
