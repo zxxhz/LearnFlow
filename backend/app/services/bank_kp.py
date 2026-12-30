@@ -3,7 +3,7 @@
 独立成文件以避免在 services/bank.py（体量大、热点多）上堆改动。
 `BankQuestion.knowledge_point_id` 为普通字符串列，不建外键：查询时现查
 KnowledgePoint / Document / Course，文档或课程删除后目标列表自动跳过孤儿，
-已关联题的知识点被删除时报告显示「（知识点已删除）」占位。
+候选列表与薄弱点报告仅包含当前关联学习课程的知识点。
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from app.models.bank import (
     QUESTION_MULTI,
     QUESTION_SINGLE,
     BankAttempt,
+    BankCourse,
     BankQuestion,
     QuestionBank,
 )
@@ -42,23 +43,41 @@ def _unlinked_cond():
     return or_(BankQuestion.knowledge_point_id.is_(None), BankQuestion.knowledge_point_id == "")
 
 
-async def list_knowledge_point_targets(db: AsyncSession) -> list[dict]:
-    """所有可关联知识点：联表 KnowledgePoint → Document → Course，跳过孤儿记录。"""
+async def linked_course_id(db: AsyncSession, bank_id: str) -> str:
+    return await db.scalar(
+        select(BankCourse.linked_course_id)
+        .join(QuestionBank, QuestionBank.bank_course_id == BankCourse.id)
+        .where(QuestionBank.id == bank_id)
+    ) or ""
+
+
+def course_points(course_id: str):
+    return (
+        select(KnowledgePoint.id)
+        .join(Document, KnowledgePoint.document_id == Document.id)
+        .join(Course, Document.course_id == Course.id)
+        .where(Course.id == course_id, Course.id != "")
+    )
+
+
+async def can_link(db: AsyncSession, bank_id: str, kp_id: str) -> bool:
+    course_id = await linked_course_id(db, bank_id)
+    return bool(await db.scalar(course_points(course_id).where(KnowledgePoint.id == kp_id)))
+
+
+async def list_knowledge_point_targets(db: AsyncSession, course_id: str) -> list[dict]:
+    if not course_id:
+        return []
     rows = (
         await db.execute(
-            select(
-                KnowledgePoint.id,
+            course_points(course_id).add_columns(
                 KnowledgePoint.title,
                 Document.id.label("document_id"),
                 Document.title.label("document_title"),
                 Course.id.label("course_id"),
                 Course.title.label("course_title"),
             )
-            .join(Document, KnowledgePoint.document_id == Document.id)
-            .join(Course, Document.course_id == Course.id)
             .order_by(
-                Course.title,
-                Course.id,
                 Document.chapter_index,
                 Document.id,
                 KnowledgePoint.created_at,
@@ -148,12 +167,14 @@ async def normalize_document_id(db: AsyncSession, document_id: str) -> str:
 
 async def knowledge_report(db: AsyncSession, bank_id: str) -> list[dict]:
     """本题库按已关联知识点聚合的薄弱报告（仅统计 knowledge_point_id 非空的题）。"""
+    course_id = await linked_course_id(db, bank_id)
+    if not course_id:
+        return []
     q_rows = (
         await db.execute(
             select(BankQuestion.id, BankQuestion.knowledge_point_id).where(
                 BankQuestion.bank_id == bank_id,
-                BankQuestion.knowledge_point_id.isnot(None),
-                BankQuestion.knowledge_point_id != "",
+                BankQuestion.knowledge_point_id.in_(course_points(course_id)),
             )
         )
     ).all()
@@ -289,10 +310,8 @@ async def ai_link_knowledge_points(
     未配置 LLM 时由 create_adapter_from_settings 抛 LLMNotConfiguredError（API 转 400）。
     """
     bank_id = bank.id
-    # 未配置 LLM：先构建适配器，抛 LLMError（含 LLMNotConfiguredError）
-    adapter = await create_adapter_from_settings(db, scene="generation")
-
-    all_targets = await list_knowledge_point_targets(db)
+    course_id = await linked_course_id(db, bank_id)
+    all_targets = await list_knowledge_point_targets(db, course_id)
     target_truncated = len(all_targets) > MAX_AI_TARGETS
     targets = all_targets[:MAX_AI_TARGETS]
     target_ids = {t["id"] for t in targets}
@@ -364,6 +383,8 @@ async def ai_link_knowledge_points(
             f"仅前 {MAX_AI_TARGETS} 个参与本次自动匹配（其余可手动关联）"
         )
 
+    adapter = await create_adapter_from_settings(db, scene="generation")
+    await db.rollback()
     targets_text = _format_targets_for_prompt(targets)
     linked = 0
     failed = 0
@@ -414,6 +435,8 @@ async def ai_link_knowledge_points(
                 fresh = await db.get(BankQuestion, cand["id"], populate_existing=True)
                 if fresh is None:
                     raise ValueError("题目已被移除")
+                if not await can_link(db, bank_id, kp_id):
+                    raise ValueError("知识点不属于当前关联的学习课程")
                 fresh.knowledge_point_id = kp_id
                 fresh.updated_at = utcnow_iso()
                 await db.commit()

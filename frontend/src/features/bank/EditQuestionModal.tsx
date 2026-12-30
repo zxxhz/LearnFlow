@@ -1,3 +1,4 @@
+import KnowledgePointOptions from "./KnowledgePointOptions";
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -49,9 +50,9 @@ export default function EditQuestionModal({
 
   const qc = useQueryClient();
   const targetsQuery = useQuery({
-    queryKey: ["bank-knowledge-targets"],
-    queryFn: api.banks.knowledgeTargets,
-    staleTime: 60_000,
+    queryKey: ["bank-knowledge-targets", "question", question.id],
+    queryFn: () => api.banks.knowledgeTargets({ question_id: question.id }),
+    gcTime: 0,
     enabled: open,
   });
   const knowledgeTargets = targetsQuery.data ?? [];
@@ -550,35 +551,26 @@ export default function EditQuestionModal({
           />
         </div>
 
-        {/* 关联知识点（可选，供错题薄弱点报告与仪表盘掌握度回写） */}
-        <div>
-          <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1">
-            关联知识点 <span className="font-normal text-gray-400">（选填，用于错题薄弱点与仪表盘掌握度统计）</span>
-          </label>
-          <Select
-            value={kpId}
-            disabled={targetsQuery.isLoading}
-            onChange={(e) => setKpId(e.target.value)}
-            className="text-xs"
-          >
-            <option value="">未关联</option>
-            {kpId && !knowledgeTargets.some((t) => t.id === kpId) && (
-              <option value={kpId}>
-                {targetsQuery.isLoading ? "加载中…" : "（知识点已删除）"}
-              </option>
+        {(knowledgeTargets.length > 0 || (kpId && !targetsQuery.isLoading) || targetsQuery.isError) && (
+          <div>
+            <label className="block font-medium text-gray-700 dark:text-gray-300 mb-1">
+              关联知识点 <span className="font-normal text-gray-400">（选填，用于错题薄弱点与仪表盘掌握度统计）</span>
+            </label>
+            <Select
+              value={kpId}
+              disabled={targetsQuery.isLoading}
+              onChange={(e) => setKpId(e.target.value)}
+              className="text-xs"
+            >
+              <KnowledgePointOptions targets={knowledgeTargets} value={kpId} />
+            </Select>
+            {targetsQuery.error && (
+              <p className="mt-1 text-[11px] text-red-500">
+                知识点列表加载失败：{(targetsQuery.error as Error).message}
+              </p>
             )}
-            {knowledgeTargets.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.title}（{t.course_title} / {t.document_title}）
-              </option>
-            ))}
-          </Select>
-          {targetsQuery.error && (
-            <p className="mt-1 text-[11px] text-red-500">
-              知识点列表加载失败：{(targetsQuery.error as Error).message}
-            </p>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* 自动重判勾选框 */}
         <div className="rounded-lg bg-brand-50/50 dark:bg-brand-950/20 p-2.5 border border-brand-200/80 dark:border-brand-900/60 flex items-start gap-2">

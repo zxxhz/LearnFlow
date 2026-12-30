@@ -1,3 +1,4 @@
+import KnowledgePointOptions from "./KnowledgePointOptions";
 // 题库错题区五分组：未掌握 / 已掌握 / 重点 / 收藏 / 斩题墙；标记切换、答案解析、掌握阈值 1–5
 import { useState, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -110,16 +111,6 @@ export default function BankWrongPanel({
     staleTime: 10_000,
   });
 
-  // 可关联知识点目标（课程 → 文档 → 知识点联表，供下拉与标签使用）
-  const targetsQuery = useQuery({
-    queryKey: ["bank-knowledge-targets"],
-    queryFn: api.banks.knowledgeTargets,
-    staleTime: 60_000,
-  });
-  const targets = targetsQuery.data ?? [];
-  const targetMap = new Map<string, KnowledgePointTarget>(targets.map((t) => [t.id, t]));
-
-  // 解析当前题库所属题库课程的关联课程 ID，用于下拉框优先分组显示关联课程知识点
   const bankCoursesQuery = useQuery({
     queryKey: ["bank-courses"],
     queryFn: () => api.banks.listCourses(),
@@ -129,12 +120,19 @@ export default function BankWrongPanel({
   const linkedCourseId =
     bankCoursesQuery.data?.find((c) => c.id === resolvedCourseId)?.linked_course_id || "";
 
+  const targetsQuery = useQuery({
+    queryKey: ["bank-knowledge-targets", resolvedCourseId, linkedCourseId],
+    queryFn: () => api.banks.knowledgeTargets({ bank_course_id: resolvedCourseId }),
+    enabled: !!linkedCourseId,
+  });
+  const targets = targetsQuery.data ?? [];
+
   // 本题库按已关联知识点聚合的薄弱报告（仅单章节题库模式展示）
   const reportQuery = useQuery({
-    queryKey: ["bank-knowledge-report", bank.id],
+    queryKey: ["bank-knowledge-report", bank.id, linkedCourseId],
     queryFn: () => api.banks.knowledgeReport(bank.id),
     staleTime: 10_000,
-    enabled: !courseId,
+    enabled: !courseId && !!linkedCourseId,
   });
   const reportItems = reportQuery.data?.items ?? [];
 
@@ -244,7 +242,7 @@ export default function BankWrongPanel({
             ))}
           </Select>
           {saveThreshold.isPending && <Spinner className="h-3 w-3" />}
-          {!courseId && (
+          {!courseId && targets.length > 0 && (
             <Button
               variant="secondary"
               className="!py-1 text-xs"
@@ -355,8 +353,16 @@ export default function BankWrongPanel({
         </div>
       )}
 
-      {/* 本题库薄弱知识点小报告：按已关联错题的知识点聚合（单章节模式展示） */}
-      {!courseId && (
+      {bankCoursesQuery.isError || targetsQuery.isError ? (
+        <ErrorText>知识点列表加载失败</ErrorText>
+      ) : !bankCoursesQuery.isPending && !linkedCourseId ? (
+        <p className="mt-3 text-xs text-gray-500">
+          {resolvedCourseId ? "在题库课程设置中关联学习课程后，即可为错题选择知识点。" : "先将题库归入已关联学习课程的题库课程，即可为错题选择知识点。"}
+        </p>
+      ) : targetsQuery.isSuccess && !targets.length ? (
+        <p className="mt-3 text-xs text-gray-500">关联的学习课程暂无知识点，请先在讲义中生成知识点。</p>
+      ) : null}
+      {!courseId && targets.length > 0 && (
         <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50/60 p-3 dark:border-gray-700 dark:bg-gray-800/30">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-gray-800 dark:text-gray-200">
@@ -437,8 +443,7 @@ export default function BankWrongPanel({
               bankId={bank.id}
               shuffle={shuffle}
               targets={targets}
-              targetMap={targetMap}
-              linkedCourseId={linkedCourseId}
+              loadingTargets={bankCoursesQuery.isPending || targetsQuery.isLoading}
               onMarked={handleMarked}
               onKnowledgeChanged={handleKnowledgeChanged}
             />
@@ -454,8 +459,7 @@ function WrongGroupItem({
   bankId,
   shuffle,
   targets,
-  targetMap,
-  linkedCourseId = "",
+  loadingTargets,
   onMarked,
   onKnowledgeChanged,
 }: {
@@ -463,8 +467,7 @@ function WrongGroupItem({
   bankId: string;
   shuffle: boolean;
   targets: KnowledgePointTarget[];
-  targetMap: Map<string, KnowledgePointTarget>;
-  linkedCourseId?: string;
+  loadingTargets: boolean;
   onMarked: () => void;
   onKnowledgeChanged: () => void;
 }) {
@@ -531,9 +534,6 @@ function WrongGroupItem({
     }
   };
   const currentKpId = q.knowledge_point_id ?? "";
-  const currentKpTitle = currentKpId
-    ? targetMap.get(currentKpId)?.title ?? "（知识点已删除）"
-    : "";
   return (
     <div className="rounded-xl border border-gray-200 bg-gray-50/40 p-3 dark:border-gray-700 dark:bg-gray-800/30">
       <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400 dark:text-gray-500">
@@ -558,62 +558,26 @@ function WrongGroupItem({
       </div>
       <BankQuestionImages images={q.images} />
 
-      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-gray-500 dark:text-gray-400">关联知识点：</span>
-        {currentKpId ? (
-          <Badge color="blue">🏷 {currentKpTitle}</Badge>
-        ) : (
-          <span className="text-gray-400 dark:text-gray-500">未关联知识点</span>
-        )}
-        <Select
-          value={currentKpId}
-          disabled={setKp.isPending}
-          onChange={(e) => {
-            const next = e.target.value;
-            if (next !== currentKpId) setKp.mutate(next);
-          }}
-          className="!w-auto !py-1 text-xs max-w-[340px]"
-          title="把本题关联到课程知识点"
-          aria-label="关联知识点"
-        >
-          <option value="">未关联</option>
-          {currentKpId && !targetMap.has(currentKpId) && (
-            <option value={currentKpId}>（知识点已删除）</option>
-          )}
-          {linkedCourseId && targets.some((t) => t.course_id === linkedCourseId) ? (
-            <>
-              <optgroup label="当前关联课程知识点">
-                {targets
-                  .filter((t) => t.course_id === linkedCourseId)
-                  .map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title}（{t.document_title}）
-                    </option>
-                  ))}
-              </optgroup>
-              {targets.some((t) => t.course_id !== linkedCourseId) && (
-                <optgroup label="其他课程知识点">
-                  {targets
-                    .filter((t) => t.course_id !== linkedCourseId)
-                    .map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.title}（{t.course_title} / {t.document_title}）
-                      </option>
-                    ))}
-                </optgroup>
-              )}
-            </>
-          ) : (
-            targets.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.title}（{t.course_title} / {t.document_title}）
-              </option>
-            ))
-          )}
-        </Select>
-        {setKp.isPending && <Spinner className="h-3 w-3" />}
-        {kpError && <ErrorText>{kpError}</ErrorText>}
-      </div>
+      {(targets.length > 0 || (currentKpId && !loadingTargets)) && (
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-gray-500 dark:text-gray-400">关联知识点：</span>
+          <Select
+            value={currentKpId}
+            disabled={setKp.isPending}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (next !== currentKpId) setKp.mutate(next);
+            }}
+            className="!w-auto !py-1 text-xs max-w-[340px]"
+            title="把本题关联到课程知识点"
+            aria-label="关联知识点"
+          >
+            <KnowledgePointOptions targets={targets} value={currentKpId} />
+          </Select>
+          {setKp.isPending && <Spinner className="h-3 w-3" />}
+          {kpError && <ErrorText>{kpError}</ErrorText>}
+        </div>
+      )}
 
       <div className="mt-2 space-y-1">
         {opts.map((opt) => {

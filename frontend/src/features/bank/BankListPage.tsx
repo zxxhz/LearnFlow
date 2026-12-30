@@ -175,7 +175,7 @@ export function BankCourseFormModal({
             ))}
           </Select>
           <p className="mt-1 text-[11px] text-gray-400 dark:text-gray-500">
-            关联后，会在对应学习课程详情页显示本套题库入口；不会与讲义章节绑定。
+            关联后，可为题目选择该学习课程的知识点，学习课程详情页也会显示本套题库入口。
           </p>
         </div>
         {error && <ErrorText>{error}</ErrorText>}

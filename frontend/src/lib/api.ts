@@ -953,7 +953,8 @@ export const api = {
         ...jsonBody(body),
       }),
     /** 所有可关联知识点目标（供错题手动关联 / 编辑题目下拉） */
-    knowledgeTargets: () => request<KnowledgePointTarget[]>("/banks/knowledge-point-targets"),
+    knowledgeTargets: (scope: { bank_course_id: string } | { question_id: string }) =>
+      request<KnowledgePointTarget[]>(`/banks/knowledge-point-targets?${new URLSearchParams(scope)}`),
     /** 关联/解除关联知识点：传空串表示解除关联 */
     setKnowledgePoint: (questionId: string, knowledgePointId: string) =>
       request<BankQuestionKnowledgePointOut>(`/banks/questions/${questionId}/knowledge-point`, {

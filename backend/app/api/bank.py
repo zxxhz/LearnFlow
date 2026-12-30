@@ -19,7 +19,6 @@ from app.core.db import async_session_factory, get_db
 from app.core.sse import SSE_HEADERS
 from app.models.bank import BankAttempt, BankCourse, BankQuestion, QuestionBank
 from app.models.base import utcnow_iso
-from app.models.knowledge_point import KnowledgePoint
 from app.schemas.bank import (
     BankAiExplainIn,
     BankAiFillIn,
@@ -374,9 +373,18 @@ async def compress_bank_images(files: list[UploadFile] = File(...)):
 
 
 @router.get("/knowledge-point-targets", response_model=list[KnowledgePointTargetOut])
-async def knowledge_point_targets(db: AsyncSession = Depends(get_db)):
-    """所有可关联知识点（KnowledgePoint → Document → Course 联表，跳过孤儿）。"""
-    targets = await bank_kp_service.list_knowledge_point_targets(db)
+async def knowledge_point_targets(
+    bank_course_id: str = "", question_id: str = "", db: AsyncSession = Depends(get_db)
+):
+    if question_id:
+        bank_id = await db.scalar(select(BankQuestion.bank_id).where(BankQuestion.id == question_id))
+        course_id = await bank_kp_service.linked_course_id(db, bank_id) if bank_id else ""
+    elif bank_course_id:
+        course = await db.get(BankCourse, bank_course_id)
+        course_id = course.linked_course_id if course else ""
+    else:
+        return []
+    targets = await bank_kp_service.list_knowledge_point_targets(db, course_id)
     return [KnowledgePointTargetOut(**t) for t in targets]
 
 
@@ -1465,20 +1473,18 @@ async def set_bank_question_knowledge_point(
     body: BankQuestionKnowledgePointIn,
     db: AsyncSession = Depends(get_db),
 ):
-    """关联/解除关联知识点：空串解除；非空 id 必须已存在；刷新 updated_at 供同步传播。"""
+    """关联/解除关联知识点：空串解除；非空 id 必须属于当前关联的学习课程；刷新 updated_at 供同步传播。"""
     q = await db.get(BankQuestion, question_id)
     if q is None:
         raise HTTPException(status_code=404, detail="题目不存在")
     kp_id = (body.knowledge_point_id or "").strip()
-    if kp_id:
-        kp = await db.get(KnowledgePoint, kp_id)
-        if kp is None:
-            raise HTTPException(status_code=400, detail="知识点不存在")
     bank_id = q.bank_id
     async with bank_service._bank_lock(bank_id):
         fresh = await db.get(BankQuestion, question_id, populate_existing=True)
         if fresh is None:
             raise HTTPException(status_code=404, detail="题目不存在或已被移除")
+        if kp_id and not await bank_kp_service.can_link(db, bank_id, kp_id):
+            raise HTTPException(status_code=400, detail="请选择当前关联学习课程中的知识点")
         fresh.knowledge_point_id = kp_id
         fresh.updated_at = utcnow_iso()
         await db.commit()
