@@ -1,6 +1,6 @@
 // LearnFlow PWA Service Worker
 // 缓存名随版本 bump：发版 bump 版本号时同步更新此处，激活时自动清掉旧缓存
-const CACHE_NAME = "learnflow-v0.6.7";
+const CACHE_NAME = "learnflow-v0.6.8";
 
 // 自动推导部署基路径（来自 SW 脚本自身地址）：
 // /sw.js -> "/"，/app/sw.js -> "/app/"；同时兼容根路径与子路径部署。

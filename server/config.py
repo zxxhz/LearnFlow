@@ -5,7 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 # 服务端版本号（随发版工作流 sync_versions 同步更新，亦支持容器环境变量 SERVER_VERSION 显式覆盖）
-SERVER_VERSION: str = "0.6.7"
+SERVER_VERSION: str = "0.6.8"
 
 
 def _get_ai_mode_env() -> str:
