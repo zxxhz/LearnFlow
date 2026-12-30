@@ -47,6 +47,13 @@ export const LearnerProfileSection: React.FC = () => {
 
   useEffect(() => {
     fetchProfile();
+    const onUpdated = () => {
+      void fetchProfile();
+    };
+    window.addEventListener("learnflow:profile-updated", onUpdated);
+    return () => {
+      window.removeEventListener("learnflow:profile-updated", onUpdated);
+    };
   }, []);
 
   const handleSave = async () => {

@@ -4782,6 +4782,38 @@ class RelayDatabase:
     async def add_cloud_message(self, conversation_id: str, role: str, content: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.add_cloud_message_sync, conversation_id, role, content)
 
+    def clear_cloud_messages_sync(self, conversation_id: str) -> int:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return 0
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM cloud_messages WHERE conversation_id = ?",
+                (cid,),
+            )
+            return int(cur.rowcount or 0)
+
+    async def clear_cloud_messages(self, conversation_id: str) -> int:
+        return await asyncio.to_thread(self.clear_cloud_messages_sync, conversation_id)
+
+    def is_bank_question_passed_sync(self, question_id: str) -> tuple[bool, str]:
+        qid = str(question_id or "").strip()
+        if not qid:
+            return False, ""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT is_correct, user_answer FROM bank_attempts "
+                "WHERE question_id = ? AND is_revoked = 0 "
+                "ORDER BY created_at DESC LIMIT 1",
+                (qid,),
+            ).fetchone()
+        if not row:
+            return False, ""
+        return bool(row["is_correct"]), str(row["user_answer"] or "")
+
+    async def is_bank_question_passed(self, question_id: str) -> tuple[bool, str]:
+        return await asyncio.to_thread(self.is_bank_question_passed_sync, question_id)
+
     def list_annotations_for_doc_sync(self, document_id: str) -> list[dict[str, Any]]:
         doc_id = str(document_id or "").strip()
         if not doc_id:

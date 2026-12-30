@@ -1,4 +1,7 @@
-from pydantic import BaseModel, Field
+import json
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.common import ORMModel
 
@@ -8,7 +11,21 @@ class MessageOut(ORMModel):
     conversation_id: str
     role: str
     content: str
+    meta: dict[str, Any] = Field(default_factory=dict)
     created_at: str
+
+    @field_validator("meta", mode="before")
+    @classmethod
+    def _parse_meta(cls, v: Any) -> dict[str, Any]:
+        if isinstance(v, dict):
+            return v
+        if isinstance(v, str) and v.strip():
+            try:
+                parsed = json.loads(v)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:  # noqa: BLE001
+                return {}
+        return {}
 
 
 class MessageCreate(BaseModel):

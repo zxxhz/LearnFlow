@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import uuid
+from collections import deque
 from typing import Any, AsyncIterator
 
 from sqlalchemy import desc, select, text
@@ -801,6 +803,97 @@ MINDMAP_AGENT_TOOLS = [
 ]
 
 
+MINDMAP_CONFIRM_TIMEOUT_SECONDS = 180
+# 导图 delete_nodes 确认队列：mindmap_id -> deque[(future, confirm_seq)]
+_pending_mindmap_confirms: dict[str, deque[tuple[asyncio.Future[bool], int]]] = {}
+
+
+def resolve_mindmap_tool_confirm(
+    mindmap_id: str, approve: bool, confirm_seq: int | None = None
+) -> bool:
+    """落学员对导图 delete_nodes 删除操作的确认决定。"""
+    q = _pending_mindmap_confirms.get(mindmap_id)
+    if not q:
+        return False
+    entry = None
+    if confirm_seq is not None:
+        for item in q:
+            if item[1] == confirm_seq:
+                entry = item
+                break
+        if entry is None:
+            return False
+    else:
+        entry = q[0]
+    fut, _seq = entry
+    if fut.done():
+        return False
+    fut.set_result(bool(approve))
+    with contextlib.suppress(ValueError):
+        q.remove(entry)
+    if not q:
+        _pending_mindmap_confirms.pop(mindmap_id, None)
+    return True
+
+
+async def _wait_mindmap_delete_confirm(mindmap_id: str, seq: int) -> bool:
+    fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    entry = (fut, int(seq))
+    _pending_mindmap_confirms.setdefault(mindmap_id, deque()).append(entry)
+    try:
+        return await asyncio.wait_for(fut, timeout=MINDMAP_CONFIRM_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.info("导图删除确认超时（mindmap=%s seq=%s），已跳过", mindmap_id, seq)
+        return False
+    finally:
+        q = _pending_mindmap_confirms.get(mindmap_id)
+        if q is not None:
+            with contextlib.suppress(ValueError):
+                q.remove(entry)
+            if not q:
+                _pending_mindmap_confirms.pop(mindmap_id, None)
+
+
+def _apply_mindmap_agent_op(
+    root: dict[str, Any], fname: str, fargs: dict[str, Any], selected_node_id: str | None
+) -> tuple[bool, str]:
+    """在指定树上执行单个导图 Agent 工具操作，返回 (是否改变树, 失败说明)。"""
+    if fname == "add_nodes":
+        pid = fargs.get("parent_id") or selected_node_id or root.get("id")
+        nodes = fargs.get("nodes") or []
+        if not nodes:
+            return False, "nodes 列表为空"
+        if add_nodes_to_parent(root, pid, nodes):
+            return True, ""
+        return False, f"未找到父节点 {pid}"
+    if fname == "delete_nodes":
+        nids = fargs.get("node_ids") or []
+        deleted = [nid for nid in nids if delete_node_from_tree(root, nid)]
+        if deleted:
+            return True, ""
+        return False, f"未找到待删节点：{nids}"
+    if fname == "update_node":
+        nid = fargs.get("node_id")
+        target = find_node(root, nid)
+        if target:
+            if fargs.get("title"):
+                target["title"] = clean_title(fargs["title"])
+            if "summary" in fargs:
+                raw_summary = fargs["summary"]
+                target["summary"] = "" if raw_summary is None else str(raw_summary)
+            return True, ""
+        return False, f"未找到节点 {nid}"
+    if fname == "expand_branch":
+        nid = fargs.get("node_id") or selected_node_id
+        sub_branches = fargs.get("sub_branches") or []
+        if not sub_branches:
+            return False, "sub_branches 列表为空"
+        if add_nodes_to_parent(root, nid, sub_branches):
+            return True, ""
+        return False, f"未找到节点 {nid}"
+    return False, f"未注册的工具：{fname}"
+
+
 def _format_tree_outline_for_agent(node: dict[str, Any], level: int = 0) -> str:
     """为 Agent 提示词生成紧凑的树大纲带 ID 映射。"""
     indent = "  " * level
@@ -820,11 +913,17 @@ async def stream_mindmap_agent(
     history: list[dict[str, str | None]] | None = None,
     *,
     db: AsyncSession,
+    confirm_delete: Any = None,
+    max_tool_steps: int = 3,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     思维导图伴学 Agent：
-    支持多轮连续上下文对话，解析用户自然语言意图，调用工具对导图进行动态增删改查修剪，并流式反馈解释。
+    原生流式多步 Tool Calling（最多 3 步），delete_nodes 须经确认卡放行，
+    并在网关不兼容 tool 消息历史时自动折叠降级。
     """
+    from app.services.agent_tools.runner import _flatten_tool_history
+    from app.services.llm.errors import LLMAuthError, LLMConnectionError, LLMRateLimitError
+
     adapter = await create_adapter_from_settings(db, scene="chat")
     profile_snippet = await format_profile_for_prompt(db, scope=await discipline_for_course_id(db, mindmap.course_id))
     outline = _format_tree_outline_for_agent(mindmap.root)
@@ -847,8 +946,6 @@ async def stream_mindmap_agent(
         {"role": "system", "content": system_prompt},
     ]
 
-    # 装配历史对话上下文：从最新往前最多保留 10 轮（20 条），且限制总字符预算，
-    # 超出预算的更早轮次直接丢弃，防止超长对话撑爆模型上下文
     if history:
         budget = 8000
         picked: list[dict[str, str]] = []
@@ -871,78 +968,112 @@ async def stream_mindmap_agent(
 
     messages.append({"role": "user", "content": user_message})
 
-    # 1. 尝试函数调用
     tree_changed = False
-    raw_msg = None
-    try:
-        raw_msg = await adapter.chat_raw(messages, tools=MINDMAP_AGENT_TOOLS)
-        tool_calls = getattr(raw_msg, "tool_calls", None) or []
-    except Exception as e:
-        logger.warning(f"MindMap agent tool call error, falling back to direct chat: {e}")
-        tool_calls = []
+    confirm_seq = 0
+    confirm_cb = confirm_delete or (lambda seq: _wait_mindmap_delete_confirm(mindmap.id, seq))
 
-    if tool_calls:
-        # 执行工具调用：先在请求树上演算效果（判定成功/失败并给前端预览），
-        # 记录操作序列；持久化阶段用短会话重读最新树重放操作，避免旧树整列覆盖并发编辑
-        def _apply_op(root: dict[str, Any], fname: str, fargs: dict[str, Any]) -> tuple[bool, str]:
-            """在指定树上执行单个 Agent 工具操作，返回 (是否改变树, 失败说明)。"""
-            if fname == "add_nodes":
-                pid = fargs.get("parent_id") or selected_node_id or root.get("id")
-                nodes = fargs.get("nodes") or []
-                if not nodes:
-                    return False, "nodes 列表为空"
-                if add_nodes_to_parent(root, pid, nodes):
-                    return True, ""
-                return False, f"未找到父节点 {pid}"
-            if fname == "delete_nodes":
-                nids = fargs.get("node_ids") or []
-                deleted = [nid for nid in nids if delete_node_from_tree(root, nid)]
-                if deleted:
-                    return True, ""
-                return False, f"未找到待删节点：{nids}"
-            if fname == "update_node":
-                nid = fargs.get("node_id")
-                target = find_node(root, nid)
-                if target:
-                    if fargs.get("title"):
-                        target["title"] = clean_title(fargs["title"])
-                    if "summary" in fargs:
-                        raw_summary = fargs["summary"]
-                        # 模型可能给 null/数字：强转 str，None 视为清空
-                        target["summary"] = "" if raw_summary is None else str(raw_summary)
-                    return True, ""
-                return False, f"未找到节点 {nid}"
-            if fname == "expand_branch":
-                nid = fargs.get("node_id") or selected_node_id
-                sub_branches = fargs.get("sub_branches") or []
-                if not sub_branches:
-                    return False, "sub_branches 列表为空"
-                if add_nodes_to_parent(root, nid, sub_branches):
-                    return True, ""
-                return False, f"未找到节点 {nid}"
-            return False, f"未注册的工具：{fname}"
+    for step in range(max_tool_steps):
+        step_content = ""
+        step_tool_calls: list[dict[str, Any]] = []
+        step_emitted_delta = False
+
+        try:
+            event_stream = adapter.stream_chat_with_tools(messages, tools=MINDMAP_AGENT_TOOLS)
+            try:
+                async for ev in event_stream:
+                    if ev.get("type") == "delta" and ev.get("text"):
+                        step_emitted_delta = True
+                        yield ev
+                    elif ev.get("type") == "message_end":
+                        step_content = str(ev.get("content") or "")
+                        step_tool_calls = list(ev.get("tool_calls") or [])
+            finally:
+                with contextlib.suppress(Exception):
+                    await event_stream.aclose()
+        except (LLMAuthError, LLMRateLimitError, LLMConnectionError):
+            raise
+        except Exception as e:
+            if step == 0 and not step_emitted_delta:
+                logger.warning("MindMap agent stream tool call error, falling back to direct chat: %s", e)
+                stream = await adapter.chat(messages, stream=True)
+                try:
+                    async for chunk in stream:
+                        if chunk:
+                            yield {"type": "delta", "text": chunk}
+                finally:
+                    with contextlib.suppress(Exception):
+                        await stream.aclose()
+                yield {"type": "done", "tree": mindmap.root if tree_changed else None}
+                return
+            raise
+
+        if not step_tool_calls:
+            yield {"type": "done", "tree": mindmap.root if tree_changed else None}
+            return
+
+        messages.append({
+            "role": "assistant",
+            "content": step_content,
+            "tool_calls": step_tool_calls,
+        })
 
         ops: list[dict[str, Any]] = []
-        tool_outcomes: list[dict] = []
-        for tc in tool_calls:
-            fname = tc.function.name
+        step_changed = False
+        for tc in step_tool_calls:
+            fn_info = tc.get("function") or {}
+            fname = str(fn_info.get("name") or "")
+            raw_args = fn_info.get("arguments")
             try:
-                fargs = json.loads(tc.function.arguments)
+                fargs = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                if not isinstance(fargs, dict):
+                    fargs = {}
             except Exception:
                 fargs = {}
 
-            yield {"type": "tool_call", "name": fname, "args": fargs}
-            op_ok, op_detail = _apply_op(mindmap.root, fname, fargs)
+            if fname == "delete_nodes":
+                node_ids = fargs.get("node_ids") or []
+                titles = []
+                for nid in node_ids[:6]:
+                    nd = find_node(mindmap.root, str(nid))
+                    titles.append(nd.get("title", str(nid)) if nd else str(nid))
+                summary = f"将删除 {len(node_ids)} 个节点及其子分支：" + "、".join(titles)
+                confirm_seq += 1
+                yield {
+                    "type": "tool_call",
+                    "name": fname,
+                    "args": fargs,
+                    "needs_confirm": True,
+                    "confirm_seq": confirm_seq,
+                    "summary": summary,
+                }
+                allowed = await confirm_cb(confirm_seq)
+                if not allowed:
+                    outcome = {"name": fname, "success": False, "detail": "学员未授权删除"}
+                    yield {"type": "tool_result", **outcome}
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id") or "",
+                        "content": json.dumps(outcome, ensure_ascii=False),
+                    })
+                    continue
+            else:
+                yield {"type": "tool_call", "name": fname, "args": fargs}
+
+            op_ok, op_detail = _apply_mindmap_agent_op(mindmap.root, fname, fargs, selected_node_id)
             if op_ok:
-                tree_changed = True
+                step_changed = True
                 ops.append({"name": fname, "args": fargs})
-            outcome: dict[str, Any] = {"name": fname, "success": op_ok}
+            outcome = {"name": fname, "success": op_ok}
             if op_detail:
                 outcome["detail"] = op_detail
-            tool_outcomes.append(outcome)
             yield {"type": "tool_result", **outcome}
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id") or "",
+                "content": json.dumps(outcome, ensure_ascii=False),
+            })
 
-        if tree_changed:
+        if step_changed:
             from app.core.db import async_session_factory
 
             persisted = False
@@ -952,18 +1083,14 @@ async def stream_mindmap_agent(
                     async with async_session_factory() as fresh_db:
                         fresh = await fresh_db.get(MindMap, mindmap.id)
                         if fresh is not None:
-                            # v0.5.8 体检 P2：重放返回值必须核查——预演树上报成功的 op
-                            # 在最新树上可能因并发编辑而失败（目标节点已删等），
-                            # 静默丢失还报 persisted=True 会让前端展示与库不一致
                             for op in ops:
-                                op_ok, _detail = _apply_op(fresh.root, op["name"], op["args"])
+                                op_ok, _detail = _apply_mindmap_agent_op(
+                                    fresh.root, op["name"], op["args"], selected_node_id
+                                )
                                 if not op_ok:
                                     replay_failed = True
                             fresh.root = normalize_node(fresh.root, fresh.title)
-                            # delete_nodes 后悬空横向连线清理（v0.5.8 体检 P2）：
-                            # PUT 与 pull 路径都有强制 sanitize_settings，Agent 路径此前漏掉
                             fresh.settings = sanitize_settings(fresh.settings, fresh.root)
-                            # Agent 树修改同样刷新新者胜时间戳（P1-5 同口径）
                             fresh.updated_at = utcnow_iso()
                             await fresh_db.commit()
                             mindmap.root = fresh.root
@@ -971,64 +1098,46 @@ async def stream_mindmap_agent(
             except Exception:
                 logger.exception("Agent 树修改持久化失败: mindmap=%s", mindmap.id)
             if persisted and replay_failed:
-                # 部分 op 在最新树上失败：如实告知，不虚报完整成功
                 yield {
                     "type": "error",
                     "detail": "部分修改因导图刚被其他操作改动而未能全部生效，已保留可生效的部分",
                 }
             if persisted:
+                tree_changed = True
                 yield {"type": "tree_update", "tree": mindmap.root}
             else:
-                # 持久化失败时不能下发 tree_update：前端展示了、库里没存，刷新即丢；
-                # 复位 tree_changed，收尾 done 事件也不再携带未落库的树
-                tree_changed = False
                 yield {
                     "type": "error",
                     "detail": "Agent 已理解指令，但保存导图失败，请稍后重试（当前修改未落库）",
                 }
 
-        # 组织后续解释消息
-        messages.append({
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {"name": tc.function.name, "arguments": tc.function.arguments}
-                }
-                for tc in tool_calls
-            ]
-        })
-        for tc, outcome in zip(tool_calls, tool_outcomes):
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "content": json.dumps(outcome, ensure_ascii=False),
-            })
-    else:
-        # 模型未调用工具且已生成完整回答文本时，直接分块流式下发，消除二次调用与额外延迟
-        final_text = getattr(raw_msg, "content", None)
-        if final_text:
-            chunk_size = 12
-            for i in range(0, len(final_text), chunk_size):
-                yield {"type": "delta", "text": final_text[i:i + chunk_size]}
-                if len(final_text) > chunk_size:
-                    await asyncio.sleep(0.01)
-            yield {"type": "done", "tree": None}
-            return
-
-    # 2. 流式返回 Agent 的伴学解释文本
-    stream = await adapter.chat(messages, stream=True)
+    # 步数耗尽后强制收束最终说明：显式 tool_choice="none"；不兼容则折叠历史降级
+    yielded_any = False
     try:
-        async for chunk in stream:
-            if chunk:
-                yield {"type": "delta", "text": chunk}
-    finally:
+        final_stream = adapter.stream_chat_with_tools(
+            messages, tools=MINDMAP_AGENT_TOOLS, tool_choice="none"
+        )
         try:
-            await stream.aclose()
-        except Exception:
-            pass
+            async for ev in final_stream:
+                if ev.get("type") == "delta" and ev.get("text"):
+                    yielded_any = True
+                    yield ev
+        finally:
+            with contextlib.suppress(Exception):
+                await final_stream.aclose()
+    except Exception:
+        if yielded_any:
+            raise
+
+    if not yielded_any:
+        stream = await adapter.chat(_flatten_tool_history(messages), stream=True)
+        try:
+            async for chunk in stream:
+                if chunk:
+                    yield {"type": "delta", "text": chunk}
+        finally:
+            with contextlib.suppress(Exception):
+                await stream.aclose()
 
     yield {"type": "done", "tree": mindmap.root if tree_changed else None}
 

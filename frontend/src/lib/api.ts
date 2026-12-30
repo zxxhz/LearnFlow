@@ -1079,8 +1079,16 @@ export const api = {
         onEvent,
         signal
       ),
-    /** 落学员对模型自主沙箱运行的授权决定（remember=true 后本会话不再逐次询问） */
-    confirmTool: (conversationId: string, body: { approve: boolean; remember?: boolean }) =>
+    /** 清空助教会话全部消息 */
+    clearMessages: (conversationId: string) =>
+      request<{ ok: boolean; deleted?: number }>(`/conversations/${conversationId}/messages`, {
+        method: "DELETE",
+      }),
+    /** 落学员对敏感工具的授权决定（remember 仅 run_sandbox_code 生效） */
+    confirmTool: (
+      conversationId: string,
+      body: { approve: boolean; remember?: boolean; confirm_seq?: number }
+    ) =>
       request<{ ok: boolean }>(`/conversations/${conversationId}/tool-confirm`, {
         method: "POST",
         ...jsonBody(body),
@@ -1148,6 +1156,14 @@ export const api = {
       onEvent: (ev: MindMapAgentSSEEvent) => void,
       signal?: AbortSignal
     ) => streamSSE<MindMapAgentSSEEvent>(`/mindmaps/${id}/agent`, body, onEvent, signal),
+    confirmAgentTool: (
+      id: string,
+      body: { approve: boolean; confirm_seq?: number }
+    ) =>
+      request<{ ok: boolean }>(`/mindmaps/${id}/agent/confirm`, {
+        method: "POST",
+        ...jsonBody(body),
+      }),
     nodeDetailSSE: (
       id: string,
       nodeId: string,

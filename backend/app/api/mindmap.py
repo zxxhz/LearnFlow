@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from app.core.sse import SSE_HEADERS
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -235,6 +236,29 @@ async def export_mindmap_markdown(mindmap_id: str, db: AsyncSession = Depends(ge
         raise HTTPException(status_code=404, detail="思维导图不存在")
     md_text = mindmap_service.export_tree_to_markdown(mm.root)
     return {"title": mm.title, "markdown": md_text}
+
+
+class _MindMapAgentConfirmRequest(BaseModel):
+    approve: bool
+    confirm_seq: int | None = None
+
+
+@router.post("/{mindmap_id}/agent/confirm")
+async def confirm_mindmap_agent_tool(
+    mindmap_id: str,
+    body: _MindMapAgentConfirmRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """落学员对导图 Agent 删除节点操作的确认决定。"""
+    mm = await mindmap_service.get_mindmap(db, mindmap_id)
+    if not mm:
+        raise HTTPException(status_code=404, detail="思维导图不存在")
+    ok = mindmap_service.resolve_mindmap_tool_confirm(
+        mindmap_id, body.approve, confirm_seq=body.confirm_seq
+    )
+    if not ok:
+        raise HTTPException(status_code=409, detail="当前没有等待确认的导图删除请求")
+    return {"ok": True}
 
 
 @router.post("/{mindmap_id}/agent")

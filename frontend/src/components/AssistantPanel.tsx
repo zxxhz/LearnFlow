@@ -13,6 +13,7 @@ import type {
   AssistantSceneContext,
   AssistantSSEEvent,
   Message,
+  MessageMeta,
 } from "../lib/types";
 import { Button, ConfirmDialog, Spinner, Textarea } from "./ui";
 import MarkdownLite from "./MarkdownLite";
@@ -157,9 +158,12 @@ export default function AssistantPanel({
     label: string;
     summary: string;
     destructive: boolean;
+    allowRemember: boolean;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState("");
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [clearBusy, setClearBusy] = useState(false);
   // 标注管理（仅阅读页划线入口）
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState(annotation?.note ?? "");
@@ -242,6 +246,50 @@ export default function AssistantPanel({
     return list;
   }, [serverMsgs, localMsgs]);
 
+  const invalidateCaches = (keys?: string[]) => {
+    if (!keys || keys.length === 0) return;
+    for (const k of keys) {
+      if (k) queryClient.invalidateQueries({ queryKey: [k] });
+    }
+    if (keys.includes("dashboard")) {
+      window.dispatchEvent(new CustomEvent("learnflow:profile-updated"));
+    }
+  };
+
+  const stopGeneration = () => {
+    if (pendingConfirm && convId) {
+      api.assistant
+        .confirmTool(convId, { approve: false, remember: false, confirm_seq: pendingConfirm.seq })
+        .catch(() => {});
+      setPendingConfirm(null);
+    }
+    sseAbortRef.current?.abort();
+    setIsThinking(false);
+    setToolStatus(null);
+    setStreaming("");
+  };
+
+  const clearSession = async () => {
+    if (!convId || clearBusy) return;
+    setClearBusy(true);
+    try {
+      stopGeneration();
+      await api.assistant.clearMessages(convId);
+      setLocalMsgs([]);
+      setTurnPlots([]);
+      setTurnRefs([]);
+      setStreamErr("");
+      queryClient.setQueryData(["assistant-conv", convId], []);
+      await queryClient.invalidateQueries({ queryKey: ["assistant-conv", convId] });
+      setConfirmClearOpen(false);
+    } catch (e) {
+      setStreamErr(`清空失败：${(e as Error).message}`);
+      setConfirmClearOpen(false);
+    } finally {
+      setClearBusy(false);
+    }
+  };
+
   const send = async () => {
     const content = input.trim();
     if (!content || !convId || streaming || isThinking) return;
@@ -281,6 +329,7 @@ export default function AssistantPanel({
                 label: ev.label || toolLabel(ev.name),
                 summary: ev.summary || "",
                 destructive: ev.destructive === true,
+                allowRemember: ev.allow_remember === true,
               });
               return;
             }
@@ -291,8 +340,10 @@ export default function AssistantPanel({
             setToolStatus(null);
             const svg = ev.result?.svg;
             if (ev.name === "render_math_plot" && typeof svg === "string" && svg) {
-              // 与 MarkdownLite 同一净化口径（v0.5.1 体检 P2）：SSE 事件里的 SVG 进 innerHTML 前剥脚本与 on*
               setTurnPlots((prev) => [...prev, sanitizeSvg(svg)]);
+            }
+            if (Array.isArray(ev.invalidate) && ev.invalidate.length > 0) {
+              invalidateCaches(ev.invalidate);
             }
           } else if (ev.type === "reference" && Array.isArray(ev.references)) {
             const refs: AssistantReference[] = ev.references;
@@ -307,8 +358,6 @@ export default function AssistantPanel({
             setIsThinking(false);
             setToolStatus(null);
             setStreamErr(ev.detail ?? "生成失败，请重试");
-            // 半截文本压入 localMsgs：以 deferMath=false 完整渲染（公式/富块补渲染），
-            // 否则残留 streaming 永久停在 deferMath 占位（v0.5.2 体检 P3）
             if (acc) {
               setLocalMsgs((prev) => [
                 ...prev,
@@ -325,9 +374,11 @@ export default function AssistantPanel({
             }
             setStreaming("");
           } else if (ev.type === "done") {
-            flusher.cancel(); // 最终全文走 localMsgs 的 MarkdownLite 完整渲染
+            flusher.cancel();
             const assistantText = acc || ev.content || "";
-            if (assistantText) {
+            const finalMeta: MessageMeta | undefined =
+              ev.meta && Object.keys(ev.meta).length > 0 ? ev.meta : undefined;
+            if (assistantText || finalMeta) {
               setLocalMsgs((prev) => [
                 ...prev,
                 {
@@ -335,13 +386,20 @@ export default function AssistantPanel({
                   conversation_id: convId,
                   role: "assistant",
                   content: assistantText,
+                  meta: finalMeta,
                   created_at: new Date().toISOString(),
                 },
               ]);
             }
+            // 元数据已随 done.meta 写入消息气泡，清掉临时回合渲染区避免重复
+            setTurnRefs([]);
+            setTurnPlots([]);
             setStreaming("");
             setIsThinking(false);
             setToolStatus(null);
+            if (Array.isArray(ev.invalidate) && ev.invalidate.length > 0) {
+              invalidateCaches(ev.invalidate);
+            }
             queryClient.invalidateQueries({ queryKey: ["assistant-conv", convId] });
           }
         },
@@ -381,13 +439,17 @@ export default function AssistantPanel({
     }
   };
 
-  /** 落学员的沙箱授权决定（remember=true 后本会话内不再逐次询问） */
+  /** 落学员的敏感工具授权决定（remember 仅 run_sandbox_code 生效） */
   const answerConfirm = async (approve: boolean, remember: boolean) => {
     if (!convId || !pendingConfirm || confirmBusy) return;
     setConfirmBusy(true);
     setConfirmError("");
     try {
-      await api.assistant.confirmTool(convId, { approve, remember });
+      await api.assistant.confirmTool(convId, {
+        approve,
+        remember: pendingConfirm.allowRemember ? remember : false,
+        confirm_seq: pendingConfirm.seq,
+      });
       setPendingConfirm(null);
     } catch (e) {
       // 仅 409（超时已被服务端跳过）静默收起；网络/服务异常保留卡片提示重试，
@@ -420,9 +482,21 @@ export default function AssistantPanel({
             {contextLabel}
           </span>
         </div>
-        <button onClick={onClose} className="shrink-0 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300" title="关闭">
-          ✕
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {convId && displayMsgs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmClearOpen(true)}
+              className="rounded px-2 py-0.5 text-xs text-gray-400 transition hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-800 dark:hover:text-gray-300"
+              title="清空当前会话对话记录"
+            >
+              清空
+            </button>
+          )}
+          <button onClick={onClose} className="shrink-0 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300" title="关闭">
+            ✕
+          </button>
+        </div>
       </div>
 
       {/* 划线管理头部（仅阅读页划线入口） */}
@@ -523,7 +597,41 @@ export default function AssistantPanel({
                   <p className="whitespace-pre-wrap break-words text-[0.95em] leading-relaxed">{m.content}</p>
                 ) : (
                   <div className="text-[0.95em] leading-relaxed">
+                    {m.meta?.tool_calls && m.meta.tool_calls.length > 0 && (
+                      <div className="mb-1.5 flex flex-wrap gap-1">
+                        {m.meta.tool_calls.map((tc, ti) => (
+                          <span
+                            key={`${tc.name}-${ti}`}
+                            title={tc.summary || undefined}
+                            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[0.72em] ${
+                              tc.status === "error"
+                                ? "border-red-200 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-300"
+                                : tc.status === "skipped"
+                                ? "border-gray-200 bg-gray-100 text-gray-500 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-400"
+                                : "border-amber-200/80 bg-amber-50/70 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300"
+                            }`}
+                          >
+                            <span>{tc.status === "error" ? "⚠️" : tc.status === "skipped" ? "⏭" : "🛠️"}</span>
+                            <span>{tc.label || toolLabel(tc.name)}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {m.meta?.references && m.meta.references.length > 0 && (
+                      <ReferenceChips refs={m.meta.references} />
+                    )}
                     <MarkdownLite text={m.content} />
+                    {m.meta?.plots && m.meta.plots.length > 0 && (
+                      <div className="mt-2 space-y-2">
+                        {m.meta.plots.map((svg, pi) => (
+                          <div
+                            key={pi}
+                            className="rounded-lg border border-violet-100 bg-white p-2 dark:border-violet-900/50 dark:bg-gray-900/80 [&_svg]:h-auto [&_svg]:max-w-full"
+                            dangerouslySetInnerHTML={{ __html: sanitizeSvg(svg) }}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -570,11 +678,13 @@ export default function AssistantPanel({
                   disabled={confirmBusy}
                   onClick={() => answerConfirm(true, false)}
                 >
-                  ▶ 仅这次执行
+                  ▶ 确认执行
                 </Button>
-                <Button variant="secondary" disabled={confirmBusy} onClick={() => answerConfirm(true, true)}>
-                  ✓ 本会话自动执行
-                </Button>
+                {pendingConfirm.allowRemember && (
+                  <Button variant="secondary" disabled={confirmBusy} onClick={() => answerConfirm(true, true)}>
+                    ✓ 本会话自动执行
+                  </Button>
+                )}
                 <Button variant="ghost" disabled={confirmBusy} onClick={() => answerConfirm(false, false)}>
                   跳过
                 </Button>
@@ -670,11 +780,31 @@ export default function AssistantPanel({
               ? "已随附当前章节上下文 · Enter 发送"
               : "Enter 发送 / Shift+Enter 换行"}
           </span>
-          <Button disabled={!input.trim() || !!streaming || isThinking || !convId} onClick={send}>
-            {streaming || isThinking ? <Spinner className="border-white/40" /> : "发送"}
-          </Button>
+          {streaming || isThinking ? (
+            <Button
+              className="bg-red-600 text-white hover:bg-red-700"
+              onClick={stopGeneration}
+            >
+              停止
+            </Button>
+          ) : (
+            <Button disabled={!input.trim() || !convId} onClick={send}>
+              发送
+            </Button>
+          )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmClearOpen}
+        title="清空对话记录"
+        message="将清空当前会话下的全部助教对话记录，并重置本会话沙箱自动执行授权，确定？"
+        confirmText="清空"
+        onCancel={() => setConfirmClearOpen(false)}
+        onConfirm={() => {
+          void clearSession();
+        }}
+      />
 
       <ConfirmDialog
         open={confirmDel}

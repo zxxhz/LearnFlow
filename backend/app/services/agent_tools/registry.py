@@ -177,7 +177,7 @@ AGENT_TOOLS_SCHEMA = [
             "name": "read_document",
             "description": (
                 "阅读某章讲义正文（含小节目录）。用于需要引用原文细节、核对概念表述时；"
-                "先看本提示的已学目录选章，再调本工具。"
+                "优先直接使用系统提示「当前资源标识」或「已学知识骨架目录」里的 document_id/section_id。"
             ),
             "parameters": {
                 "type": "object",
@@ -407,13 +407,13 @@ AGENT_TOOLS_SCHEMA = [
             "name": "revise_section",
             "description": (
                 "对讲义某个小节做手术式修订：AI 按学员要求审校并替换该段正文（替换前自动审校核查）。"
-                "用于「这段讲错了/帮我改写这段」。"
+                "用于「这段讲错了/帮我改写这段」。优先复用系统提示里的 document_id 与 section_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "document_id": {"type": "string", "description": "章节文档 ID"},
-                    "section_id": {"type": "string", "description": "小节 ID（来自 read_document）"},
+                    "section_id": {"type": "string", "description": "小节 ID（来自当前资源标识或 read_document）"},
                     "instruction": {"type": "string", "description": "修订要求"},
                 },
                 "required": ["document_id", "section_id", "instruction"],
@@ -458,7 +458,7 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "generate_bridge_exercises",
-            "description": "为学员卡住的主线难题生成 1-2 道阶梯式搭桥小题。",
+            "description": "为学员卡住的主线难题生成 1-2 道阶梯式搭桥小题。可直接复用系统提示里的 exercise_id。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -472,7 +472,7 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "toggle_hard_bone",
-            "description": "切换练习题的「硬骨头」攻坚标记（暂跳过、日后专攻）。",
+            "description": "切换练习题的「硬骨头」攻坚标记（暂跳过、日后专攻）。可直接复用系统提示里的 exercise_id。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -506,12 +506,12 @@ AGENT_TOOLS_SCHEMA = [
             "name": "correct_bank_question",
             "description": (
                 "纠错改题：修改题库题目的题面/选项/答案/解析，并自动重判全部历史作答、更新错题池。"
-                "仅当确凿核实原题有误时使用，需向学员说明依据。"
+                "仅当确凿核实原题有误时使用，需向学员说明依据；优先复用系统提示里的 bank_question_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "question_id": {"type": "string", "description": "题目 ID（来自 draw_bank_round）"},
+                    "question_id": {"type": "string", "description": "题目 ID（来自当前资源标识或 draw_bank_round）"},
                     "title": {"type": "string", "description": "新题面（不修改则省略）"},
                     "options": {"type": "array", "items": {"type": "string"}, "description": "新选项列表（2-8 项）"},
                     "answer": {"type": "string", "description": "新答案字母，多选逗号分隔，如 B 或 A,C,D"},
@@ -597,13 +597,14 @@ AGENT_TOOLS_SCHEMA = [
         "function": {
             "name": "create_annotation",
             "description": (
-                "在讲义某小节为学员新建一条划线批注。exact 必须与小节原文逐字一致（先 read_document 取原文）。"
+                "在讲义某小节为学员新建一条划线批注。exact 必须与小节原文逐字一致（先 read_document 或从当前现场取原文），"
+                "document_id 与 section_id 可直接复用系统提示里的当前资源标识。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "document_id": {"type": "string", "description": "章节文档 ID"},
-                    "section_id": {"type": "string", "description": "小节 ID（来自 read_document）"},
+                    "section_id": {"type": "string", "description": "小节 ID（来自当前资源标识或 read_document）"},
                     "exact": {"type": "string", "description": "划线原文（逐字精确）"},
                     "note": {"type": "string", "description": "批注内容"},
                     "color": {"type": "string", "enum": ["yellow", "green", "blue", "pink"], "description": "高亮色"},
@@ -685,7 +686,7 @@ AGENT_TOOLS_SCHEMA = [
         "function": {
             "name": "delete_resource",
             "description": (
-                "删除一个资源（course=课程 / bank=题库 / exercise=练习题 / quiz=小测 / "
+                "删除一个资源（course=课程 / bank=题库 / bank_course=题库课程 / exercise=练习题 / quiz=小测 / "
                 "mindmap=导图 / annotation=划线 / backup=备份）。不可恢复，必须先向学员复述将删除什么。"
             ),
             "parameters": {
@@ -693,7 +694,7 @@ AGENT_TOOLS_SCHEMA = [
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["course", "bank", "exercise", "quiz", "mindmap", "annotation", "backup"],
+                        "enum": ["course", "bank", "bank_course", "exercise", "quiz", "mindmap", "annotation", "backup"],
                     },
                     "id": {"type": "string", "description": "资源 ID（backup 用文件名）"},
                 },
@@ -705,11 +706,11 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "update_resource_title",
-            "description": "重命名资源（course=课程 / bank=题库 / mindmap=导图）。",
+            "description": "重命名资源（course=课程 / bank=题库 / bank_course=题库课程 / mindmap=导图）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["course", "bank", "mindmap"]},
+                    "kind": {"type": "string", "enum": ["course", "bank", "bank_course", "mindmap"]},
                     "id": {"type": "string", "description": "资源 ID"},
                     "title": {"type": "string", "description": "新标题"},
                 },
@@ -858,10 +859,229 @@ TOOL_SETS: dict[str, list[str]] = {
     "global": _GLOBAL_TOOLS,
 }
 
+# 运行时按意图裁剪的最小核心工具包（5–8 个），显著降低 schema Token 与模型选型噪音
+_SLIM_CORE_BY_CONTEXT: dict[str, list[str]] = {
+    "document": [
+        "run_sandbox_code",
+        "search_learned_content",
+        "read_document",
+        "lookup_past_mistakes",
+        "inspect_exercise",
+        "render_math_plot",
+    ],
+    "bank_question": [
+        "search_learned_content",
+        "lookup_past_mistakes",
+        "draw_bank_round",
+        "render_math_plot",
+        "run_sandbox_code",
+    ],
+    "global": [
+        "search_learned_content",
+        "list_courses",
+        "read_document",
+        "lookup_past_mistakes",
+        "get_study_report",
+        "get_learner_profile",
+        "list_banks",
+        "list_mindmaps",
+    ],
+}
 
-def select_tool_schemas(context_type: str) -> list[dict[str, Any]]:
-    """按会话归属域裁剪注入给模型的工具 schema（未知域回落全量，兼容旧数据）。"""
-    return _schema_names(TOOL_SETS.get(context_type, _GLOBAL_TOOLS))
+# 轻量关键词意图路由规则：(关键词 tuple, 需追加的工具名 list)
+_INTENT_TOOL_BUNDLES: list[tuple[tuple[str, ...], list[str]]] = [
+    (
+        ("建课", "开课", "新课", "课程", "导入", "大纲", "重生成", "重新生成", "修订", "改写", "改一下", "修改讲义", "重命名", "改名", "讲义", "这章", "这一节", "本章"),
+        [
+            "list_courses",
+            "get_course_detail",
+            "create_course",
+            "import_course_material",
+            "update_course_outline",
+            "regenerate_document",
+            "revise_section",
+            "update_resource_title",
+        ],
+    ),
+    (
+        ("练习", "出题", "加练", "换题", "小测", "测验", "搭桥", "硬骨头", "错题", "关卡"),
+        [
+            "list_exercises",
+            "list_wrong_questions",
+            "generate_exercises",
+            "generate_quiz",
+            "generate_bridge_exercises",
+            "toggle_hard_bone",
+        ],
+    ),
+    (
+        ("划线", "批注", "高亮", "标黄", "标绿", "标蓝", "标粉", "备注"),
+        ["list_annotations", "create_annotation", "update_annotation"],
+    ),
+    (
+        ("题库", "抽题", "刷题", "加题", "追加", "改题", "纠错", "答案错", "提示词", "题库课"),
+        [
+            "list_banks",
+            "draw_bank_round",
+            "list_wrong_questions",
+            "add_bank_questions",
+            "correct_bank_question",
+            "set_bank_prompt",
+            "update_resource_title",
+        ],
+    ),
+    (
+        ("导图", "脑图", "mindmap", "节点", "分支", "连线"),
+        ["list_mindmaps", "get_mindmap", "create_mindmap", "edit_mindmap", "update_resource_title"],
+    ),
+    (
+        ("画像", "盲区", "薄弱", "报告", "统计", "进度", "苏格拉底", "启发", "学得怎么样", "背景"),
+        ["get_study_report", "get_learner_profile", "update_learner_profile", "resolve_misconception"],
+    ),
+    (
+        ("更新", "版本", "备份", "同步", "云端", "中转"),
+        ["check_app_update", "list_backups", "create_backup", "get_sync_status", "trigger_sync"],
+    ),
+    (
+        ("删除", "删掉", "移除", "清掉"),
+        [
+            "delete_resource",
+            "list_courses",
+            "list_banks",
+            "list_mindmaps",
+            "list_exercises",
+            "list_annotations",
+            "list_backups",
+        ],
+    ),
+]
+
+
+def select_tool_schemas(
+    context_type: str,
+    user_message: str = "",
+    recent_user_messages: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """按会话归属域裁剪注入给模型的工具 schema。
+
+    - 未传 user_message / recent_user_messages 时返回完整域工具集（向后兼容测试与旧调用）；
+    - 传入消息时启用意图感知按需注入：核心 5–8 个工具 + 命中的能力包，减少上下文噪声。
+    """
+    domain_list = TOOL_SETS.get(context_type, _GLOBAL_TOOLS)
+    probe_parts = [user_message.strip()] if user_message and user_message.strip() else []
+    if recent_user_messages:
+        probe_parts.extend(m.strip() for m in recent_user_messages[-2:] if m and m.strip())
+    if not probe_parts:
+        return _schema_names(domain_list)
+
+    allowed = set(domain_list)
+    selected: set[str] = set(
+        n for n in _SLIM_CORE_BY_CONTEXT.get(context_type, _SLIM_CORE_BY_CONTEXT["global"]) if n in allowed
+    )
+    combined = "\n".join(probe_parts).lower()
+    for keywords, bundle in _INTENT_TOOL_BUNDLES:
+        if any(kw in combined for kw in keywords):
+            for name in bundle:
+                if name in allowed:
+                    selected.add(name)
+
+    return [s for s in AGENT_TOOLS_SCHEMA if s["function"]["name"] in selected]
+
+
+# 写工具成功后需要失效的前端 React Query key 前缀（严格对齐 frontend/src/ 中真实 queryKey）
+_TOOL_INVALIDATION_KEYS: dict[str, list[str]] = {
+    "create_course": ["courses", "course", "today-study-hub"],
+    "import_course_material": ["courses", "course", "today-study-hub"],
+    "update_course_outline": ["courses", "course", "today-study-hub"],
+    "regenerate_document": ["doc", "doc-kps", "compare-highlights", "courses", "course"],
+    "revise_section": ["doc", "doc-kps", "compare-highlights", "courses", "course"],
+    "generate_exercises": ["exercises", "exercises-wrongbook", "quizzes", "doc-kps", "today-study-hub"],
+    "generate_quiz": ["exercises", "exercises-wrongbook", "quizzes", "doc-kps", "today-study-hub"],
+    "generate_bridge_exercises": ["exercises", "exercises-wrongbook", "quizzes", "doc-kps", "today-study-hub"],
+    "toggle_hard_bone": ["exercises", "exercises-wrongbook", "quizzes", "doc-kps", "today-study-hub"],
+    "add_bank_questions": ["banks", "bank-wrong", "bank-courses", "bank-course", "bank-course-wrong"],
+    "correct_bank_question": ["banks", "bank-wrong", "bank-courses", "bank-course", "bank-course-wrong"],
+    "set_bank_prompt": ["banks", "bank-wrong", "bank-courses", "bank-course", "bank-course-wrong"],
+    "create_mindmap": ["mindmaps", "mindmap"],
+    "edit_mindmap": ["mindmaps", "mindmap"],
+    "create_annotation": ["doc-anns", "compare-highlights"],
+    "update_annotation": ["doc-anns", "compare-highlights"],
+    "update_learner_profile": ["dashboard", "today-study-hub"],
+    "resolve_misconception": ["dashboard", "today-study-hub"],
+    "create_backup": ["system-backups"],
+    "trigger_sync": [
+        "courses",
+        "course",
+        "banks",
+        "bank-courses",
+        "bank-course",
+        "mindmaps",
+        "doc-anns",
+        "dashboard",
+        "relay-config",
+        "relay-status",
+        "today-study-hub",
+    ],
+}
+
+_RESOURCE_KIND_INVALIDATION: dict[str, list[str]] = {
+    "course": ["courses", "course", "today-study-hub"],
+    "bank": ["banks", "bank-wrong", "bank-courses", "bank-course", "bank-course-wrong"],
+    "bank_course": ["bank-courses", "bank-course", "bank-course-wrong", "banks"],
+    "exercise": ["exercises", "exercises-wrongbook", "today-study-hub"],
+    "quiz": ["quizzes", "exercises", "exercises-wrongbook"],
+    "mindmap": ["mindmaps", "mindmap"],
+    "annotation": ["doc-anns", "compare-highlights"],
+    "backup": ["system-backups"],
+}
+
+
+def get_invalidation_keys(tool_name: str, args: dict[str, Any] | None = None) -> list[str]:
+    """返回写工具成功后需要失效的前端 React Query 缓存前缀列表。"""
+    if tool_name in ("delete_resource", "update_resource_title"):
+        kind = str((args or {}).get("kind") or "")
+        return list(_RESOURCE_KIND_INVALIDATION.get(kind, []))
+    return list(_TOOL_INVALIDATION_KEYS.get(tool_name, []))
+
+
+_KEY_ID_FIELDS = (
+    "course_id",
+    "document_id",
+    "section_id",
+    "exercise_id",
+    "bank_id",
+    "bank_course_id",
+    "question_id",
+    "map_id",
+    "annotation_id",
+    "misconception_id",
+    "quiz_id",
+)
+
+
+def extract_tool_key_ids(args: dict[str, Any] | None, result: dict[str, Any] | None) -> dict[str, str]:
+    """从工具入参与结果中提取关键资源 ID，供多轮历史回放保留指代记忆。"""
+    out: dict[str, str] = {}
+    for src in (args or {}, result or {}):
+        if not isinstance(src, dict):
+            continue
+        for field in _KEY_ID_FIELDS:
+            val = src.get(field)
+            if isinstance(val, str) and val.strip() and field not in out:
+                out[field] = val.strip()[:64]
+        for nested_key in ("course", "document", "bank", "mindmap", "question", "annotation"):
+            nested = src.get(nested_key)
+            if isinstance(nested, dict) and isinstance(nested.get("id"), str) and nested["id"].strip():
+                mapped = {
+                    "course": "course_id",
+                    "document": "document_id",
+                    "bank": "bank_id",
+                    "mindmap": "map_id",
+                    "question": "question_id",
+                    "annotation": "annotation_id",
+                }[nested_key]
+                out.setdefault(mapped, nested["id"].strip()[:64])
+    return out
 
 
 def _clip(text: str, limit: int) -> str:
@@ -1270,25 +1490,70 @@ async def _tool_get_learner_profile(db: AsyncSession) -> dict[str, Any]:
 
 
 async def _tool_list_banks(db: AsyncSession) -> dict[str, Any]:
-    from app.models import QuestionBank
+    from app.models import BankCourse, QuestionBank
     from app.services.bank import bulk_bank_stats
 
-    banks = (
-        await db.scalars(select(QuestionBank).order_by(QuestionBank.created_at.desc()))
-    ).all()
-    if not banks:
-        return {"status": "empty", "message": "还没有任何题库"}
-    stats_map = await bulk_bank_stats(db, [b.id for b in banks])
+    courses = list(
+        (
+            await db.scalars(
+                select(BankCourse).order_by(BankCourse.sort_order.asc(), BankCourse.created_at.desc())
+            )
+        ).all()
+    )
+    banks = list(
+        (
+            await db.scalars(
+                select(QuestionBank).order_by(
+                    QuestionBank.sort_order.asc(),
+                    QuestionBank.chapter_order.asc(),
+                    QuestionBank.created_at.desc(),
+                )
+            )
+        ).all()
+    )
+    if not banks and not courses:
+        return {
+            "status": "empty",
+            "message": "还没有任何题库",
+            "bank_courses": [],
+            "banks": [],
+        }
+    course_name_by_id = {c.id: c.name for c in courses}
+    banks_by_course: dict[str, list[str]] = {}
+    for b in banks:
+        bcid = str(getattr(b, "bank_course_id", "") or "")
+        if bcid:
+            banks_by_course.setdefault(bcid, []).append(b.id)
+    stats_map = await bulk_bank_stats(db, [b.id for b in banks]) if banks else {}
     out = [
         {
             "id": b.id,
             "name": b.name,
             "question_count": b.question_count,
+            "bank_course_id": str(getattr(b, "bank_course_id", "") or ""),
+            "bank_course_name": course_name_by_id.get(str(getattr(b, "bank_course_id", "") or ""), ""),
+            "chapter_order": int(getattr(b, "chapter_order", 0) or 0),
             "stats": stats_map.get(b.id, {}),
         }
         for b in banks
     ]
-    return {"status": "success", "banks": out, "references": [_ref("打开题库", "/bank")]}
+    course_out = [
+        {
+            "id": c.id,
+            "name": c.name,
+            "description": _clip(c.description or "", 160),
+            "linked_course_id": str(c.linked_course_id or ""),
+            "chapter_count": len(banks_by_course.get(c.id, [])),
+            "bank_ids": banks_by_course.get(c.id, []),
+        }
+        for c in courses
+    ]
+    return {
+        "status": "success",
+        "bank_courses": course_out,
+        "banks": out,
+        "references": [_ref("打开题库", "/bank")],
+    }
 
 
 async def _tool_draw_bank_round(db: AsyncSession, args: dict[str, Any]) -> dict[str, Any]:
@@ -2191,6 +2456,15 @@ async def _tool_delete_resource(db: AsyncSession, args: dict[str, Any]) -> dict[
         from app.services.bank import delete_bank
 
         await delete_bank(db, bank)
+    elif kind == "bank_course":
+        from app.models import BankCourse
+        from app.services.bank_course import delete_bank_course
+
+        bc = await db.get(BankCourse, resource_id)
+        if bc is None:
+            return {"error": "题库课程不存在"}
+        name = f"题库课程《{bc.name}》"
+        await delete_bank_course(db, bc, delete_banks=False)
     elif kind == "exercise":
         from app.services.exercise import delete_exercise
 
@@ -2246,6 +2520,14 @@ async def _tool_update_resource_title(
         bank.name = title[:120]
         # issue 20：元数据变更刷新版本号
         bank.updated_at = utcnow_iso()
+    elif kind == "bank_course":
+        from app.models import BankCourse
+
+        bc = await db.get(BankCourse, resource_id)
+        if bc is None:
+            return {"error": "题库课程不存在"}
+        bc.name = title[:200]
+        bc.updated_at = utcnow_iso()
     elif kind == "mindmap":
         from app.services.mindmap import update_mindmap
         from app.schemas.mindmap import MindMapUpdate

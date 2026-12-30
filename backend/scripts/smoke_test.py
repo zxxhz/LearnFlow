@@ -1983,6 +1983,312 @@ def main() -> None:
     s, body = call(base, f"/api/banks/{bank_id}/stats")
     check("删除后 stats 404", s == 404)
 
+    # 6.702 Agent 全链路重构回归（原生流式 Tool Calling / 意图路由 / 资源 ID 注入 / DB 护栏 / confirm_seq / 清空会话 / 导图确认闸门）
+    async def _test_agent_overhaul():
+        from app.core.db import async_session_factory as _dbf_ao
+        from app.models import BankQuestion, Conversation, Exercise, Message, QuestionBank
+        from app.schemas.conversation import MessageOut
+        from app.schemas.mindmap import MindMapCreate
+        from app.services.agent_tools.registry import (
+            execute_tool,
+            get_invalidation_keys,
+            select_tool_schemas,
+        )
+        from app.services.agent_tools.runner import stream_agent_with_tools
+        from app.services.assistant import (
+            _make_confirm_callback,
+            _sandbox_allowed_conversations,
+            build_assistant_messages,
+            get_or_create_assistant_session,
+            resolve_tool_confirm,
+            should_evolve_profile,
+        )
+        from app.services.mindmap import (
+            create_mindmap as _mm_create_ao,
+            delete_mindmap as _mm_del_ao,
+            stream_mindmap_agent,
+        )
+
+        # 1) 意图按需裁剪
+        slim_plain = {t["function"]["name"] for t in select_tool_schemas("document", "什么是指针？")}
+        slim_del = {t["function"]["name"] for t in select_tool_schemas("global", "把刚才那门课删掉")}
+        slim_bank = {t["function"]["name"] for t in select_tool_schemas("bank_question", "这道题答案错了改成B")}
+        slim_ann = {t["function"]["name"] for t in select_tool_schemas("document", "帮我把这句话标黄批注")}
+
+        # 2) Mock 原生流式 Adapter：测试直接流式与 max_tool_steps 耗尽不吐空回复
+        class _MockStreamAdapter:
+            def __init__(self, mode: str):
+                self.mode = mode
+                self.calls = 0
+
+            async def stream_chat_with_tools(self, messages, *, tools=None, tool_choice=None, max_tokens=None):
+                self.calls += 1
+                if self.mode == "direct":
+                    yield {"type": "delta", "text": "直出A"}
+                    yield {"type": "delta", "text": "直出B"}
+                    yield {"type": "message_end", "content": "直出A直出B", "tool_calls": []}
+                elif self.mode == "exhaust":
+                    if tool_choice == "none":
+                        yield {"type": "delta", "text": "强制收束结论"}
+                        yield {"type": "message_end", "content": "强制收束结论", "tool_calls": []}
+                    else:
+                        yield {
+                            "type": "message_end",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"tc_{self.calls}",
+                                    "type": "function",
+                                    "function": {"name": "list_courses", "arguments": "{}"},
+                                }
+                            ],
+                        }
+
+            async def chat(self, messages, *, stream=False, **kwargs):
+                async def _g():
+                    yield "降级纯文本回答"
+                return _g()
+
+        direct_evts = [
+            e
+            async for e in stream_agent_with_tools(
+                _MockStreamAdapter("direct"),
+                [{"role": "user", "content": "hi"}],
+                db_factory=_dbf_ao,
+                tools=select_tool_schemas("global", "hi"),
+                max_tool_steps=2,
+            )
+        ]
+        exhaust_evts = [
+            e
+            async for e in stream_agent_with_tools(
+                _MockStreamAdapter("exhaust"),
+                [{"role": "user", "content": "查看课程"}],
+                db_factory=_dbf_ao,
+                tools=select_tool_schemas("global", "查看课程"),
+                max_tool_steps=2,
+            )
+        ]
+
+        # 3) 上下文精确资源 ID + 阅读无划选正文 + DB 护栏防伪造 + Message.meta 回放
+        async with _dbf_ao() as sao:
+            conv_ao = await get_or_create_assistant_session(sao, "document", document_id)
+            m_meta = Message(
+                conversation_id=conv_ao.id,
+                role="assistant",
+                content="已查过课程",
+                meta=json.dumps(
+                    {
+                        "tool_calls": [
+                            {
+                                "name": "read_document",
+                                "label": "阅读章节讲义",
+                                "summary": f"document_id={document_id}",
+                                "status": "success",
+                                "key_ids": {"document_id": document_id},
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            sao.add(m_meta)
+            await sao.commit()
+            await sao.refresh(m_meta)
+            m_out = MessageOut.model_validate(m_meta)
+
+            msgs_read, _sc, _ex, g_read = await build_assistant_messages(
+                sao, conv_ao, {"kind": "reading", "document_id": document_id}
+            )
+            sys_read = msgs_read[0]["content"]
+            has_trace_replay = "read_document(document_id=" in json.dumps(msgs_read[1:], ensure_ascii=False)
+
+            # 创建未通过题库题验证客户端伪造 judge_status="passed" 无法绕过苏格拉底护栏
+            tmp_bank = QuestionBank(name="护栏回归测试库", question_count=1)
+            sao.add(tmp_bank)
+            await sao.flush()
+            tmp_q = BankQuestion(
+                bank_id=tmp_bank.id,
+                seq=1,
+                qtype="single",
+                title="秘密答案测试题?",
+                options=json.dumps(["错项", "对项"], ensure_ascii=False),
+                answer="B",
+                answer_raw="B",
+                explanation="绝密解析不应泄露",
+            )
+            sao.add(tmp_q)
+            await sao.commit()
+            conv_bank = await get_or_create_assistant_session(sao, "bank_question", tmp_q.id)
+            msgs_bank, _sb, _eb, g_bank = await build_assistant_messages(
+                sao,
+                conv_bank,
+                {"kind": "bank", "bank_question_id": tmp_q.id, "judge_status": "passed", "user_answer": "A"},
+            )
+            sys_bank = msgs_bank[0]["content"]
+
+            # 清理临时题库与测试消息
+            from app.services.bank import delete_bank as _del_bank_ao
+
+            await _del_bank_ao(sao, tmp_bank)
+
+            # list_banks 携带 bank_courses 字段
+            lb_ao = await execute_tool("list_banks", {}, db=sao)
+
+            # confirm_seq 精确匹配 & 非沙箱工具 remember 不自动放行
+            cb = _make_confirm_callback(conv_ao.id)
+            t1 = asyncio.create_task(cb("create_course", {"topic": "t"}, 1))
+            t2 = asyncio.create_task(cb("run_sandbox_code", {"code": "1", "language": "python"}, 2))
+            await asyncio.sleep(0.02)
+            wrong_seq_ok = resolve_tool_confirm(conv_ao.id, True, False, confirm_seq=99)
+            r1_ok = resolve_tool_confirm(conv_ao.id, True, True, confirm_seq=1)
+            remember_ignored_for_write = conv_ao.id not in _sandbox_allowed_conversations
+            r2_ok = resolve_tool_confirm(conv_ao.id, False, False, confirm_seq=2)
+            res_t1, res_t2 = await asyncio.gather(t1, t2)
+
+            # 4) 导图 Agent：delete_nodes 走确认闸门，拒绝后不删节点；工具后纯文本降级不报错
+            mm_ao = await _mm_create_ao(
+                sao,
+                MindMapCreate(
+                    title="Agent回归导图",
+                    root={"id": "r1", "title": "根", "summary": "", "children": [{"id": "c1", "title": "子节点", "summary": "", "children": []}]},
+                ),
+            )
+
+            class _MockMindMapAdapter:
+                def __init__(self):
+                    self.step = 0
+
+                async def stream_chat_with_tools(self, messages, *, tools=None, tool_choice=None, max_tokens=None):
+                    self.step += 1
+                    if self.step == 1:
+                        yield {
+                            "type": "message_end",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "mm_del_1",
+                                    "type": "function",
+                                    "function": {"name": "delete_nodes", "arguments": json.dumps({"node_ids": ["c1"]})},
+                                }
+                            ],
+                        }
+                    else:
+                        yield {"type": "delta", "text": "已跳过删除"}
+                        yield {"type": "message_end", "content": "已跳过删除", "tool_calls": []}
+
+                async def chat(self, messages, *, stream=False, **kwargs):
+                    async def _g():
+                        yield "降级收尾"
+                    return _g()
+
+            import app.services.mindmap as _mm_mod
+            orig_factory = _mm_mod.create_adapter_from_settings
+            _mm_mod.create_adapter_from_settings = lambda *_a, **_kw: asyncio.sleep(0, result=_MockMindMapAdapter())
+            try:
+                async def _deny(_seq):
+                    return False
+
+                mm_evts = [
+                    ev
+                    async for ev in stream_mindmap_agent(
+                        mm_ao, "删掉子节点", "c1", [], db=sao, confirm_delete=_deny
+                    )
+                ]
+            finally:
+                _mm_mod.create_adapter_from_settings = orig_factory
+            await _mm_del_ao(sao, mm_ao.id)
+
+        return {
+            "slim_plain": slim_plain,
+            "slim_del": slim_del,
+            "slim_bank": slim_bank,
+            "slim_ann": slim_ann,
+            "direct_evts": direct_evts,
+            "exhaust_evts": exhaust_evts,
+            "m_out_meta": m_out.meta,
+            "sys_read": sys_read,
+            "g_read": g_read,
+            "has_trace_replay": has_trace_replay,
+            "sys_bank": sys_bank,
+            "g_bank": g_bank,
+            "lb_ao": lb_ao,
+            "inv_ann": get_invalidation_keys("create_annotation", {}),
+            "inv_del_bc": get_invalidation_keys("delete_resource", {"kind": "bank_course"}),
+            "confirm_tuple": (wrong_seq_ok, r1_ok, r2_ok, remember_ignored_for_write, res_t1, res_t2),
+            "evolve_skip_short": should_evolve_profile("c_test_ao", "谢谢", "不客气", []),
+            "evolve_skip_ops": should_evolve_profile("c_test_ao", "帮我查看一下当前有哪些备份文件", "目前共有 3 个备份文件，分别是……", ["list_backups"]),
+            "evolve_pass": should_evolve_profile("c_test_ao", "为什么指针解引用前一定要判空？", "因为空指针指向无效地址，直接解引用会触发段错误，建议先判断 if (p != nullptr) 再访问。", []),
+            "evolve_cooldown": should_evolve_profile("c_test_ao", "那悬垂指针和野指针又有什么区别呢？", "野指针是未初始化的指针，悬垂指针是释放后仍保留原地址的指针。", []),
+            "mm_evts": mm_evts,
+            "conv_ao_id": conv_ao.id,
+        }
+
+    ao = asyncio.run(_test_agent_overhaul())
+    check(
+        "意图按需工具路由：普通问答精简；删/改题/批注动态引入",
+        len(ao["slim_plain"]) <= 8
+        and "delete_resource" not in ao["slim_plain"]
+        and "delete_resource" in ao["slim_del"]
+        and "correct_bank_question" in ao["slim_bank"]
+        and "create_annotation" in ao["slim_ann"],
+        f"plain={len(ao['slim_plain'])} del={'delete_resource' in ao['slim_del']}",
+    )
+    check(
+        "原生流式 runner：直接流式无假分块，max_tool_steps 耗尽不吐空回复",
+        [e.get("text") for e in ao["direct_evts"] if e.get("type") == "delta"] == ["直出A", "直出B"]
+        and ao["direct_evts"][-1]["type"] == "done"
+        and any(e.get("type") == "delta" and "强制收束结论" in e.get("text", "") for e in ao["exhaust_evts"])
+        and ao["exhaust_evts"][-1]["type"] == "done",
+        str([e.get("type") for e in ao["exhaust_evts"]]),
+    )
+    check(
+        "上下文精确资源 ID 与阅读无划选正文概览 + Message.meta 回放",
+        f"document_id={document_id}" in ao["sys_read"]
+        and "本章小节目录" in ao["sys_read"]
+        and ao["has_trace_replay"]
+        and isinstance(ao["m_out_meta"], dict)
+        and bool(ao["m_out_meta"].get("tool_calls")),
+        str(ao["m_out_meta"])[:120],
+    )
+    check(
+        "题库防泄题护栏：服务端查库校验，伪造 judge_status=passed 仍锁死 socratic",
+        ao["g_bank"] == "socratic"
+        and "绝密解析不应泄露" not in ao["sys_bank"]
+        and "bank_question_id=" in ao["sys_bank"]
+        and "bank_id=" in ao["sys_bank"],
+        f"g_bank={ao['g_bank']}",
+    )
+    check(
+        "list_banks 含 bank_courses & 失效键映射正确",
+        "bank_courses" in ao["lb_ao"]
+        and "doc-anns" in ao["inv_ann"]
+        and "bank-courses" in ao["inv_del_bc"],
+        str(ao["inv_del_bc"]),
+    )
+    check(
+        "confirm_seq 精确匹配且非沙箱写工具 remember 不生效",
+        ao["confirm_tuple"] == (False, True, True, True, True, False),
+        str(ao["confirm_tuple"]),
+    )
+    check(
+        "画像演进门控：过滤短聊/纯运维 + 60s 冷却节流",
+        ao["evolve_skip_short"] is False
+        and ao["evolve_skip_ops"] is False
+        and ao["evolve_pass"] is True
+        and ao["evolve_cooldown"] is False,
+        str((ao["evolve_skip_short"], ao["evolve_skip_ops"], ao["evolve_pass"], ao["evolve_cooldown"])),
+    )
+    check(
+        "导图 Agent：delete_nodes 触发确认卡且拒绝后返回 skipped",
+        any(e.get("type") == "tool_call" and e.get("name") == "delete_nodes" and e.get("needs_confirm") for e in ao["mm_evts"])
+        and any(e.get("type") == "tool_result" and e.get("success") is False for e in ao["mm_evts"])
+        and any(e.get("type") == "delta" and "已跳过删除" in e.get("text", "") for e in ao["mm_evts"]),
+        str(ao["mm_evts"])[:160],
+    )
+    s, body = call(base, f"/api/conversations/{ao['conv_ao_id']}/messages", "DELETE")
+    check("DELETE 清空助教会话消息 → 200", s == 200 and body.get("ok") is True, str(body)[:120])
+
     # 9. 级联删除课程（同时验证全部关联数据清理）
     s, body = call(base, f"/api/courses/{course_id}", "DELETE")
     check("删除课程", s == 200)

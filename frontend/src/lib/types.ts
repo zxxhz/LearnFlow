@@ -156,11 +156,26 @@ export interface AnnotationCreated {
   conversation_id: string;
 }
 
+export interface MessageToolTrace {
+  name: string;
+  label?: string;
+  summary?: string;
+  status?: string;
+}
+
+export interface MessageMeta {
+  references?: AssistantReference[];
+  plots?: string[];
+  tool_calls?: MessageToolTrace[];
+  partial?: boolean;
+}
+
 export interface Message {
   id: string;
   conversation_id: string;
   role: "user" | "assistant";
   content: string;
+  meta?: MessageMeta;
   created_at: string;
 }
 
@@ -199,11 +214,16 @@ export interface AssistantSSEEvent {
   summary?: string;
   /** 破坏性/覆盖性操作：确认卡红色警示 */
   destructive?: boolean;
+  /** 仅沙箱代码运行允许本会话自动执行 */
+  allow_remember?: boolean;
   /** 敏感工具：须学员授权后服务端才会执行 */
   needs_confirm?: boolean;
   confirm_seq?: number;
   result?: { svg?: string; [key: string]: unknown };
+  /** 写工具成功后需要失效的 React Query key 前缀 */
+  invalidate?: string[];
   references?: AssistantReference[];
+  meta?: MessageMeta;
   text?: string;
   detail?: string;
   message?: Message;
@@ -1093,7 +1113,7 @@ export interface MindMapDetail {
   topic: string;
   root: MindMapNode;
   settings: {
-    layout?: "lr" | "radial";
+    layout?: "lr" | "radial" | "tb";
     zoom?: number;
     cross_links?: MindMapCrossLink[];
     [key: string]: any;
@@ -1145,6 +1165,9 @@ export interface MindMapAgentSSEEvent {
   type: "tool_call" | "tool_result" | "tree_update" | "delta" | "done" | "error";
   name?: string;
   args?: any;
+  needs_confirm?: boolean;
+  confirm_seq?: number;
+  summary?: string;
   text?: string;
   tree?: MindMapNode;
   detail?: string;

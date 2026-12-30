@@ -240,7 +240,7 @@ class OpenAICompatAdapter(LLMAdapter):
                 kwargs.pop("stream_options", None)
                 try:
                     if stream:
-                        return self._stream(kwargs, allow_json_fallback=False)
+                        return self._stream(kwargs)
                     t0 = time.perf_counter()
                     resp = await self.client.chat.completions.create(**kwargs)
                     self._record(getattr(resp, "usage", None), int((time.perf_counter() - t0) * 1000))
@@ -248,6 +248,128 @@ class OpenAICompatAdapter(LLMAdapter):
                 except Exception as e2:
                     raise translate_openai_error(e2) from e2
             raise translate_openai_error(e) from e
+
+    async def stream_chat_with_tools(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        tool_choice: str | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[dict]:
+        """原生流式 Tool Calling：同时消费 delta.content 与 delta.tool_calls。
+
+        产出事件：
+        - {"type": "delta", "text": str}
+        - {"type": "message_end", "content": str, "tool_calls": list[dict]}
+        """
+        messages = self._normalize_messages(messages)
+        kwargs: dict = {
+            "model": self.model,
+            "messages": messages,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if tools:
+            kwargs["tools"] = tools
+            if tool_choice is not None:
+                kwargs["tool_choice"] = tool_choice
+
+        has_tool_history = any(m.get("role") == "tool" for m in messages)
+        t0 = time.perf_counter()
+        use_include_usage = True
+        stream = None
+
+        while stream is None:
+            try:
+                if use_include_usage:
+                    stream = await self.client.chat.completions.create(
+                        **kwargs, stream=True, stream_options={"include_usage": True}
+                    )
+                else:
+                    stream = await self.client.chat.completions.create(**kwargs, stream=True)
+            except Exception as e:
+                if isinstance(e, BadRequestError):
+                    if use_include_usage:
+                        use_include_usage = False
+                        continue
+                    if "tool_choice" in kwargs:
+                        kwargs.pop("tool_choice", None)
+                        continue
+                    if "tools" in kwargs and not has_tool_history:
+                        kwargs.pop("tools", None)
+                        continue
+                raise translate_openai_error(e) from e
+
+        last_usage = None
+        content_parts: list[str] = []
+        tool_calls_map: dict[int, dict] = {}
+        try:
+            async for chunk in stream:
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    last_usage = usage
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                text = getattr(delta, "content", None)
+                if text:
+                    content_parts.append(text)
+                    yield {"type": "delta", "text": text}
+                tc_deltas = getattr(delta, "tool_calls", None) or []
+                for pos, tc in enumerate(tc_deltas):
+                    idx = getattr(tc, "index", None)
+                    if idx is None:
+                        idx = pos
+                    entry = tool_calls_map.setdefault(
+                        int(idx),
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    tc_id = getattr(tc, "id", None)
+                    if tc_id:
+                        entry["id"] = tc_id
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        fn_name = getattr(fn, "name", None)
+                        if fn_name:
+                            entry["function"]["name"] += fn_name
+                        fn_args = getattr(fn, "arguments", None)
+                        if fn_args:
+                            entry["function"]["arguments"] += fn_args
+        except Exception as e:
+            raise translate_openai_error(e) from e
+        finally:
+            if last_usage is not None:
+                self._record(last_usage, int((time.perf_counter() - t0) * 1000))
+            try:
+                await stream.close()
+            except Exception as close_err:
+                logger.debug("stream close exception: %s", close_err)
+
+        tool_calls: list[dict] = []
+        for idx in sorted(tool_calls_map.keys()):
+            entry = tool_calls_map[idx]
+            name = (entry["function"]["name"] or "").strip()
+            if not name:
+                continue
+            tool_calls.append(
+                {
+                    "id": entry["id"] or f"call_{idx}",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": entry["function"]["arguments"] or "{}",
+                    },
+                }
+            )
+        yield {
+            "type": "message_end",
+            "content": "".join(content_parts),
+            "tool_calls": tool_calls,
+        }
 
     async def chat_raw(
         self,

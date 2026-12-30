@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { MindMapAgentSSEEvent, MindMapNode } from "../../lib/types";
 import { api } from "../../lib/api";
+import { markPageAssistantOpen } from "../../lib/pageAssistant";
 import { Button, Spinner , ConfirmDialog} from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
 import { createStreamFlusher } from "../../lib/streamFlusher";
@@ -12,6 +13,9 @@ interface Props {
   onTreeUpdate: (newTree: MindMapNode) => void;
   closing?: boolean;
   onClose: () => void;
+  /** 从节点右键/微工具条直连发起的待执行指令 */
+  pendingPrompt?: { id: number; text: string } | null;
+  onPendingPromptConsumed?: () => void;
 }
 
 interface MessageItem {
@@ -24,8 +28,7 @@ interface MessageItem {
 const INITIAL_MSG: MessageItem = {
   id: "init",
   role: "assistant",
-  content:
-    "你好！我是你的思维导图伴学 Agent。你可以直接用自然语言对我下达指令，例如：\n- 「在选中的分支下补充 3 个核心机制」\n- 「把过时的废弃技术分支删掉」\n- 「把导图结构展开得更深入更精细」\n- 「结合我的学习画像精简当前概念」",
+  content: "选中画布节点或直接输入指令，我可以直接增删改导图结构。",
 };
 
 function loadStoredMessages(mapId: string): MessageItem[] {
@@ -58,6 +61,8 @@ export default function MindMapAgentPanel({
   onTreeUpdate,
   closing = false,
   onClose,
+  pendingPrompt,
+  onPendingPromptConsumed,
 }: Props) {
   const [mounted, setMounted] = useState(false);
 
@@ -65,6 +70,19 @@ export default function MindMapAgentPanel({
     const t = setTimeout(() => setMounted(true), 20);
     return () => clearTimeout(t);
   }, []);
+
+  // 注册页内助教标记，避免与全局 Ctrl+J 助教抽屉重叠；并支持 Esc 关闭
+  useEffect(() => {
+    markPageAssistantOpen(!closing);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      markPageAssistantOpen(false);
+    };
+  }, [closing, onClose]);
 
   const [messages, setMessages] = useState<MessageItem[]>(() => loadStoredMessages(mindmapId));
 
@@ -97,6 +115,11 @@ export default function MindMapAgentPanel({
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [currentActions, setCurrentActions] = useState<Array<{ name: string; args: any }>>([]);
+  const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<{
+    seq: number;
+    summary: string;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -113,6 +136,15 @@ export default function MindMapAgentPanel({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, streamingText, currentActions.length]);
 
+  const consumedPromptIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pendingPrompt || loading) return;
+    if (consumedPromptIdRef.current === pendingPrompt.id) return;
+    consumedPromptIdRef.current = pendingPrompt.id;
+    onPendingPromptConsumed?.();
+    void handleSend(pendingPrompt.text);
+  });
+
   const [confirmClear, setConfirmClear] = useState(false);
   const handleClear = () => {
     if (messages.length <= 1) return;
@@ -128,6 +160,35 @@ export default function MindMapAgentPanel({
     try {
       localStorage.removeItem(`learnflow_mindmap_agent_msgs_${mindmapId}`);
     } catch {}
+  };
+
+  const stopAgent = () => {
+    if (pendingDeleteConfirm) {
+      api.mindmaps
+        .confirmAgentTool(mindmapId, { approve: false, confirm_seq: pendingDeleteConfirm.seq })
+        .catch(() => {});
+      setPendingDeleteConfirm(null);
+    }
+    abortRef.current?.abort();
+    setLoading(false);
+    setStreamingText("");
+    setCurrentActions([]);
+  };
+
+  const answerDeleteConfirm = async (approve: boolean) => {
+    if (!pendingDeleteConfirm || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      await api.mindmaps.confirmAgentTool(mindmapId, {
+        approve,
+        confirm_seq: pendingDeleteConfirm.seq,
+      });
+      setPendingDeleteConfirm(null);
+    } catch {
+      setPendingDeleteConfirm(null);
+    } finally {
+      setConfirmBusy(false);
+    }
   };
 
   const handleSend = async (customPrompt?: string) => {
@@ -174,8 +235,17 @@ export default function MindMapAgentPanel({
         },
         (ev: MindMapAgentSSEEvent) => {
           if (ev.type === "tool_call" && ev.name) {
+            if (ev.needs_confirm) {
+              setPendingDeleteConfirm({
+                seq: ev.confirm_seq ?? 0,
+                summary: ev.summary || "将删除选中的节点及其子分支。",
+              });
+              return;
+            }
             collectedActions.push({ name: ev.name, args: ev.args });
             setCurrentActions([...collectedActions]);
+          } else if (ev.type === "tool_result") {
+            setPendingDeleteConfirm(null);
           } else if (ev.type === "tree_update" && ev.tree) {
             onTreeUpdate(ev.tree);
           } else if (ev.type === "delta" && ev.text) {
@@ -287,11 +357,8 @@ export default function MindMapAgentPanel({
         <div className="flex items-center gap-2">
           <span className="text-lg">🧠</span>
           <div>
-            <div className="text-sm font-bold text-gray-900 dark:text-gray-100 flex items-center gap-1.5">
-              <span>导图伴学 Agent</span>
-              <span className="rounded bg-brand-50 dark:bg-brand-950/40 border border-brand-200 dark:border-brand-800/60 px-1 py-0.2 text-[10px] text-brand-700 dark:text-brand-300 font-medium">
-                Active
-              </span>
+            <div className="text-sm font-bold text-gray-900 dark:text-gray-100">
+              导图伴学 Agent
             </div>
             {selectedNode && (
               <p className="text-[10px] text-gray-400 dark:text-gray-500 truncate max-w-[220px]">
@@ -388,6 +455,37 @@ export default function MindMapAgentPanel({
           </div>
         ))}
 
+        {/* 删除节点确认卡 */}
+        {pendingDeleteConfirm && (
+          <div className="flex justify-start">
+            <div className="max-w-[92%] rounded-xl border border-red-300 bg-red-50 p-3 shadow-sm dark:border-red-700 dark:bg-red-950/40">
+              <p className="text-[12px] font-medium text-red-700 dark:text-red-300">
+                确认删除导图节点？（不可撤销）
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-gray-600 dark:text-gray-300">
+                {pendingDeleteConfirm.summary}
+              </p>
+              <div className="mt-2 flex items-center gap-1.5">
+                <Button
+                  className="bg-red-600 text-white hover:bg-red-700 !px-2.5 !py-1 text-[11px]"
+                  disabled={confirmBusy}
+                  onClick={() => void answerDeleteConfirm(true)}
+                >
+                  确认删除
+                </Button>
+                <Button
+                  variant="ghost"
+                  className="!px-2.5 !py-1 text-[11px]"
+                  disabled={confirmBusy}
+                  onClick={() => void answerDeleteConfirm(false)}
+                >
+                  跳过
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 正在执行的动态工具操作回显 */}
         {currentActions.length > 0 && (
           <div className="flex justify-start">
@@ -448,13 +546,22 @@ export default function MindMapAgentPanel({
             disabled={loading}
             className="flex-1 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-1.5 text-xs text-gray-800 dark:text-gray-200 focus:outline-none focus:border-brand-500"
           />
-          <Button
-            className="!px-3 !py-1.5 text-xs font-semibold"
-            disabled={loading || !input.trim()}
-            onClick={() => handleSend()}
-          >
-            {loading ? <Spinner className="h-3 w-3 border-white/40" /> : "执行"}
-          </Button>
+          {loading ? (
+            <Button
+              className="!px-3 !py-1.5 text-xs font-semibold bg-red-600 text-white hover:bg-red-700"
+              onClick={stopAgent}
+            >
+              停止
+            </Button>
+          ) : (
+            <Button
+              className="!px-3 !py-1.5 text-xs font-semibold"
+              disabled={!input.trim()}
+              onClick={() => handleSend()}
+            >
+              执行
+            </Button>
+          )}
         </div>
         <p className="mt-1.5 text-[10px] text-gray-400 dark:text-gray-500 text-center">
           支持模糊语义，如“把网络模型展开到物理层”、“添加常见握手失败原因”

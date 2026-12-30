@@ -142,10 +142,10 @@ async def build_learned_knowledge_index(
     让模型能跨课程类比学员已掌握的旧知识；细节靠 lookup_learned_section 工具按需翻取。
     exclude_document_id：当前正在阅读的章节（其内容已在 L2 现场视野中，目录里标记为当前位置即可）。
     """
-    # 只收录已就绪课程与其已完成章节；草稿/生成中的半成品不进知识地图
+    # 收录全部非归档且已有完成章节的课程（包括正在边生成边学的课程，避免 L0 盲区）
     course_rows = (
         await db.execute(
-            select(Course).where(Course.status == "ready").order_by(Course.created_at)
+            select(Course).where(Course.status != "archived").order_by(Course.created_at)
         )
     ).scalars()
     courses = list(course_rows)
@@ -163,6 +163,8 @@ async def build_learned_knowledge_index(
         )
     ).scalars()
     docs = list(doc_rows)
+    if not docs:
+        return "（学员还没有已就绪的章节）"
 
     kp_rows = (
         await db.execute(
@@ -186,14 +188,16 @@ async def build_learned_knowledge_index(
     truncated = False
     for course in courses:
         course_docs = docs_by_course.get(course.id, [])
+        if not course_docs:
+            continue
         scope_tag = f"［{course.scope}］" if getattr(course, "scope", None) else ""
-        head = f"《{course.title}》{scope_tag}"
+        head = f"《{course.title}》[course_id={course.id}]{scope_tag}"
         lines.append(head)
         total_len += len(head) + 1
         for doc in course_docs:
             is_current = exclude_document_id and doc.id == exclude_document_id
             marker = " ←（当前正在学）" if is_current else ""
-            doc_line = f"- 第{doc.chapter_index}章 {doc.title}{marker}："
+            doc_line = f"- 第{doc.chapter_index}章 {doc.title} [doc_id={doc.id}]{marker}："
             kp_list = kps_by_doc.get(doc.id, [])
             if not kp_list:
                 doc_line += "（无拆解知识点）"
