@@ -1,12 +1,43 @@
 {
   "schema": 1,
   "format": "learnflow-release-manifest-v1",
-  "release_id": "web-v1.0.1+server-v1.0.0",
+  "release_id": "server-v1.1.0+web-v1.0.1",
   "order": [
-    "web",
-    "server"
+    "server",
+    "web"
   ],
   "components": {
+    "server": {
+      "schema": 1,
+      "format": "learnflow-component-release-v1",
+      "component": "server",
+      "version": "1.1.0",
+      "tag": "server-v1.1.0",
+      "image": "ghcr.io/zxxhz/learnflow-server",
+      "digest": "sha256:bc39256f2fc6cd062834f14b85c8c25186afc094f22c8603dfe7aee9a8d59e38",
+      "image_ref": "ghcr.io/zxxhz/learnflow-server@sha256:bc39256f2fc6cd062834f14b85c8c25186afc094f22c8603dfe7aee9a8d59e38",
+      "api_version": "1.0",
+      "order": [
+        "server"
+      ],
+      "order_index": 1,
+      "notes": "LearnFlow 独立组件发布\n\n- Server: server-v1.1.0\n\n镜像均以固定 digest 写入清单；部署侧按清单兼容性与顺序执行更新。\n",
+      "release_notes": "LearnFlow 独立组件发布\n\n- Server: server-v1.1.0\n\n镜像均以固定 digest 写入清单；部署侧按清单兼容性与顺序执行更新。\n",
+      "published_at": "2027-01-02T11:30:55Z",
+      "published": true,
+      "source_commit": "938c8bbb5d7834592987c7f600f97f6c75b4a684",
+      "workflow_run": "https://github.com/zxxhz/LearnFlow/actions/runs/53291101139",
+      "supported_api": {
+        "min": "1.0",
+        "max": "1.0"
+      },
+      "compatibility": {
+        "web_api": {
+          "min": "1.0",
+          "max": "1.0"
+        }
+      }
+    },
     "web": {
       "schema": 1,
       "format": "learnflow-component-release-v1",
@@ -37,44 +68,12 @@
           "max": "1.0"
         }
       }
-    },
-    "server": {
-      "schema": 1,
-      "format": "learnflow-component-release-v1",
-      "component": "server",
-      "version": "1.0.0",
-      "tag": "server-v1.0.0",
-      "image": "ghcr.io/zxxhz/learnflow-server",
-      "digest": "sha256:de1d48cfa7e5f8593ea49ec28be8d00e2254714847220eebf2f478d4621d83d2",
-      "image_ref": "ghcr.io/zxxhz/learnflow-server@sha256:de1d48cfa7e5f8593ea49ec28be8d00e2254714847220eebf2f478d4621d83d2",
-      "api_version": "1.0",
-      "order": [
-        "server",
-        "web"
-      ],
-      "order_index": 1,
-      "notes": "LearnFlow Server 与 Web 1.0.0 首次独立发布。支持独立建课、练习、助教和桌面设备配对。升级前请备份旧服务数据，新版不会自动导入旧 relay.db。请按仓库说明先部署 Server，再部署 Web。\n",
-      "release_notes": "LearnFlow Server 与 Web 1.0.0 首次独立发布。支持独立建课、练习、助教和桌面设备配对。升级前请备份旧服务数据，新版不会自动导入旧 relay.db。请按仓库说明先部署 Server，再部署 Web。\n",
-      "published_at": "2027-01-02T07:38:51Z",
-      "published": true,
-      "source_commit": "bce6a16100bfd9cffcaf177bac8ae438384b1924",
-      "workflow_run": "https://github.com/zxxhz/LearnFlow/actions/runs/53266459220",
-      "supported_api": {
-        "min": "1.0",
-        "max": "1.0"
-      },
-      "compatibility": {
-        "web_api": {
-          "min": "1.0",
-          "max": "1.0"
-        }
-      }
     }
   },
-  "notes": "修复单题库与题库课程刷题「再来一轮」后中途退出仍显示并恢复上一套旧进度的问题；修复刷题、模考与背题模式下鼠标与键盘混用时按 Enter 误触之前按钮以及背题方向键被误拦的问题。\n",
-  "release_notes": "修复单题库与题库课程刷题「再来一轮」后中途退出仍显示并恢复上一套旧进度的问题；修复刷题、模考与背题模式下鼠标与键盘混用时按 Enter 误触之前按钮以及背题方向键被误拦的问题。\n",
-  "published_at": "2027-01-02T08:25:53Z",
+  "notes": "LearnFlow 独立组件发布\n\n- Server: server-v1.1.0\n\n镜像均以固定 digest 写入清单；部署侧按清单兼容性与顺序执行更新。\n",
+  "release_notes": "LearnFlow 独立组件发布\n\n- Server: server-v1.1.0\n\n镜像均以固定 digest 写入清单；部署侧按清单兼容性与顺序执行更新。\n",
+  "published_at": "2027-01-02T11:30:55Z",
   "published": true,
-  "source_commit": "95f823f23b3f98d2618dddfde75103dfbfb879c6",
-  "workflow_run": "https://github.com/zxxhz/LearnFlow/actions/runs/53271441086"
+  "source_commit": "938c8bbb5d7834592987c7f600f97f6c75b4a684",
+  "workflow_run": "https://github.com/zxxhz/LearnFlow/actions/runs/53291101139"
 }

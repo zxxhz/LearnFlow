@@ -2,23 +2,22 @@
   "schema": 1,
   "format": "learnflow-component-release-v1",
   "component": "server",
-  "version": "1.0.0",
-  "tag": "server-v1.0.0",
+  "version": "1.1.0",
+  "tag": "server-v1.1.0",
   "image": "ghcr.io/zxxhz/learnflow-server",
-  "digest": "sha256:de1d48cfa7e5f8593ea49ec28be8d00e2254714847220eebf2f478d4621d83d2",
-  "image_ref": "ghcr.io/zxxhz/learnflow-server@sha256:de1d48cfa7e5f8593ea49ec28be8d00e2254714847220eebf2f478d4621d83d2",
+  "digest": "sha256:bc39256f2fc6cd062834f14b85c8c25186afc094f22c8603dfe7aee9a8d59e38",
+  "image_ref": "ghcr.io/zxxhz/learnflow-server@sha256:bc39256f2fc6cd062834f14b85c8c25186afc094f22c8603dfe7aee9a8d59e38",
   "api_version": "1.0",
   "order": [
-    "server",
-    "web"
+    "server"
   ],
   "order_index": 1,
-  "notes": "LearnFlow Server 与 Web 1.0.0 首次独立发布。支持独立建课、练习、助教和桌面设备配对。升级前请备份旧服务数据，新版不会自动导入旧 relay.db。请按仓库说明先部署 Server，再部署 Web。\n",
-  "release_notes": "LearnFlow Server 与 Web 1.0.0 首次独立发布。支持独立建课、练习、助教和桌面设备配对。升级前请备份旧服务数据，新版不会自动导入旧 relay.db。请按仓库说明先部署 Server，再部署 Web。\n",
-  "published_at": "2027-01-02T07:38:51Z",
+  "notes": "LearnFlow 独立组件发布\n\n- Server: server-v1.1.0\n\n镜像均以固定 digest 写入清单；部署侧按清单兼容性与顺序执行更新。\n",
+  "release_notes": "LearnFlow 独立组件发布\n\n- Server: server-v1.1.0\n\n镜像均以固定 digest 写入清单；部署侧按清单兼容性与顺序执行更新。\n",
+  "published_at": "2027-01-02T11:30:55Z",
   "published": true,
-  "source_commit": "bce6a16100bfd9cffcaf177bac8ae438384b1924",
-  "workflow_run": "https://github.com/zxxhz/LearnFlow/actions/runs/53266459220",
+  "source_commit": "938c8bbb5d7834592987c7f600f97f6c75b4a684",
+  "workflow_run": "https://github.com/zxxhz/LearnFlow/actions/runs/53291101139",
   "supported_api": {
     "min": "1.0",
     "max": "1.0"
