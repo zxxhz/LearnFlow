@@ -196,6 +196,7 @@ jobs:
   publish-manifests:
     needs: [prepare, build-server, build-web]
     if: |
+      !cancelled() &&
       needs.prepare.result == 'success' &&
       (needs.build-server.result == 'success' || needs.build-server.result == 'skipped') &&
       (needs.build-web.result == 'success' || needs.build-web.result == 'skipped') &&
