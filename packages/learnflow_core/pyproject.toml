@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "learnflow-core"
+version = "0.6.8"
+description = "LearnFlow shared learning workspace contracts, capability responses and prompt templates"
+requires-python = ">=3.11"
+dependencies = ["markdown-it-py>=3.0", "pydantic>=2.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["learnflow_core*"]
+
+[tool.setuptools.package-data]
+"learnflow_core.prompts" = ["*.md"]

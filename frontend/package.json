@@ -5,12 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:web": "vite --mode web",
     "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit"
+    "build:desktop": "tsc --noEmit && vite build --mode desktop",
+    "build:web": "tsc --noEmit && vite build --mode web",
+    "typecheck": "tsc --noEmit",
+    "test:platform": "node --test tests/platform-environments.test.mjs"
   },
   "dependencies": {
     "@microsoft/fetch-event-source": "^2.0.1",
     "@tanstack/react-query": "^5.51.0",
+    "@tauri-apps/api": "^2.12.1",
     "@tauri-apps/plugin-notification": "^2.5.1",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.13.1",
@@ -20,8 +25,7 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.26.0",
-    "shiki": "^1.10.0",
-    "zustand": "^4.5.4"
+    "shiki": "^1.10.0"
   },
   "devDependencies": {
     "@types/diff-match-patch": "^1.0.36",

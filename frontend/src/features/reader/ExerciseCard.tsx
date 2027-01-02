@@ -8,6 +8,7 @@ import { Badge, Button, ConfirmDialog, Spinner } from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
 import { useReaderAssistant } from "./assistantContext";
 import { showToast } from "../../lib/toast";
+import { useIsCloud } from "../../platform/CapabilitiesContext";
 
 interface Props {
   exercise: Exercise;
@@ -29,6 +30,7 @@ const STATUS_BADGE: Record<string, { label: string; color: "gray" | "green" | "b
   compile_error: { label: "编译失败", color: "red" },
   compiler_missing: { label: "缺编译器", color: "amber" },
   error: { label: "执行异常", color: "red" },
+  unsupported: { label: "云端不可运行", color: "amber" },
   graded: { label: "已评分", color: "blue" },
 };
 
@@ -46,6 +48,7 @@ export function parseOptions(exercise: Exercise): string[] {
 export default function ExerciseCard({ exercise, documentId, level, revisitMode, wrongBookMode, onPassed }: Props) {
   const queryClient = useQueryClient();
   const assistant = useReaderAssistant();
+  const isCloud = useIsCloud();
   const isCode = exercise.kind === "code";
   const isChoice = exercise.kind === "choice";
   const isFill = exercise.kind === "fill";
@@ -560,9 +563,14 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode,
                 )}
               </div>
             )}
+            {isCloud && (
+              <div className="mt-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-[0.85em] text-amber-800 dark:text-amber-200">
+                🌐 网页端暂不支持运行代码，本题无法自动判分且不会计为通过；可继续查看代码、目标输出与 AI 讲解，或前往桌面客户端运行验证。
+              </div>
+            )}
             <div className="mt-2">
               <div className="mb-1 text-[0.85em] font-medium text-gray-500 dark:text-gray-400">
-                🎯 目标输出（运行结果必须与之逐字符一致）
+                {isCloud ? "🎯 目标输出（网页端无法运行验证）" : "🎯 目标输出（运行结果必须与之逐字符一致）"}
               </div>
               <pre className="whitespace-pre-wrap rounded-lg bg-gray-900/95 p-2.5 font-mono exercise-terminal-box text-green-200">
                 {exercise.expected_output || "（空）"}
@@ -587,10 +595,10 @@ export default function ExerciseCard({ exercise, documentId, level, revisitMode,
                 >
                   {pending ? (
                     <>
-                      <Spinner className="h-3.5 w-3.5 border-gray-300 dark:border-gray-600 border-t-white" /> 运行判定中…
+                      <Spinner className="h-3.5 w-3.5 border-gray-300 dark:border-gray-600 border-t-white" /> {isCloud ? "提交中…" : "运行判定中…"}
                     </>
                   ) : (
-                    "▶ 运行判定"
+                    isCloud ? "提交记录（云端不可运行）" : "▶ 运行判定"
                   )}
                 </Button>
                 {draft !== null && draft !== "" && (

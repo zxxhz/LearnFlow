@@ -59,6 +59,10 @@ interface Props {
   adhdMode?: AdhdMode;
   pIndex?: number;
   onReviseSection?: (sectionId: string, raw: string) => void;
+  /** 是否允许运行代码（沙箱执行）；云端与非桌面管理端为 false */
+  interactive?: boolean;
+  /** 是否允许调用数学绘图与 AI 修正（默认 true；云端/局域网均支持） */
+  canPlot?: boolean;
 }
 
 
@@ -207,6 +211,8 @@ export default function BlockView({
   adhdMode = "off",
   pIndex = 0,
   onReviseSection,
+  interactive = true,
+  canPlot = true,
 }: Props) {
   const innerRef = useRef<HTMLDivElement>(null);
   const codeRef = useRef<HTMLDivElement>(null);
@@ -242,8 +248,8 @@ export default function BlockView({
   const isCode = block.type === "code";
   const { lang, code } = useMemo(() => (isCode ? stripFence(block.raw) : { lang: "", code: "" }), [block.raw, isCode]);
   const langKey = lang.toLowerCase();
-  const runnable = isCode && RUNNABLE_LANGS.has(langKey);
-  const plottable = isCode && PLOT_LANGS.has(langKey);
+  const runnable = interactive && isCode && RUNNABLE_LANGS.has(langKey);
+  const plottable = canPlot && isCode && PLOT_LANGS.has(langKey);
   const displayCode = draft ?? code;
   const modified = draft !== null && draft !== code;
   const badge = LANG_BADGE[langKey] ?? LANG_FALLBACK;
@@ -462,6 +468,14 @@ export default function BlockView({
             {badge.label || lang.toUpperCase() || "CODE"}
           </span>
           <div className="flex items-center gap-1.5">
+            {!interactive && RUNNABLE_LANGS.has(langKey) && (
+              <span
+                className="rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
+                title="当前环境仅支持代码展示与编辑，不提供代码运行"
+              >
+                当前不可运行
+              </span>
+            )}
             {modified && (
               <>
                 <span className="text-[10px] text-amber-600 dark:text-amber-400">已修改</span>

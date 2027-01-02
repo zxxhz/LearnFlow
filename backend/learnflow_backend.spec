@@ -9,6 +9,11 @@
 构建：cd backend && uv run python scripts/build_backend.py
 """
 from PyInstaller.utils.hooks import collect_submodules
+import os
+
+SHARED_PROMPTS_DIR = os.path.abspath(
+    os.path.join(SPECPATH, "..", "packages", "learnflow_core", "learnflow_core", "prompts")
+)
 
 hiddenimports = [
     "aiosqlite",
@@ -33,19 +38,22 @@ hiddenimports = [
 # uvicorn 程序化启动按需动态导入 loops/protocols/lifespan 子模块，全量收进去
 hiddenimports += collect_submodules("uvicorn")
 hiddenimports += collect_submodules("openai")
+# 共享核心包：源码/安装版已随包发布；冻结过程显式收集其模块与 prompts 资源
+hiddenimports += collect_submodules("learnflow_core")
 # 工具链一键安装解压 7z 用（py7zr 内部动态加载编解码器，全量收；LZMA2 需要 pyppmd + Cryptodome）
 hiddenimports += collect_submodules("py7zr")
 hiddenimports += ["pyppmd", "Cryptodome.Cipher.AES"]
 
 a = Analysis(
     ["run_backend.py"],
-    pathex=[SPECPATH],
+    pathex=[SPECPATH, os.path.dirname(os.path.dirname(SHARED_PROMPTS_DIR))],
     binaries=[],
     datas=[
         ("app/static", "app/static"),
-        # prompt 模板是运行时按路径读取的数据文件（PyInstaller 不会自动收集）：
-        # 漏掉会导致配置 LLM 后所有走 render_prompt 的接口 500（如导入 md、建课）
-        ("app/prompts", "app/prompts"),
+        # prompt 模板由共享包 learnflow_core.prompts 发布：
+        # 源码/包安装由 importlib.resources 读取，这里把共享包数据一并收集进打包产物，
+        # 保证冻结环境任意 cwd 可加载且不再维护第二份 app/prompts 副本。
+        (SHARED_PROMPTS_DIR, "learnflow_core/prompts"),
         ("build/python-runtime", "python-runtime"),
     ],
     hiddenimports=hiddenimports,

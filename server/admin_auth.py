@@ -5,7 +5,6 @@ import base64
 import hashlib
 import hmac
 import io
-import ipaddress
 import json
 import math
 import os
@@ -22,6 +21,7 @@ from fastapi import HTTPException, Request, status
 from server.admin_db import admin_db
 from server.auth import FailureRateLimiter
 from server.config import settings
+from server.proxy_trust import client_ip_from_request, is_https_request as _is_https_request
 
 ADMIN_COOKIE_NAME = "lf_admin_session"
 ADMIN_SESSION_HOURS = int(os.getenv("ADMIN_SESSION_HOURS", "12"))
@@ -212,43 +212,11 @@ def session_expiry_iso() -> str:
 
 
 def is_https_request(request: Request) -> bool:
-    if request.url.scheme == "https":
-        return True
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    return proto == "https"
-
-
-def _is_trusted_proxy_peer(peer_host: str) -> bool:
-    try:
-        addr = ipaddress.ip_address(peer_host)
-        return addr.is_loopback or addr.is_private
-    except ValueError:
-        return False
-
-
-def _parse_valid_ip(raw: str) -> Optional[str]:
-    cand = (raw or "").strip()
-    if not cand:
-        return None
-    try:
-        return str(ipaddress.ip_address(cand))
-    except ValueError:
-        return None
+    return _is_https_request(request)
 
 
 def client_ip_of(request: Request) -> str:
-    peer = str(request.client.host) if request.client and request.client.host else "unknown"
-    trust_env = (os.getenv("TRUST_PROXY_HEADERS") or "").strip().lower()
-    if trust_env in ("1", "true", "yes") and _is_trusted_proxy_peer(peer):
-        real_ip = _parse_valid_ip(request.headers.get("x-real-ip") or "")
-        if real_ip:
-            return real_ip
-        xff = request.headers.get("x-forwarded-for") or ""
-        if xff:
-            first = _parse_valid_ip(xff.split(",")[0])
-            if first:
-                return first
-    return peer
+    return client_ip_from_request(request)
 
 
 # ---------------- 首次启动初始化码 ----------------

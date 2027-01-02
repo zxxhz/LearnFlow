@@ -22,7 +22,7 @@ interface Props {
   nodeId: string | null;
   closing?: boolean;
   onClose: () => void;
-  onNodeUpdate: (nodeId: string, updates: Partial<MindMapNode>) => void;
+  onNodeUpdate: (nodeId: string, updates: Partial<MindMapNode>, version?: number) => void;
   /** 打开"添加子分支"模态框（画布 hover 工具栏在触屏上不可达，抽屉内提供常显入口） */
   onAddChild?: (nodeId: string) => void;
   /** 删除该分支（含确认） */
@@ -163,7 +163,7 @@ export default function NodeDetailDrawer({
             // 仅用累计正文落节点：ev.detail 可能是错误说明等非正文文案，
             // acc 为空时保持节点原值，不把兜底文案写进正文
             if (acc) {
-              onNodeUpdate(nodeId, { detail: acc });
+              onNodeUpdate(nodeId, { detail: acc }, ev.version);
             }
             setStreamingDetailText("");
             setGeneratingDetail(false);

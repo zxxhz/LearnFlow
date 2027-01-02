@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hmac
 import re
-import urllib.parse
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -50,7 +49,11 @@ from server.admin_db import (
 )
 from server.api_system import get_version_info, perform_system_update
 from server.config import settings
+from server.generation_runner import generation_scheduler
+from server.generation_store import task_event_bus
 from server.tenancy import delete_tenant_storage, get_tenant_storage_bytes
+from server.tenant_activity import tenant_activity
+from server.tenant_db import tenant_engine_pool
 from server.tunnel import tunnel_manager
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -498,12 +501,18 @@ async def admin_update_user(
     existing = admin_db.get_api_user_by_id(user_id)
     if not existing:
         raise HTTPException(status_code=404, detail="用户不存在")
+    if existing.get("deleting") and req.enabled is True:
+        raise HTTPException(status_code=409, detail="账号正在删除中，无法重新启用")
     name = req.name.strip() if req.name is not None else None
     if name is not None and not name:
         raise HTTPException(status_code=400, detail="用户名称不能为空")
     note = req.note.strip() if req.note is not None else None
+    if req.enabled is False:
+        # 先取消并等待该租户在途生成任务，再递增代次禁用账号，避免迟到写入
+        await generation_scheduler.cancel_user_tasks(user_id, reason="account disabled")
     user = admin_db.update_api_user(user_id, name=name, note=note, enabled=req.enabled)
     if req.enabled is False:
+        task_event_bus.close_user(user_id, reason="account disabled")
         await tunnel_manager.disconnect_user(user_id, reason="account disabled")
     _audit(
         request,
@@ -529,6 +538,8 @@ async def admin_rotate_user_key(
     existing = admin_db.get_api_user_by_id(user_id)
     if not existing:
         raise HTTPException(status_code=404, detail="用户不存在")
+    if existing.get("deleting"):
+        raise HTTPException(status_code=409, detail="账号正在删除中，无法轮换密钥")
     custom = (req.key or "").strip()
     if custom:
         full_key = _validate_custom_key(custom)
@@ -537,7 +548,10 @@ async def admin_rotate_user_key(
     key_hash = hash_api_key(full_key)
     if admin_db.key_hash_exists(key_hash):
         raise HTTPException(status_code=409, detail="该密钥已被使用")
+    # 轮换访问密钥会递增代次：先取消并排空在途生成任务
+    await generation_scheduler.cancel_user_tasks(user_id, reason="key rotated")
     user = admin_db.rotate_api_key(user_id, key_hash, make_key_prefix(full_key))
+    task_event_bus.close_user(user_id, reason="key rotated")
     await tunnel_manager.disconnect_user(user_id, reason="key rotated")
     _audit(request, "user.rotate_key", target=user_id, detail=existing["name"], admin_username=sess["admin_username"])
     return {
@@ -559,68 +573,35 @@ async def admin_delete_user(
         raise HTTPException(status_code=404, detail="用户不存在")
     if existing.get("enabled"):
         raise HTTPException(status_code=400, detail="请先禁用该用户后再永久删除")
+    # 先持久化 deleting/递增代次/撤销全部会话，再断开隧道与事件流
+    admin_db.mark_api_user_deleting(user_id)
+    task_event_bus.close_user(user_id, reason="account deleted")
     await tunnel_manager.disconnect_user(user_id, reason="account deleted")
-    delete_tenant_storage(user_id)
+    # 排空在途生成任务后再等待上传/导出/同步等请求退出，避免删除目录后迟到写入复活
+    await generation_scheduler.drain_user(user_id)
+    if not await tenant_activity.wait_idle(user_id, timeout=10.0):
+        raise HTTPException(
+            status_code=409,
+            detail="该账号仍有进行中的上传/导出/同步请求，已保留删除中状态，请稍后重试",
+        )
+    try:
+        await tenant_engine_pool.close_tenant(user_id)
+        delete_tenant_storage(user_id)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        # 清理失败保留 deleting 状态与账号记录，允许管理员稍后重试
+        raise HTTPException(
+            status_code=500,
+            detail=f"清理租户数据失败，已保留删除中状态，可重试：{exc}",
+        ) from exc
     admin_db.delete_api_user(user_id)
     _audit(request, "user.delete", target=user_id, detail=existing["name"], admin_username=sess["admin_username"])
     return {"ok": True, "message": "用户及其云端数据已永久删除"}
 
 
-# ---------------- 站点备案配置 ----------------
-class SiteSettingsRequest(BaseModel):
-    icp_number: Optional[str] = Field(default=None, max_length=120)
-    icp_url: Optional[str] = Field(default=None, max_length=500)
-    police_number: Optional[str] = Field(default=None, max_length=120)
-    police_url: Optional[str] = Field(default=None, max_length=500)
-    show_app_entry: Optional[bool] = None
-
-
-def _validate_optional_url(value: str, field_name: str) -> str:
-    cleaned = value.strip()
-    if not cleaned:
-        return ""
-    if any(ord(ch) < 32 for ch in cleaned):
-        raise HTTPException(status_code=400, detail=f"{field_name} 含非法字符")
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(status_code=400, detail=f"{field_name} 必须为合法的 http/https 链接")
-    if parsed.username or parsed.password:
-        raise HTTPException(status_code=400, detail=f"{field_name} 不允许包含认证信息")
-    return cleaned
-
-
-@router.get("/site-settings")
-async def admin_get_site_settings(sess: dict = Depends(require_admin)):
-    return {"ok": True, "settings": admin_db.get_site_settings()}
-
-
-@router.put("/site-settings")
-async def admin_update_site_settings(
-    req: SiteSettingsRequest,
-    request: Request,
-    sess: dict = Depends(require_admin),
-):
-    updates: dict[str, str] = {}
-    if req.icp_number is not None:
-        updates["icp_number"] = req.icp_number.strip()
-    if req.icp_url is not None:
-        updates["icp_url"] = _validate_optional_url(req.icp_url, "ICP 备案链接")
-    if req.police_number is not None:
-        updates["police_number"] = req.police_number.strip()
-    if req.police_url is not None:
-        updates["police_url"] = _validate_optional_url(req.police_url, "公安备案链接")
-    if req.show_app_entry is not None:
-        updates["show_app_entry"] = "1" if req.show_app_entry else "0"
-    settings_out = admin_db.set_site_settings(updates)
-    _audit(
-        request,
-        "site.settings.update",
-        target="site_settings",
-        detail=",".join(sorted(updates.keys())),
-        admin_username=sess["admin_username"],
-    )
-    return {"ok": True, "settings": settings_out, "message": "设置已保存并立即生效"}
-
+# 站点备案配置已迁移到 learnflow-web 启动环境变量（SITE_ICP_* / SITE_POLICE_* / SITE_SHOW_APP_ENTRY），
+# 管理后台不再提供保存后无效的在线编辑表单与接口。
 
 # ---------------- 管理员安全 ----------------
 class ChangePasswordRequest(BaseModel):
@@ -750,11 +731,11 @@ async def admin_list_audit_logs(
 
 # ---------------- 系统版本 / 更新（管理后台） ----------------
 @router.get("/system/version")
-async def admin_system_version(sess: dict = Depends(require_admin)):
-    return await get_version_info()
+async def admin_system_version(request: Request, sess: dict = Depends(require_admin)):
+    return await get_version_info(request)
 
 
 @router.post("/system/update")
 async def admin_trigger_update(request: Request, sess: dict = Depends(require_admin)):
-    _audit(request, "system.update.triggered", target="server", admin_username=sess["admin_username"])
+    _audit(request, "system.update.disabled", target="server", admin_username=sess["admin_username"])
     return await perform_system_update()

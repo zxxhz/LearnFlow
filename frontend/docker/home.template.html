@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex,nofollow">
+    <link rel="icon" type="image/png" href="/app/icons/icon-192.png">
+    <title>LearnFlow · 学习 Agent</title>
+    <style>
+        :root { color-scheme: light; }
+        * { box-sizing: border-box; }
+        html, body { margin: 0; padding: 0; }
+        ::selection { background: rgba(79, 70, 229, 0.14); color: #1e1b4b; }
+        body {
+            min-height: 100vh;
+            min-height: 100dvh;
+            position: relative;
+            display: grid;
+            place-items: center;
+            padding: 32px 16px 84px;
+            overflow: hidden;
+            background: radial-gradient(ellipse 68% 58% at 50% 48%, #f4f7ff 0%, #fafcff 50%, #ffffff 100%);
+            color: #0f172a;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+        body::before {
+            content: "";
+            position: fixed;
+            inset: 0;
+            background-image: radial-gradient(rgba(15, 23, 42, 0.036) 1px, transparent 1px);
+            background-size: 24px 24px;
+            mask-image: radial-gradient(ellipse 62% 58% at 50% 48%, #000 0%, transparent 74%);
+            -webkit-mask-image: radial-gradient(ellipse 62% 58% at 50% 48%, #000 0%, transparent 74%);
+            pointer-events: none;
+            z-index: 0;
+        }
+        .home-wrap {
+            position: relative;
+            z-index: 1;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 24px;
+            width: min(560px, 92vw);
+            text-align: center;
+        }
+        .lf-card {
+            margin: 0;
+            width: 100%;
+            padding: clamp(28px, 8vw, 52px) 24px;
+            border-radius: clamp(16px, 5vw, 30px);
+            border: 1px solid rgba(203, 213, 225, 0.65);
+            background: rgba(255, 255, 255, 0.86);
+            box-shadow:
+                0 12px 28px rgba(15, 23, 42, 0.07),
+                0 28px 56px rgba(59, 91, 219, 0.10),
+                0 46px 88px rgba(79, 70, 229, 0.08);
+            backdrop-filter: blur(10px);
+        }
+        .lf-title {
+            display: block;
+            margin: 0;
+            padding-inline: 0.06em;
+            font-size: clamp(38px, 10vw, 64px);
+            line-height: 1.08;
+            letter-spacing: -0.04em;
+            background: linear-gradient(108deg, #2563eb 4%, #4f46e5 52%, #6366f1 98%);
+            background-clip: text;
+            -webkit-background-clip: text;
+            color: transparent;
+            -webkit-text-fill-color: transparent;
+        }
+        .lf-desc {
+            margin: 16px 0 0;
+            color: #475569;
+            font-size: clamp(13px, 2.8vw, 15px);
+            line-height: 1.75;
+        }
+        .app-entry {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 9px 20px;
+            border-radius: 999px;
+            border: 1px solid rgba(203, 213, 225, 0.9);
+            background: rgba(255, 255, 255, 0.88);
+            color: #334155;
+            font-size: 14px;
+            font-weight: 600;
+            text-decoration: none;
+            transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+        }
+        .app-entry:hover { color: #4f46e5; border-color: #c7d2fe; background: #eef2ff; }
+        .app-entry:focus-visible { outline: 2px solid #4f46e5; outline-offset: 2px; }
+        .filing {
+            position: fixed;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            width: 100%;
+            padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+            text-align: center;
+            color: #64748b;
+            font-size: 12px;
+            line-height: 1.8;
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+            z-index: 3;
+        }
+        .filing a { color: #475569; text-decoration: none; margin: 0 4px; display: inline-block; border-radius: 4px; text-underline-offset: 3px; transition: color 0.15s ease; }
+        .filing a:hover { color: #4f46e5; text-decoration: underline; }
+        .filing a:focus-visible { outline: 2px solid #4f46e5; outline-offset: 2px; }
+        .filing .sep { margin: 0 8px; color: #cbd5e1; }
+        @media (forced-colors: active) {
+            .lf-card { border-color: CanvasText; background: Canvas; }
+            .lf-title { color: CanvasText; -webkit-text-fill-color: CanvasText; }
+        }
+        @media (max-width: 420px) { body { padding-bottom: 88px; } }
+    </style>
+</head>
+<body>
+<div class="home-wrap">
+    <main class="lf-card">
+        <h1 class="lf-title">LearnFlow</h1>
+        <p class="lf-desc">个人学习平台与伴学 Agent。导入讲义、整理课程、练习巩固，在浏览器中继续你的云端学习。</p>
+    </main>
+@@LF_APP_ENTRY@@
+</div>
+@@LF_FILING@@
+</body>
+</html>

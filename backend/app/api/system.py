@@ -1,15 +1,53 @@
 """系统 API：备份/恢复 + 局域网访问信息（平板场景）。"""
 import os
 import sys
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from learnflow_core.identity import is_loopback_client
 
 from app.core.config import settings
 from app.core.db import get_db
 from app.services import system as system_service
+from app.services.desktop_auth import (
+    DESKTOP_ADMIN_COOKIE,
+    DESKTOP_ADMIN_HEADER,
+    issue_desktop_session,
+    verify_desktop_admin_token,
+)
 
 router = APIRouter(prefix="/system", tags=["system"])
+
+
+@router.api_route("/probe", methods=["GET", "HEAD"])
+async def probe(request: Request):
+    """桌面壳探测本端口是否为本应用后端：仅回环来源，仅返回最小标识。"""
+    client_host = request.client.host if request.client else ""
+    if not is_loopback_client(client_host):
+        raise HTTPException(status_code=403, detail="仅允许本机访问")
+    return {"app": "learnflow", "ready": True, "port": settings.port}
+
+
+@router.post("/desktop-auth")
+async def desktop_auth(request: Request):
+    """用本机环境令牌换取桌面管理会话 Cookie（仅回环 + 有效 Header）。"""
+    client_host = request.client.host if request.client else ""
+    loopback = is_loopback_client(client_host)
+    header_token = request.headers.get(DESKTOP_ADMIN_HEADER, "")
+    if not loopback or not verify_desktop_admin_token(header_token):
+        raise HTTPException(status_code=403, detail="桌面管理授权校验失败")
+    session_token = issue_desktop_session()
+    response = JSONResponse(content={"ok": True, "access_scope": "local_admin"})
+    response.set_cookie(
+        key=DESKTOP_ADMIN_COOKIE,
+        value=session_token,
+        httponly=True,
+        samesite="strict",
+        path="/",
+    )
+    return response
 
 
 class AccessInfoOut(BaseModel):

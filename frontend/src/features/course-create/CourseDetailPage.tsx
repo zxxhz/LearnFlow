@@ -2,14 +2,16 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import { subscribeSSE } from "../../lib/sse";
 import type { ChapterProgress, ProgressSSEEvent } from "../../lib/types";
-import { Badge, Button, ConfirmDialog, DropdownMenu, EmptyState, ErrorText, Input, Modal, Spinner } from "../../components/ui";
+import { Badge, Button, ConfirmDialog, DropdownMenu, EmptyState, ErrorText, Input, Modal, Spinner, Textarea } from "../../components/ui";
 import LlmSetupBanner from "../../components/LlmSetupBanner";
 import OutlineEditor from "./OutlineEditor";
 import CourseAskPanel from "./CourseAskPanel";
 import { showToast } from "../../lib/toast";
+import { useIsCloud } from "../../platform/CapabilitiesContext";
+import { RequestKeyKeeper } from "../../lib/requestKey";
 
 const DOC_STATUS: Record<string, { label: string; color: "gray" | "green" | "blue" | "red" | "amber" }> = {
   pending: { label: "待生成", color: "gray" },
@@ -138,6 +140,7 @@ export default function CourseDetailPage() {
   const { courseId } = useParams<{ courseId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const isCloud = useIsCloud();
   const { data: course, isLoading, error } = useQuery({
     queryKey: ["course", courseId],
     queryFn: () => api.courses.get(courseId!),
@@ -152,11 +155,61 @@ export default function CourseDetailPage() {
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [mindmapOpen, setMindmapOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addTitle, setAddTitle] = useState("");
+  const [addMarkdown, setAddMarkdown] = useState("");
+  const [addErr, setAddErr] = useState("");
+  const addKeyKeeper = useRef(new RequestKeyKeeper());
+  const retryKeyKeeper = useRef(new RequestKeyKeeper());
+  const taskRetryKeyKeeper = useRef(new RequestKeyKeeper());
+  const [confirmRetryOpen, setConfirmRetryOpen] = useState(false);
+  const [retryDocId, setRetryDocId] = useState<string | null>(null);
+  const [confirmTaskRetryOpen, setConfirmTaskRetryOpen] = useState(false);
+  const [retryingTask, setRetryingTask] = useState(false);
+  const { data: taskInfo } = useQuery({
+    queryKey: ["course-task", courseId],
+    queryFn: () => api.courses.task(courseId!),
+    enabled: !!courseId && isCloud,
+    refetchInterval: (query) => {
+      const st = query.state.data?.task?.status;
+      return course?.status === "generating" || st === "pending" || st === "running"
+        ? 3000
+        : false;
+    },
+  });
   const { data: linkedBankCourses } = useQuery({
     queryKey: ["bank-courses", "linked", courseId],
     queryFn: () => api.banks.listCourses(courseId!),
     enabled: !!courseId,
   });
+
+  const addChapter = useMutation({
+    mutationFn: () => {
+      const payload = { title: addTitle.trim(), markdown: addMarkdown };
+      const key = addKeyKeeper.current.keyFor({ courseId, payload });
+      return api.courses.addDocument(courseId!, payload, key);
+    },
+    onSuccess: () => {
+      setAddOpen(false);
+      setAddTitle("");
+      setAddMarkdown("");
+      setAddErr("");
+      addKeyKeeper.current.reset();
+      queryClient.invalidateQueries({ queryKey: ["course", courseId] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      showToast("✅ 章节已添加");
+    },
+    onError: (e) => setAddErr((e as Error).message),
+  });
+
+  const openAddChapter = () => {
+    const nextIndex = (course?.documents?.length ?? 0) + 1;
+    addKeyKeeper.current.reset();
+    setAddTitle(`第 ${nextIndex} 章`);
+    setAddMarkdown("");
+    setAddErr("");
+    setAddOpen(true);
+  };
 
   const rename = useMutation({
     mutationFn: (title: string) => api.courses.rename(courseId!, title),
@@ -177,58 +230,93 @@ export default function CourseDetailPage() {
     };
   }, []);
 
-  // 生成中订阅进度 SSE（snapshot + 实时事件）
+  // 生成中订阅进度 SSE（先快照后只消费更高序号）；断线/流结束自动重连并回查快照
   useEffect(() => {
     if (!course || course.status !== "generating" || !courseId) {
       setLiveDocs(null);
       return;
     }
-    const ac = new AbortController();
-    abortRef.current = ac;
+    let disposed = false;
+    let terminal = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let currentAc: AbortController | null = null;
     setLiveDocs(course.documents.length ? course.documents : null);
-    subscribeSSE(`/courses/${courseId}/progress`, (ev: ProgressSSEEvent) => {
-      if (ev.type === "snapshot" && ev.documents) {
-        setLiveDocs(
-          ev.documents.map((d) => ({
-            document_id: d.document_id,
-            chapter_index: d.chapter_index,
-            title: d.title,
-            status: d.status as ChapterProgress["status"],
-            version: d.version,
-            error: null,
-            source: (d.source ?? "generated") as ChapterProgress["source"],
-          }))
-        );
-      } else if (ev.type === "chapter_start" || ev.type === "chapter_done" || ev.type === "chapter_failed") {
-        setLiveDocs((prev) =>
-          (prev ?? []).map((d) =>
-            d.chapter_index === ev.index
-              ? {
-                  ...d,
-                  status:
-                    ev.type === "chapter_start"
-                      ? "generating"
-                      : ev.type === "chapter_done"
-                        ? "done"
-                        : "failed",
-                  error: ev.type === "chapter_failed" ? ev.error ?? "生成失败" : null,
-                }
-              : d
-          )
-        );
-      } else if (ev.type === "course_done") {
-        setDoneBanner(true);
-        queryClient.invalidateQueries({ queryKey: ["course", courseId] });
-        queryClient.invalidateQueries({ queryKey: ["courses"] });
-      }
-    }, ac.signal).catch(() => {
-      // 断流兜底：课程仍在生成中时强制刷新一次查询，进度不再停在旧状态
-      //（主动 abort 的不算断流，避免卸载/状态切换时的多余请求）
-      if (!ac.signal.aborted && courseId) {
-        queryClient.invalidateQueries({ queryKey: ["course", courseId] });
-      }
-    });
-    return () => ac.abort();
+    const refresh = () => {
+      queryClient.invalidateQueries({ queryKey: ["course", courseId] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-task", courseId] });
+    };
+    const connect = () => {
+      if (disposed || terminal || !courseId) return;
+      const ac = new AbortController();
+      currentAc = ac;
+      abortRef.current = ac;
+      subscribeSSE<ProgressSSEEvent>(
+        `/courses/${courseId}/progress`,
+        (ev) => {
+          if (disposed || terminal) return;
+          if (ev.type === "snapshot" && ev.documents) {
+            setLiveDocs(
+              ev.documents.map((d) => ({
+                document_id: d.document_id,
+                chapter_index: d.chapter_index,
+                title: d.title,
+                status: d.status as ChapterProgress["status"],
+                version: d.version,
+                error: d.error ?? null,
+                source: (d.source ?? "generated") as ChapterProgress["source"],
+              }))
+            );
+          } else if (ev.type === "chapter_start" || ev.type === "chapter_done" || ev.type === "chapter_failed") {
+            setLiveDocs((prev) =>
+              (prev ?? []).map((d) =>
+                d.chapter_index === ev.index
+                  ? {
+                      ...d,
+                      status:
+                        ev.type === "chapter_start"
+                          ? "generating"
+                          : ev.type === "chapter_done"
+                            ? "done"
+                            : "failed",
+                      error: ev.type === "chapter_failed" ? ev.error ?? "生成失败" : null,
+                    }
+                  : d
+              )
+            );
+          } else if (ev.type === "task_interrupted" || ev.type === "task_cancelled") {
+            terminal = true;
+            setDoneBanner(false);
+            refresh();
+            ac.abort();
+          } else if (ev.type === "task_resumed") {
+            refresh();
+          } else if (ev.type === "course_done") {
+            terminal = true;
+            if (!ev.status || ev.status === "ready") setDoneBanner(true);
+            refresh();
+            ac.abort();
+          }
+        },
+        ac.signal
+      )
+        .then(() => {
+          if (disposed || terminal || ac.signal.aborted) return;
+          retryTimer = setTimeout(connect, 1200);
+        })
+        .catch(() => {
+          if (disposed || ac.signal.aborted) return;
+          refresh();
+          retryTimer = setTimeout(connect, 1500);
+        });
+    };
+    connect();
+    return () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      currentAc?.abort();
+      if (abortRef.current === currentAc) abortRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [course?.id, course?.status, courseId]);
 
@@ -247,11 +335,15 @@ export default function CourseDetailPage() {
   const doneCount = docs.filter((d) => d.status === "done").length;
   const firstDone = docs.find((d) => d.status === "done");
 
-  const retry = async (documentId: string) => {
+  const retry = async (documentId: string, confirmRetry = false) => {
     try {
-      await api.documents.regenerate(documentId);
-      // 单章重生成不把课程状态翻回 generating，须自行订阅进度流：
-      // 否则章节永远停在"待生成"（后端其实早已生成完成）
+      const key = retryKeyKeeper.current.keyFor({ documentId, confirmRetry });
+      await api.documents.regenerate(documentId, undefined, undefined, {
+        ...(confirmRetry ? { confirm_retry: true } : {}),
+        requestKey: key,
+      });
+      retryKeyKeeper.current.reset();
+      // 乐观更新章节状态；云端的课程状态会随任务翻回 generating，由主 SSE 效果接管快照/重连
       setLiveDocs(
         (prev) =>
           prev ??
@@ -268,6 +360,12 @@ export default function CourseDetailPage() {
       setLiveDocs((prev) =>
         (prev ?? []).map((d) => (d.document_id === documentId ? { ...d, status: "generating", error: null } : d))
       );
+      setDoneBanner(false);
+      queryClient.invalidateQueries({ queryKey: ["course", courseId] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-task", courseId] });
+      if (isCloud) return;
+      // 桌面单章重生成不把课程状态翻回 generating，须自行订阅进度流
       abortRef.current?.abort();
       const ac = new AbortController();
       abortRef.current = ac;
@@ -297,6 +395,11 @@ export default function CourseDetailPage() {
               queryClient.invalidateQueries({ queryKey: ["course", courseId] });
               queryClient.invalidateQueries({ queryKey: ["courses"] });
             }
+          } else if (ev.type === "task_interrupted" || ev.type === "task_cancelled") {
+            ac.abort();
+            setDoneBanner(false);
+            queryClient.invalidateQueries({ queryKey: ["course", courseId] });
+            queryClient.invalidateQueries({ queryKey: ["course-task", courseId] });
           } else if (ev.type === "course_done") {
             ac.abort();
             setDoneBanner(true);
@@ -312,9 +415,45 @@ export default function CourseDetailPage() {
         }
       });
     } catch (e) {
+      if (
+        isCloud &&
+        e instanceof ApiError &&
+        e.status === 409 &&
+        (e.data as { code?: string } | undefined)?.code === "CONFIRM_RETRY_REQUIRED"
+      ) {
+        setRetryDocId(documentId);
+        setConfirmRetryOpen(true);
+        return;
+      }
       showToast(`❌ ${(e as Error).message}`);
     }
   };
+
+  const confirmRetryInterruptedTask = async () => {
+    if (!courseId || retryingTask) return;
+    setRetryingTask(true);
+    try {
+      const payload = { confirm_retry: true };
+      const key = taskRetryKeyKeeper.current.keyFor({ courseId, ...payload });
+      await api.courses.generate(courseId, payload, key);
+      taskRetryKeyKeeper.current.reset();
+      setDoneBanner(false);
+      queryClient.invalidateQueries({ queryKey: ["course", courseId] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-task", courseId] });
+    } catch (e) {
+      showToast(`❌ ${(e as Error).message}`);
+    } finally {
+      setRetryingTask(false);
+      setConfirmTaskRetryOpen(false);
+    }
+  };
+
+  const activeTask = taskInfo?.task ?? null;
+  const interruptedTask =
+    isCloud &&
+    (activeTask?.status === "interrupted" ||
+      (taskInfo?.steps ?? []).some((s) => s.status === "interrupted"));
 
   return (
     <div className="mx-auto max-w-5xl p-8">
@@ -421,7 +560,32 @@ export default function CourseDetailPage() {
         </div>
       )}
 
-      {doneBanner && course.status !== "generating" && (
+      {interruptedTask && course.status !== "generating" && (
+        <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+          <div className="font-medium">
+            ⚠️ 上次生成被中断，模型调用结果未知，可能已产生额外费用。
+          </div>
+          <div className="mt-1 text-xs">
+            {activeTask?.error || "请确认后再重试中断或失败章节；未确认前不会自动重新调用模型。"}
+          </div>
+          <Button
+            variant="secondary"
+            className="mt-2 text-xs"
+            disabled={retryingTask}
+            onClick={() => setConfirmTaskRetryOpen(true)}
+          >
+            {retryingTask ? "提交中…" : "确认重试中断任务"}
+          </Button>
+        </div>
+      )}
+
+      {isCloud && course.status !== "generating" && docs.some(d => d.status === "failed") && (
+        <div role="status" className="mb-4 text-sm text-amber-700 dark:text-amber-300">
+          {doneCount ? `已生成 ${doneCount} 章，另有 ${docs.filter(d => d.status === "failed").length} 章失败。` : "章节生成失败。"}
+          请查看失败原因，再选择要重试的章节。
+        </div>
+      )}
+      {doneBanner && doneCount === docs.length && doneCount > 0 && course.status !== "generating" && (
         <div className="mt-4 rounded-lg bg-green-50 dark:bg-green-900/30 px-4 py-3 text-sm text-green-700 dark:text-green-400">
           生成完成，可以开始学习了。
           {firstDone && (
@@ -450,6 +614,11 @@ export default function CourseDetailPage() {
                   </Badge>
                 )}
               </span>
+              {course.status !== "generating" && (
+                <Button variant="secondary" className="text-xs" onClick={openAddChapter}>
+                  ＋ 新增章节
+                </Button>
+              )}
             </div>
           </div>
           {docs.length > 0 && (
@@ -483,7 +652,17 @@ export default function CourseDetailPage() {
                       <Button onClick={() => navigate(`/read/${d.document_id}`)}>阅读</Button>
                     )}
                     {d.status === "failed" && (
-                      <Button variant="secondary" onClick={() => retry(d.document_id)}>
+                      <Button
+                        variant="secondary"
+                        onClick={() => {
+                          if (isCloud) {
+                            setRetryDocId(d.document_id);
+                            setConfirmRetryOpen(true);
+                          } else {
+                            void retry(d.document_id, false);
+                          }
+                        }}
+                      >
                         重试本章
                       </Button>
                     )}
@@ -499,6 +678,32 @@ export default function CourseDetailPage() {
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={confirmRetryOpen}
+        title="确认重试本章？"
+        message="重试会重新调用云端模型，可能产生额外费用；若上次调用被中断，结果未知。确认后才会发起重试。"
+        confirmText="确认重试"
+        onCancel={() => {
+          setConfirmRetryOpen(false);
+          setRetryDocId(null);
+        }}
+        onConfirm={() => {
+          const id = retryDocId;
+          setConfirmRetryOpen(false);
+          setRetryDocId(null);
+          if (id) void retry(id, true);
+        }}
+      />
+      <ConfirmDialog
+        open={confirmTaskRetryOpen}
+        title="确认重试中断的生成任务？"
+        message="上次模型调用被中断，结果未知，重试可能再次调用模型并产生额外费用。只有确认后才会重试中断与失败章节，未确认前不会自动重试。"
+        confirmText={retryingTask ? "提交中…" : "确认重试"}
+        onCancel={() => setConfirmTaskRetryOpen(false)}
+        onConfirm={() => {
+          void confirmRetryInterruptedTask();
+        }}
+      />
       <ConfirmDialog
         open={confirmDel}
         title="删除课程"
@@ -524,6 +729,51 @@ export default function CourseDetailPage() {
         doneCount={doneCount}
         onClose={() => setMindmapOpen(false)}
       />
+      <Modal
+        open={addOpen}
+        onClose={() => {
+          if (!addChapter.isPending) setAddOpen(false);
+        }}
+        title="新增章节"
+        width="max-w-2xl"
+      >
+        <div className="space-y-3">
+          <div>
+            <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">章节标题</label>
+            <Input
+              value={addTitle}
+              onChange={(e) => setAddTitle(e.target.value)}
+              placeholder="如：第三章 进阶"
+              autoFocus
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">Markdown 正文</label>
+            <Textarea
+              rows={12}
+              className="font-mono text-xs"
+              value={addMarkdown}
+              onChange={(e) => setAddMarkdown(e.target.value)}
+              placeholder={`# ${addTitle.trim() || "章节标题"}\n\n在这里编写本章正文…`}
+            />
+          </div>
+          {addErr && <ErrorText>{addErr}</ErrorText>}
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="secondary" disabled={addChapter.isPending} onClick={() => setAddOpen(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={!addTitle.trim() || addChapter.isPending}
+              onClick={() => {
+                setAddErr("");
+                addChapter.mutate();
+              }}
+            >
+              {addChapter.isPending ? "保存中…" : "保存章节"}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

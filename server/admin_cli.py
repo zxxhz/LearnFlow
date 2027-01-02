@@ -18,6 +18,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Optional
 
 from server.admin_auth import (
     admin_login_guard,
@@ -31,11 +32,7 @@ from server.admin_db import (
     make_key_prefix,
 )
 from server.config import settings
-from server.tenancy import (
-    get_tenant_db_path,
-    get_tenants_root,
-    reset_tenant_cache,
-)
+from server.tenancy import get_tenants_root
 
 
 def _read_password(prompt: str = "新密码: ", confirm: bool = True) -> str:
@@ -229,82 +226,96 @@ def _restore_moved(moved: list[tuple[Path, Path]]) -> None:
 
 
 def cmd_import_legacy(args: argparse.Namespace) -> int:
-    admin_db.init_db_sync()
-    if not admin_db.get_api_user_by_id(args.user_id):
-        raise SystemExit("用户不存在，请先创建用户")
-    legacy = (settings.data_dir / "relay.db").resolve()
-    if not legacy.exists():
-        raise SystemExit(f"未找到旧版数据库: {legacy}")
-    target = get_tenant_db_path(args.user_id)
-    if target.exists() and not args.force:
-        raise SystemExit(f"目标租户库已存在: {target}（如需覆盖请加 --force）")
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    # 目标库写入前先释放租户库缓存与句柄（issue 24：Windows 下旧句柄会阻止替换/删除）
-    reset_tenant_cache()
-    tmp_target = target.with_name(target.name + ".import_tmp")
-    backup = target.with_name(target.name + ".import_bak")
-    tmp_all = [tmp_target, *_sidecars(tmp_target)]
-    bak_all = [backup, *_sidecars(backup)]
-    target_all = [target, *_sidecars(target)]
-
-    # 上一次异常中断遗留：若备份在而正式目标缺失，先恢复备份再继续
-    if backup.exists() and not target.exists():
-        try:
-            _move_with_sidecars(backup, target)
-        except OSError:
-            pass
-    # 清理过期临时文件（不动 recovery 后仍存在的备份）
-    _unlink_quiet(tmp_all)
-    if backup.exists() and target.exists():
-        _unlink_quiet(bak_all)
-
-    # 1. 生成一致快照到临时文件并校验完整性（源库不受影响）
-    try:
-        _sqlite_snapshot_verified(legacy, tmp_target)
-    except SystemExit:
-        _unlink_quiet(tmp_all)
-        raise
-    except Exception as exc:
-        _unlink_quiet(tmp_all)
-        raise SystemExit(f"旧版数据库迁移失败（原目标未改动）: {exc}") from exc
-
-    # 2. 覆盖已有目标：先把原目标（含其 -wal/-shm 残留，即使主库缺失）整体移开，
-    #    成功替换后才删除旧份；任一步失败则还原原目标，避免「覆盖前先删旧 WAL/SHM」造成半更新。
-    moved_old: list[tuple[Path, Path]] = []
-    moved_new: list[tuple[Path, Path]] = []
-    try:
-        if target.exists():
-            moved_old = _move_with_sidecars(target, backup)
-        else:
-            # 仅有旧配套文件（主库缺失）：也移开，防止污染新库
-            for s, d in zip(_sidecars(target), _sidecars(backup)):
-                if s.exists():
-                    s.replace(d)
-                    moved_old.append((s, d))
-        moved_new = _move_with_sidecars(tmp_target, target)
-    except Exception as exc:
-        # 回滚：先撤回新文件（如已部分移入），再把旧目标/旧 WAL/SHM 还原
-        if moved_new:
-            _restore_moved(moved_new)
-        if moved_old:
-            _restore_moved(moved_old)
-        _unlink_quiet(tmp_all)
-        raise SystemExit(f"旧版数据库迁移失败（原目标已恢复）: {exc}") from exc
-
-    # 3. 成功切换后删除移开的旧目标与其配套文件、清理临时残留
-    _unlink_quiet(bak_all)
-    _unlink_quiet(tmp_all)
-    reset_tenant_cache()
-    print(f"已将旧版数据库快照迁移到用户 {args.user_id} 的租户目录: {target}")
-    print("使用该用户的新访问 key 即可读到旧数据；原 data/relay.db 保持不动。")
-    return 0
+    raise SystemExit(
+        "旧版 relay.db 已废弃，现役服务端使用每账号独立 learnflow.db，"
+        "不再支持 import-legacy 迁移。"
+    )
 
 
 def cmd_setup_token(args: argparse.Namespace) -> int:
     """打印一次性初始化码（内存生成或读取 ADMIN_SETUP_TOKEN，不写入磁盘）。"""
     token = ensure_setup_token()
     print(f"一次性初始化码: {token}")
+    return 0
+
+
+def _configure_data_dir(raw: Optional[str]) -> Optional[Path]:
+    if not raw:
+        return None
+    path = Path(raw).resolve()
+    settings.data_dir = path
+    admin_db.db_path = path / "admin.db"
+    admin_db.reload_cache()
+    return path
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    """备份管理库、各租户 learnflow.db 一致快照与受管文件。"""
+    from server.backup import BackupError, create_backup
+
+    data_dir = _configure_data_dir(getattr(args, "data_dir", None)) or settings.data_dir
+    try:
+        manifest = create_backup(args.out, data_dir=data_dir)
+    except BackupError as exc:
+        raise SystemExit(f"备份失败：{exc}") from exc
+    print(f"备份已生成: {Path(args.out).resolve()}")
+    print(
+        f"管理库用户 {len(manifest.get('users') or [])} 个，"
+        f"租户库 {len(manifest.get('tenants') or {})} 个"
+    )
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """离线恢复到全新隔离目录并验证；重放删除清单，保留禁用状态。"""
+    from server.backup import BackupError, restore_backup
+
+    live_dir = _configure_data_dir(getattr(args, "data_dir", None)) or settings.data_dir
+    try:
+        report = restore_backup(
+            args.backup,
+            args.target,
+            live_data_dir=live_dir,
+            extra_deletion_manifest_files=list(args.deletion_manifest or []),
+        )
+    except BackupError as exc:
+        raise SystemExit(f"恢复失败：{exc}") from exc
+    print(f"恢复完成并校验通过: {report['restored_to']}")
+    print(
+        f"恢复用户 {len(report['users'])} 个，租户库 {len(report['tenants'])} 个，"
+        f"重放删除清单 {report['deletion_manifest_entries']} 条，"
+        f"移除已注销用户 {len(report['deleted_users_removed'])} 个"
+    )
+    for uid, stats in report["tenants"].items():
+        print(
+            f"  - {uid}: 正文版本 {stats['body_versions_checked']}，"
+            f"受管文件 {stats['managed_files']}，设置 {stats['settings_count']}，"
+            f"用量尝试 {stats['usage_attempts']}"
+        )
+    return 0
+
+
+def cmd_list_upgrade_failures(args: argparse.Namespace) -> int:
+    _configure_data_dir(getattr(args, "data_dir", None))
+    admin_db.init_db_sync()
+    failures = admin_db.list_tenant_upgrade_failures()
+    if not failures:
+        print("没有租户升级失败记录")
+        return 0
+    for item in failures:
+        print(
+            f"{item['user_id']} failed_at={item['failed_at']} "
+            f"{item['from_version']}->{item['target_version']} backup={item['backup_path']}"
+        )
+        print(f"  {item['error']}")
+    return 0
+
+
+def cmd_clear_upgrade_failure(args: argparse.Namespace) -> int:
+    _configure_data_dir(getattr(args, "data_dir", None))
+    admin_db.init_db_sync()
+    admin_db.clear_tenant_upgrade_failure(args.user_id)
+    print(f"已清除租户升级失败隔离标记: {args.user_id}")
     return 0
 
 
@@ -344,13 +355,41 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("setup-token", help="打印首次初始化码（内存生成或读取 ADMIN_SETUP_TOKEN，不落盘）")
     p.set_defaults(func=cmd_setup_token)
 
+    p = sub.add_parser("backup", help="备份管理库、各租户 learnflow.db 一致快照与受管文件")
+    p.add_argument("--out", required=True, help="新的备份目录（必须不存在，不会覆盖已有备份）")
+    p.add_argument("--data-dir", default="", help="源数据目录（默认 DATA_DIR/settings.data_dir）")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("restore", help="离线恢复到全新隔离目录并校验（不覆盖线上数据）")
+    p.add_argument("--backup", required=True, help="备份目录")
+    p.add_argument("--target", required=True, help="全新的隔离目标目录（不得位于当前数据目录内）")
+    p.add_argument("--data-dir", default="", help="当前数据目录，用于重放备份之后的删除清单")
+    p.add_argument(
+        "--deletion-manifest",
+        action="append",
+        default=[],
+        help="额外删除清单文件或包含 deletion_manifest.json 的目录（可重复）",
+    )
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser("list-upgrade-failures", help="列出被升级失败隔离的租户")
+    p.add_argument("--data-dir", default="")
+    p.set_defaults(func=cmd_list_upgrade_failures)
+
+    p = sub.add_parser("clear-upgrade-failure", help="清除指定租户的升级失败隔离标记")
+    p.add_argument("--user-id", required=True)
+    p.add_argument("--data-dir", default="")
+    p.set_defaults(func=cmd_clear_upgrade_failure)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    admin_db.init_db_sync()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd not in ("backup", "restore"):
+        _configure_data_dir(getattr(args, "data_dir", None))
+        admin_db.init_db_sync()
     return int(args.func(args) or 0)
 
 

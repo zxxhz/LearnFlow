@@ -3,10 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import type { ImportAnalysis, ImportChapter } from "../../lib/types";
 import { Badge, Button, Input, Spinner, Textarea } from "../../components/ui";
 import LlmSetupBanner from "../../components/LlmSetupBanner";
+import { useIsCloud } from "../../platform/CapabilitiesContext";
+import { RequestKeyKeeper } from "../../lib/requestKey";
 
 interface EditableChapter extends ImportChapter {
   include: boolean;
@@ -20,6 +22,7 @@ const MAX_PDF_MB = 5;
 export default function ImportPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const isCloud = useIsCloud();
 
   // ===== 共用：分析/确认状态（文件/拍照/PDF 三条路径汇合到这里） =====
   const [tab, setTab] = useState<"file" | "photo" | "pdf">("file");
@@ -30,6 +33,7 @@ export default function ImportPage() {
   const [analyzeErr, setAnalyzeErr] = useState("");
   // 请求序号：快速换选文件时丢弃过期分析响应，防止 A 文件的行号配上 B 文件内容
   const analyzeReqRef = useRef(0);
+  const confirmKeyKeeper = useRef(new RequestKeyKeeper());
 
   const analyze = useMutation({
     mutationFn: async ({ fs, reqId }: { fs: File[]; reqId: number }) => {
@@ -38,6 +42,7 @@ export default function ImportPage() {
     },
     onSuccess: ({ res, reqId }) => {
       if (reqId !== analyzeReqRef.current) return; // 已换选其他文件，丢弃过期结果
+      confirmKeyKeeper.current.reset();
       setAnalysis(res);
       setTitle(res.title);
       setChapters(res.chapters.map((c) => ({ ...c, include: true })));
@@ -50,6 +55,8 @@ export default function ImportPage() {
 
   const confirm = useMutation({
     mutationFn: () => {
+      const importId = analysis?.import_id;
+      if (!importId) throw new Error("导入预览已失效，请重新选择文件");
       const spec = {
         title: title.trim(),
         chapters: chapters
@@ -61,7 +68,9 @@ export default function ImportPage() {
             end_line,
           })),
       };
-      return api.courses.importConfirm(files!, spec);
+      // 确认只提交 import_id + spec（无二次上传）；同一确认参数重试复用同一请求键
+      const requestKey = confirmKeyKeeper.current.keyFor({ import_id: importId, spec });
+      return api.courses.importConfirm(importId, spec, requestKey);
     },
     onSuccess: (course) => {
       queryClient.invalidateQueries({ queryKey: ["courses"] });
@@ -80,10 +89,12 @@ export default function ImportPage() {
 
   const resetAll = () => {
     analyzeReqRef.current++;
+    confirmKeyKeeper.current.reset();
     setFiles(null);
     setAnalysis(null);
     setChapters([]);
     setAnalyzeErr("");
+    confirm.reset();
     revokeAllPreviews();
     setPhotos([]);
     setPreviews([]);
@@ -247,7 +258,7 @@ export default function ImportPage() {
       </Link>
       <h1 className="mt-4 text-2xl font-bold text-gray-900 dark:text-gray-100">导入课程</h1>
 
-      {/* 方式切换 */}
+      {/* 方式切换：Markdown / PDF / 拍照三条路径共用切章确认与入库链路 */}
       {!analysis && (
         <div className="mt-4 flex border-b border-gray-200 dark:border-gray-700">
           <button
@@ -290,7 +301,9 @@ export default function ImportPage() {
       {tab === "file" && !analysis && (
         <>
           <p className="mt-3 text-sm text-gray-500 dark:text-gray-400">
-            选择你自己的 .md 文件，系统按标题结构自动识别章节；原文保留、不做改写，并提取知识点。
+            {isCloud
+              ? "选择 .md 文件，系统按标题结构自动识别章节；预览只保存临时副本，确认后写入云端学习库并保留原文，不依赖模型。"
+              : "选择你自己的 .md 文件，系统按标题结构自动识别章节；原文保留、不做改写。"}
           </p>
           <div
             className="mt-6 cursor-pointer rounded-xl border-2 border-dashed border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 p-8 text-center transition hover:border-brand-500"
@@ -468,7 +481,7 @@ export default function ImportPage() {
             className="mb-3"
           />
           <p className="text-sm text-gray-500 dark:text-gray-400">
-            拍摄书上的内容或例题（手机点「拍照」直接拉起相机），AI 转写为结构化教材并解释扩充——例题自动补全解题过程，建课后即可针对章节出练习题。
+            拍摄书上的内容或例题（手机点「拍照」直接拉起相机），AI 转写为结构化教材并解释扩充——例题自动补全解题过程，建课后可立即阅读、批注与使用 AI 助教。
           </p>
 
           {/* 拍照 / 相册入口：capture 属性在局域网 HTTP 下也能拉起手机相机（getUserMedia 需 HTTPS 不可用） */}
@@ -620,7 +633,7 @@ export default function ImportPage() {
             )}
             {!analysis.llm_available && (
               <p className="mt-1 text-amber-600 dark:text-amber-400">
-                未配置 LLM：将跳过知识点提取（文档本身正常导入），可稍后在设置页配置后重新导入。
+                将保留原文并跳过 AI 知识点提取（文档本身正常导入）。
               </p>
             )}
           </div>
@@ -666,13 +679,21 @@ export default function ImportPage() {
           >
             {confirm.isPending ? (
               <>
-                <Spinner className="border-white/40" /> 导入中（含知识点提取，请稍候）…
+                <Spinner className="border-white/40" /> 导入中，请稍候…
               </>
             ) : (
               `导入 ${included} 个章节`
             )}
           </Button>
-          {confirm.isError && <p className="text-center text-sm text-red-600 dark:text-red-400">{confirm.error.message}</p>}
+          {confirm.isError && (
+            <div className="text-center text-sm text-red-600 dark:text-red-400">
+              <p>
+                {confirm.error instanceof ApiError && confirm.error.status === 410
+                  ? "导入预览已过期，请点击上方「重选文件」重新上传。"
+                  : confirm.error.message}
+              </p>
+            </div>
+          )}
         </div>
       )}
     </div>

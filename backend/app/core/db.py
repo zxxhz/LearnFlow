@@ -227,6 +227,8 @@ async def init_db() -> None:
             # v0.4.48 存疑作答与硬骨头跳过、支线搭桥关联（§2/§4）
             "ALTER TABLE bank_attempts ADD COLUMN is_doubtful INTEGER DEFAULT 0",
             "ALTER TABLE exercise_attempts ADD COLUMN is_doubtful INTEGER DEFAULT 0",
+            "ALTER TABLE exercise_attempts ADD COLUMN is_revoked INTEGER DEFAULT 0",
+            "ALTER TABLE exercise_attempts ADD COLUMN updated_at VARCHAR(40) DEFAULT ''",
             "ALTER TABLE exercises ADD COLUMN is_hard_bone INTEGER DEFAULT 0",
             "ALTER TABLE exercises ADD COLUMN parent_exercise_id VARCHAR(32) DEFAULT ''",
             # v0.4.52 补齐高频查询索引（IF NOT EXISTS，幂等）：仪表盘/错题池/窗口函数取最近作答
@@ -242,6 +244,7 @@ async def init_db() -> None:
             "ALTER TABLE learner_misconceptions ADD COLUMN scope VARCHAR(20) DEFAULT 'general'",
             "ALTER TABLE learner_misconceptions ADD COLUMN source_type VARCHAR(20) DEFAULT ''",
             "ALTER TABLE learner_misconceptions ADD COLUMN source_id VARCHAR(64) DEFAULT ''",
+            "ALTER TABLE learner_misconceptions ADD COLUMN evidence_sources TEXT DEFAULT '[]'",
             # v0.4.69 出题落库前沙箱自验结果（0 存量未验 / 1 已实测 / 2 输出已校准）
             "ALTER TABLE exercises ADD COLUMN self_verified INTEGER DEFAULT 0",
             # v0.5.0 统一 AI 助教会话归属域（document / bank_question / global）

@@ -1,10 +1,11 @@
 // 大纲编辑器：章节增删/排序/编辑要点，保存后开始生成（PRD FR-1.2）
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import type { Course, OutlineItem } from "../../lib/types";
 import { Button, Input, Modal, Spinner, Textarea } from "../../components/ui";
+import { RequestKeyKeeper } from "../../lib/requestKey";
 
 interface Props {
   course: Course;
@@ -20,6 +21,9 @@ export default function OutlineEditor({ course }: Props) {
   const [regenInstruction, setRegenInstruction] = useState("");
   const [autoHighlight, setAutoHighlight] = useState(false);
   const [error, setError] = useState("");
+  const outlineKeyKeeper = useRef(new RequestKeyKeeper());
+  const generateKeyKeeper = useRef(new RequestKeyKeeper());
+  const regenKeyKeeper = useRef(new RequestKeyKeeper());
 
   const update = (i: number, patch: Partial<OutlineItem>) =>
     setItems((prev) => prev.map((it, k) => (k === i ? { ...it, ...patch } : it)));
@@ -39,23 +43,44 @@ export default function OutlineEditor({ course }: Props) {
         .filter((it) => it.title.trim())
         .map((it, i) => ({ index: i + 1, title: it.title.trim(), points: it.points.filter((p) => p.trim()) }));
       if (normalized.length === 0) throw new Error("至少需要一个章节");
-      await api.courses.saveOutline(course.id, normalized);
-      if (thenGenerate) await api.courses.generate(course.id, { auto_highlight: autoHighlight });
+      const outlineKey = outlineKeyKeeper.current.keyFor({
+        courseId: course.id,
+        outline: normalized,
+      });
+      await api.courses.saveOutline(course.id, normalized, outlineKey);
+      outlineKeyKeeper.current.reset();
+      if (thenGenerate) {
+        const genPayload = { auto_highlight: autoHighlight };
+        const genKey = generateKeyKeeper.current.keyFor({
+          courseId: course.id,
+          ...genPayload,
+        });
+        await api.courses.generate(course.id, genPayload, genKey);
+        generateKeyKeeper.current.reset();
+      }
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["course", course.id] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["course", course.id] });
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      queryClient.invalidateQueries({ queryKey: ["course-task", course.id] });
+    },
     onError: (e) => setError(e.message),
   });
 
   const regenerate = useMutation({
-    mutationFn: () =>
+    mutationFn: () => {
       // AI 重新生成：创建新草稿（原草稿保留），指令并入 scope（M1 简化实现）
-      api.courses.create({
+      const payload = {
         topic: course.topic,
         level: course.level,
         scope: [course.scope, regenInstruction.trim()].filter(Boolean).join("；") || null,
         chapter_count: course.outline.length || null,
-      }),
+      };
+      const key = regenKeyKeeper.current.keyFor(payload);
+      return api.courses.create(payload, key);
+    },
     onSuccess: (res) => {
+      regenKeyKeeper.current.reset();
       setRegenOpen(false);
       setRegenInstruction("");
       queryClient.invalidateQueries({ queryKey: ["courses"] });

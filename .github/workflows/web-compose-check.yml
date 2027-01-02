@@ -1,0 +1,14 @@
+name: LearnFlow 双镜像验收
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建本地镜像并检查独立启停和更新
+        run: sh scripts/check_web_compose.sh

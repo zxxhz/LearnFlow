@@ -16,6 +16,7 @@ interface Props {
   onHighlight: () => void;
   onNote: (noteText: string) => void;
   onDismiss?: () => void;
+  allowAsk?: boolean;
 }
 
 export default function SelectionToolbar({
@@ -28,6 +29,7 @@ export default function SelectionToolbar({
   onHighlight,
   onNote,
   onDismiss,
+  allowAsk = true,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -130,14 +132,16 @@ export default function SelectionToolbar({
       onTouchEnd={(e) => e.stopPropagation()}
       className="fixed z-40 flex items-center gap-1 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1.5 shadow-lg"
     >
-      <button
-        disabled={busy}
-        onClick={onAsk}
-        className="rounded-md bg-brand-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-brand-700 disabled:opacity-50"
-        title="向 AI 助教提问并发起研讨对话"
-      >
-        💡 提问
-      </button>
+      {allowAsk && (
+        <button
+          disabled={busy}
+          onClick={onAsk}
+          className="rounded-md bg-brand-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-brand-700 disabled:opacity-50"
+          title="向 AI 助教提问并发起研讨对话"
+        >
+          💡 提问
+        </button>
+      )}
       <button
         disabled={busy}
         onClick={() => setIsWritingNote(true)}

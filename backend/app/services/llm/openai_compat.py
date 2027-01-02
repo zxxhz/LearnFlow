@@ -451,11 +451,15 @@ class OpenAICompatAdapter(LLMAdapter):
                 logger.debug("stream close exception: %s", close_err)
 
 
-SCENES = ("generation", "chat", "task")
+SCENES = ("generation", "chat", "task", "vision")
 
 
 async def create_adapter_from_settings(
-    db: AsyncSession, scene: str | None = None, *, request_timeout: float | None = None
+    db: AsyncSession,
+    scene: str | None = None,
+    *,
+    fallback_scene: str | None = None,
+    request_timeout: float | None = None,
 ) -> OpenAICompatAdapter:
     """从 app_settings 读取配置并构建适配器。
 
@@ -482,6 +486,8 @@ async def create_adapter_from_settings(
         if scene not in SCENES:
             raise LLMServiceError(f"未知场景：{scene}")
         scene_cfg = (cfg.get("scenes") or {}).get(scene) or {}
+        if not any(str(scene_cfg.get(k) or "").strip() for k in ("base_url", "api_key", "model")) and fallback_scene:
+            scene_cfg = (cfg.get("scenes") or {}).get(fallback_scene) or {}
         for k in ("base_url", "api_key", "model"):
             if str(scene_cfg.get(k) or "").strip():
                 merged[k] = str(scene_cfg[k]).strip()

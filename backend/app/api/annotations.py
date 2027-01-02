@@ -153,6 +153,16 @@ async def delete_annotation(annotation_id: str, db: AsyncSession = Depends(get_d
     ).all()
     conv_ids = [c.id for c in convs]
     if conv_ids:
+        msg_ids = list(
+            (
+                await db.scalars(
+                    select(Message.id).where(Message.conversation_id.in_(conv_ids))
+                )
+            ).all()
+        )
+        if msg_ids:
+            await _record_tombstones(db, "message", msg_ids)
+        await _record_tombstones(db, "conversation", conv_ids)
         await db.execute(delete(Message).where(Message.conversation_id.in_(conv_ids)))
         await db.execute(delete(Conversation).where(Conversation.id.in_(conv_ids)))
     # 删除墓碑（v0.5.8 全量体检 P1-3）：划线随同步上云，不记墓碑会被云端快照复活

@@ -6,6 +6,7 @@ from app.models.course import Course
 from app.models.document import Document, Section
 from app.models.execution import CodeExecution
 from app.models.exercise import Exercise, ExerciseAttempt
+from app.models.idempotency import CourseImportRecord, IdempotencyKey
 from app.models.knowledge_point import KnowledgePoint
 from app.models.mindmap import MindMap
 from app.models.revisit import RevisitEvent, RevisitPlan
@@ -16,6 +17,14 @@ from app.models.study import (
     LLMUsage,
     Quiz,
     StudyDay,
+)
+from app.models.sync import (
+    DocumentVersion,
+    SyncBase,
+    SyncBinding,
+    SyncConflict,
+    SyncCursor,
+    SyncOperation,
 )
 
 __all__ = [
@@ -34,6 +43,8 @@ __all__ = [
     "CodeExecution",
     "Exercise",
     "ExerciseAttempt",
+    "CourseImportRecord",
+    "IdempotencyKey",
     "KnowledgePoint",
     "MindMap",
     "AppSetting",
@@ -44,5 +55,11 @@ __all__ = [
     "StudyDay",
     "RevisitEvent",
     "RevisitPlan",
+    "DocumentVersion",
+    "SyncBase",
+    "SyncBinding",
+    "SyncConflict",
+    "SyncCursor",
+    "SyncOperation",
 ]
 

@@ -32,13 +32,22 @@ class RelayClientConfig(BaseModel):
         description="是否在启动连接成功或数据变更时自动同步数据到云端",
     )
     ai_mode: str = Field(
-        default="auto",
-        description="AI执行偏好模式: auto (智能回退) | local (本地节点) | cloud (云端服务)",
+        default="cloud",
+        description="AI执行偏好模式: cloud (默认云端) | local (仅本地) | auto (节点在线优先本地)",
     )
     last_sync_at: str | None = Field(
         default=None,
         description="最后一次成功同步时间 (UTC ISO8601)",
     )
+    # 批次 5：配对与独立授权状态（设备密钥单独保存在 device_identity.json，不写入此文件）
+    paired: bool = Field(default=False, description="是否已完成首次配对")
+    account_id: str = Field(default="", description="配对绑定的云端账号 ID")
+    account_name: str = Field(default="", description="配对绑定的云端账号名称")
+    device_name: str = Field(default="", description="本机设备显示名称")
+    device_gen: int = Field(default=0, description="云端当前设备授权代次")
+    inference_granted: bool = Field(default=False, description="云端显式授予的推理授权")
+    sync_granted: bool = Field(default=False, description="云端显式授予的同步授权")
+    paired_at: str | None = Field(default=None, description="首次配对完成时间")
 
 
 def _config_file_path() -> Path:

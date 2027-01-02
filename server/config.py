@@ -4,8 +4,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-# 服务端版本号（随发版工作流 sync_versions 同步更新，亦支持容器环境变量 SERVER_VERSION 显式覆盖）
-SERVER_VERSION: str = "0.6.8"
+# 服务端独立版本号（server/VERSION 为版本源，由 scripts/sync_component_versions.py 同步；
+# 与桌面 v* 和 backend/scripts/sync_versions.py 解耦；容器环境变量 SERVER_VERSION 可显式覆盖）
+SERVER_VERSION: str = "1.0.0"
 
 
 def _get_ai_mode_env() -> str:
@@ -61,14 +62,17 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("SERVER_LLM_MODEL", os.getenv("LLM_MODEL", "deepseek-chat")).strip()
     )
 
-    # 系统与在线更新配置
+    # 系统版本与发布清单检查（只读检查更新与发布说明；在线一键更新已停用）
     server_version: str = Field(default_factory=lambda: os.getenv("SERVER_VERSION", SERVER_VERSION))
     github_repo: str = "zxxhz/LearnFlow"
-    watchtower_url: str = Field(default_factory=lambda: os.getenv("WATCHTOWER_URL", "").strip())
-    watchtower_token: str = Field(
-        default_factory=lambda: os.getenv("WATCHTOWER_TOKEN", os.getenv("WATCHTOWER_HTTP_API_TOKEN", "")).strip()
+    # 组件发布清单所在基地址（默认读取 main 分支的 server-updates/version.json 等，
+    # 不依赖 GitHub Releases API 或桌面 Release 翻页）
+    update_manifest_base_url: str = Field(
+        default_factory=lambda: os.getenv(
+            "UPDATE_MANIFEST_BASE_URL",
+            "https://raw.githubusercontent.com/zxxhz/LearnFlow/main",
+        ).strip().rstrip("/")
     )
-    update_command: str = Field(default_factory=lambda: os.getenv("UPDATE_COMMAND", "").strip())
     max_relay_body_bytes: int = Field(
         default_factory=lambda: int(os.getenv("MAX_RELAY_BODY_BYTES", str(50 * 1024 * 1024)))
     )

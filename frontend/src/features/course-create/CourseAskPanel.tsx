@@ -59,7 +59,10 @@ export default function CourseAskPanel({ courseId }: { courseId: string }) {
       if (err) {
         setTurns((t) => {
           const copy = [...t];
-          copy[copy.length - 1] = { ...copy[copy.length - 1], text: acc || `⚠️ ${err}` };
+          copy[copy.length - 1] = {
+            ...copy[copy.length - 1],
+            text: acc ? `${acc}\n\n⚠️ ${err}` : `⚠️ ${err}`,
+          };
           return copy;
         });
       }

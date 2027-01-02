@@ -80,12 +80,16 @@ interface CourseDrillDraft {
   aiExplains?: Record<string, string>;
 }
 
-const courseDraftKey = (courseId: string) => `learnflow.bank-course-drill.${courseId}`;
+import { scopedStorageKey } from "../../lib/userStorage";
+
+const courseDraftKey = (courseId: string) => scopedStorageKey("learnflow.bank-course-drill.", courseId);
 const examScopeOf = (courseId: string) => `course:${courseId}`;
 
 function loadCourseDraft(courseId: string): CourseDrillDraft | null {
   try {
-    const raw = localStorage.getItem(courseDraftKey(courseId));
+    const key = courseDraftKey(courseId);
+    if (!key) return null;
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const d = JSON.parse(raw) as CourseDrillDraft;
     if (d.round?.bank_id !== `course:${courseId}` || !d.round.questions.length) return null;
@@ -98,8 +102,10 @@ function loadCourseDraft(courseId: string): CourseDrillDraft | null {
 
 function saveCourseDraft(courseId: string, d: CourseDrillDraft | null) {
   try {
-    if (!d) localStorage.removeItem(courseDraftKey(courseId));
-    else localStorage.setItem(courseDraftKey(courseId), JSON.stringify(d));
+    const key = courseDraftKey(courseId);
+    if (!key) return;
+    if (!d) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(d));
   } catch {
     // 忽略存储配额限制
   }

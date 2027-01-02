@@ -151,6 +151,9 @@ async def get_or_create_assistant_session(
 
 async def clear_assistant_messages(db: AsyncSession, conv_id: str) -> int:
     """清空助教会话下全部消息并重置本会话沙箱自动授权状态。"""
+    from app.services.bank import _record_tombstones
+    ids = await db.scalars(select(Message.id).where(Message.conversation_id == conv_id))
+    await _record_tombstones(db, "message", list(ids))
     res = await db.execute(delete(Message).where(Message.conversation_id == conv_id))
     await db.commit()
     _sandbox_allowed_conversations.discard(conv_id)

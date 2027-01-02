@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Modal, Button, Textarea, Spinner } from "../../components/ui";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import type { SectionPracticeImpact, SectionReviseResponse } from "../../lib/types";
 
 interface SectionReviseModalProps {
@@ -33,6 +33,7 @@ export function SectionReviseModal({
   const [reviewResult, setReviewResult] = useState<SectionReviseResponse | null>(null);
   const [editedMarkdown, setEditedMarkdown] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const [conflictMsg, setConflictMsg] = useState("");
 
   const handleReview = async () => {
     if (!instruction.trim()) {
@@ -40,6 +41,7 @@ export function SectionReviseModal({
       return;
     }
     setErrorMsg("");
+    setConflictMsg("");
     setIsReviewing(true);
     try {
       const res = await api.documents.reviseSection(documentId, sectionId, {
@@ -61,6 +63,7 @@ export function SectionReviseModal({
       return;
     }
     setErrorMsg("");
+    setConflictMsg("");
     setIsApplying(true);
     try {
       const res = await api.documents.reviseSection(documentId, sectionId, {
@@ -74,7 +77,12 @@ export function SectionReviseModal({
       onSuccess(res.updated_full_markdown, res.affected_practice || []);
       onClose();
     } catch (e) {
-      setErrorMsg((e as Error).message);
+      if (e instanceof ApiError && e.status === 409) {
+        // 版本/段落哈希冲突：不关闭弹窗、不丢修订稿，提示重新审校或刷新后再应用
+        setConflictMsg((e as Error).message);
+      } else {
+        setErrorMsg((e as Error).message);
+      }
     } finally {
       setIsApplying(false);
     }
@@ -85,6 +93,7 @@ export function SectionReviseModal({
     setReviewResult(null);
     setEditedMarkdown("");
     setErrorMsg("");
+    setConflictMsg("");
     onClose();
   };
 
@@ -237,6 +246,31 @@ export function SectionReviseModal({
           </div>
         )}
 
+        {conflictMsg && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+            <p className="font-medium">⚠️ 版本冲突：{conflictMsg}</p>
+            <p className="mt-1">你的修订稿仍保留在上方编辑器中，未覆盖线上正文。</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button
+                variant="secondary"
+                className="text-xs"
+                onClick={async () => {
+                  try {
+                    if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+                    await navigator.clipboard.writeText(editedMarkdown);
+                  } catch {
+                    /* 浏览器不支持剪贴板时保留编辑框内容供手动复制 */
+                  }
+                }}
+              >
+                复制修订稿
+              </Button>
+              <Button variant="secondary" className="text-xs" onClick={handleReview} disabled={isReviewing}>
+                {isReviewing ? "重新审校中…" : "重新审校获取最新版本"}
+              </Button>
+            </div>
+          </div>
+        )}
         {errorMsg && (
           <p className="text-xs text-red-600 dark:text-red-400 pt-1">
             ❌ {errorMsg}

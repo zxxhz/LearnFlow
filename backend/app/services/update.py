@@ -37,6 +37,12 @@ _INSTALLER_MAX_BYTES = 600 * 1024 * 1024
 _DOWNLOAD_TOTAL_TIMEOUT = 20 * 60
 
 _cache: dict = {"checked_at": 0.0, "result": None}
+_DESKTOP_TAG_RE = re.compile(r"^[vV]?\d+\.\d+\.\d+(?:[-+].+)?$")
+
+
+def _is_desktop_release_tag(tag: str) -> bool:
+    """仅识别桌面端语义化版本 tag（排除 server-v* / web-v* 等组件独立发布 tag）。"""
+    return bool(_DESKTOP_TAG_RE.fullmatch(str(tag or "").strip()))
 
 
 def _ver_tuple(v: str) -> tuple:
@@ -70,7 +76,7 @@ def aggregate_release_notes(releases: list[dict], current: str, latest: str) -> 
         if r.get("draft"):
             continue
         tag = str(r.get("tag_name") or "").strip()
-        if not tag:
+        if not tag or not _is_desktop_release_tag(tag):
             continue
         v_tuple = _ver_tuple(tag)
         if cur_tuple < v_tuple <= lat_tuple:
@@ -197,7 +203,9 @@ async def check_update(db: AsyncSession, force: bool = False) -> dict:
         if releases:
             valid_releases = [
                 r for r in releases
-                if not r.get("draft") and not r.get("prerelease") and r.get("tag_name")
+                if not r.get("draft")
+                and not r.get("prerelease")
+                and _is_desktop_release_tag(str(r.get("tag_name") or ""))
             ]
             if valid_releases:
                 valid_releases.sort(key=lambda r: _ver_tuple(str(r.get("tag_name", ""))), reverse=True)
@@ -246,6 +254,149 @@ async def check_update(db: AsyncSession, force: bool = False) -> dict:
 
 
 
+def _spawn_detached_installer(installer_str: str) -> None:
+    """以完全脱离 Job Object 与当前进程树的方式唤起安装程序。
+
+    Windows 上 os.startfile 对 Win32 .exe 会直接调用 CreateProcessW，使安装包
+    继承桌面壳持有的 Job Object，从而在桌面壳退出/关闭 Job 时被内核连带强杀。
+    同时 CREATE_BREAKAWAY_FROM_JOB 在嵌套 Job 下（如 uv 引导层或带 Job 的外层启动器）
+    仅脱离最内层 Job，安装程序仍可能滞留外层 KILL_ON_JOB_CLOSE Job。
+    因此首选经由桌面 explorer.exe 托管启动（PPID 为桌面 explorer.exe，天然脱离
+    所有层级的嵌套 Job 与当前进程树；路径含逗号时跳过，避免 explorer.exe 误将其
+    当作分隔符）；其次回退 CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS |
+    CREATE_NEW_PROCESS_GROUP；极端无 Explorer 环境最后兜底 os.startfile。
+    """
+    import os
+    import subprocess
+    import sys
+
+    if sys.platform == "win32":
+        if "," not in installer_str:
+            try:
+                subprocess.Popen(
+                    ["explorer.exe", installer_str],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+                return
+            except OSError as e:
+                logger.warning(
+                    "explorer.exe 启动安装程序失败（%s），回退 CREATE_BREAKAWAY_FROM_JOB 直接启动",
+                    e,
+                )
+
+        CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+        DETACHED_PROCESS = 0x00000008
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        try:
+            subprocess.Popen(
+                [installer_str],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=(
+                    CREATE_BREAKAWAY_FROM_JOB
+                    | DETACHED_PROCESS
+                    | CREATE_NEW_PROCESS_GROUP
+                ),
+            )
+            return
+        except OSError as e:
+            logger.warning(
+                "CREATE_BREAKAWAY_FROM_JOB 直接启动安装程序失败（%s），兜底调用 os.startfile",
+                e,
+            )
+
+        os.startfile(installer_str)
+        return
+
+    # 非 Windows 兜底
+    subprocess.Popen(
+        [installer_str],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+
+
+def _find_desktop_parent_pid() -> int | None:
+    """仅 Windows：沿父进程链向上最多追溯 4 层，查找桌面壳 PID（learnflow-desktop.exe / learnflow.exe）。"""
+    import os
+    import sys
+
+    if sys.platform != "win32":
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    TARGET_NAMES = {"learnflow-desktop.exe", "learnflow.exe"}
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return None
+
+    proc_map: dict[int, tuple[int, str]] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            proc_map[int(entry.th32ProcessID)] = (
+                int(entry.th32ParentProcessID),
+                str(entry.szExeFile).lower(),
+            )
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+
+    pid = os.getppid()
+    seen: set[int] = set()
+    for _ in range(4):
+        if not pid or pid in seen:
+            break
+        seen.add(pid)
+        info = proc_map.get(pid)
+        if not info:
+            break
+        ppid, name = info
+        if name in TARGET_NAMES:
+            return pid
+        pid = ppid
+    return None
+
+
 def _launch_installer_and_exit(installer_path: "Path") -> None:
     """唤起已下载的最新安装包界面并平稳退出当前旧版本进程，彻底释放文件锁。"""
     import os
@@ -253,34 +404,14 @@ def _launch_installer_and_exit(installer_path: "Path") -> None:
     import sys
     import threading
     import time
-    from pathlib import Path
 
     installer_str = str(installer_path.resolve())
     logger.info("准备唤起新版本安装程序: %s", installer_str)
 
-    # 1. 以完全脱离当前进程树的独立方式启动安装向导
-    #    优先使用 os.startfile，回退 cmd /c start ""，完全交由 Windows Shell 独立运行，
-    #    绝不作为后端的子进程，避免旧版本退出或 taskkill 时误伤安装程序
-    started = False
-    try:
-        os.startfile(installer_str)
-        started = True
-    except Exception as e:
-        logger.warning("os.startfile 唤起失败，尝试调用 cmd start: %s", e)
+    # 1. 以脱离 Job Object 与当前进程树的方式独立启动安装向导
+    _spawn_detached_installer(installer_str)
 
-    if not started:
-        try:
-            # cmd /c start "" 启动的程序属于全新会话组，脱离当前进程树；
-            # 列表形式参数不经 shell 二次解析（防注入）：文件名由 _sanitize_version
-            # （仅数字与点）+ uuid 构造，不含空格与 cmd 元字符，外部不可控
-            subprocess.Popen(["cmd", "/c", "start", "", installer_str])
-            started = True
-        except Exception as e:
-            logger.warning("cmd start 唤起失败，尝试调用 explorer: %s", e)
-            subprocess.Popen(["explorer.exe", installer_str])
-            started = True
-
-    # 2. 延迟 2.5 秒后安全关闭旧版本进程，给安装向导留出充分的启动与 UAC 窗口初始化时间
+    # 2. 延迟 2.5 秒后安全关闭旧版本桌面壳与当前后端，给安装向导留出启动与 UAC 初始化时间
     def _delayed_exit():
         # 等待进行中的生成管线（最多 10s）
         try:
@@ -298,14 +429,23 @@ def _launch_installer_and_exit(installer_path: "Path") -> None:
 
         if sys.platform == "win32":
             try:
-                # 仅针对旧版桌面壳与后端映像名做非递归清理（严禁带 /T，防止误伤刚启动的安装包向导）；
-                # 带 timeout：退出路径绝不能被外部命令挂起卡死
-                subprocess.run("taskkill /F /IM LearnFlow.exe >nul 2>&1", shell=True, timeout=10)
-                subprocess.run("taskkill /F /IM learnflow-backend.exe >nul 2>&1", shell=True, timeout=10)
+                desktop_pid = _find_desktop_parent_pid()
+                if desktop_pid:
+                    CREATE_NO_WINDOW = 0x08000000
+                    # 仅精确终止父桌面壳 PID（严禁带 /T、严禁 shell=True、严禁全局 /IM）；
+                    # 桌面壳退出后 watchdog 停止，Job Object 关闭亦会回收未脱离的后端子进程，
+                    # 但不会影响已通过 CREATE_BREAKAWAY_FROM_JOB / explorer.exe 脱离的安装程序。
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(desktop_pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=CREATE_NO_WINDOW,
+                        timeout=10,
+                    )
             except Exception:  # noqa: BLE001
-                logger.exception("旧版本退出清理异常")
+                logger.exception("旧版本桌面壳退出清理异常")
 
-        # 彻底退出当前后端进程，释放安装目录下的全部文件占用
+        # 若当前后端未在桌面壳 Job Object 内，主动退出释放安装目录文件占用
         os._exit(0)
 
     t = threading.Thread(target=_delayed_exit, daemon=True)

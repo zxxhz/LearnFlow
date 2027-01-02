@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { MindMapAgentSSEEvent, MindMapNode } from "../../lib/types";
 import { api } from "../../lib/api";
 import { markPageAssistantOpen } from "../../lib/pageAssistant";
+import { scopedStorageKey } from "../../lib/userStorage";
 import { Button, Spinner , ConfirmDialog} from "../../components/ui";
 import MarkdownLite from "../../components/MarkdownLite";
 import { createStreamFlusher } from "../../lib/streamFlusher";
@@ -10,7 +11,7 @@ import { createStreamFlusher } from "../../lib/streamFlusher";
 interface Props {
   mindmapId: string;
   selectedNode: MindMapNode | null;
-  onTreeUpdate: (newTree: MindMapNode) => void;
+  onTreeUpdate: (newTree: MindMapNode, version?: number) => void;
   closing?: boolean;
   onClose: () => void;
   /** 从节点右键/微工具条直连发起的待执行指令 */
@@ -31,9 +32,12 @@ const INITIAL_MSG: MessageItem = {
   content: "选中画布节点或直接输入指令，我可以直接增删改导图结构。",
 };
 
+const AGENT_MSGS_PREFIX = "learnflow_mindmap_agent_msgs_";
+
 function loadStoredMessages(mapId: string): MessageItem[] {
   try {
-    const raw = localStorage.getItem(`learnflow_mindmap_agent_msgs_${mapId}`);
+    const key = scopedStorageKey(AGENT_MSGS_PREFIX, mapId);
+    const raw = key ? localStorage.getItem(key) : null;
     if (raw) {
       const parsed: unknown = JSON.parse(raw);
       const valid =
@@ -88,6 +92,7 @@ export default function MindMapAgentPanel({
   useEffect(() => {
     pendingLoadRef.current = true;
     setMessages(loadStoredMessages(mindmapId));
+    setPendingConfirm(null);
   }, [mindmapId]);
 
   // 对话历史自动持久化存储
@@ -98,10 +103,10 @@ export default function MindMapAgentPanel({
     }
     try {
       // 持久化前裁剪至最近 20 条（与发送侧 history 口径一致）：历史无上限会撑爆 localStorage 配额
-      localStorage.setItem(
-        `learnflow_mindmap_agent_msgs_${mindmapId}`,
-        JSON.stringify(messages.slice(-20))
-      );
+      const key = scopedStorageKey(AGENT_MSGS_PREFIX, mindmapId);
+      if (key) {
+        localStorage.setItem(key, JSON.stringify(messages.slice(-20)));
+      }
     } catch (e) {
       console.warn("Agent 对话历史持久化失败（可能超出 localStorage 配额）", e);
     }
@@ -111,9 +116,12 @@ export default function MindMapAgentPanel({
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [currentActions, setCurrentActions] = useState<Array<{ name: string; args: any }>>([]);
-  const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<{
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    name: string;
     seq: number;
     summary: string;
+    label: string;
+    destructive: boolean;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -158,12 +166,20 @@ export default function MindMapAgentPanel({
     } catch {}
   };
 
+  const confirmMetaOf = (name: string): { label: string; destructive: boolean } => {
+    if (name === "delete_nodes") return { label: "删除节点", destructive: true };
+    if (name === "add_nodes") return { label: "新增节点", destructive: false };
+    if (name === "update_node") return { label: "修改节点", destructive: false };
+    if (name === "expand_branch") return { label: "扩展分支", destructive: false };
+    return { label: "修改导图", destructive: false };
+  };
+
   const stopAgent = () => {
-    if (pendingDeleteConfirm) {
+    if (pendingConfirm) {
       api.mindmaps
-        .confirmAgentTool(mindmapId, { approve: false, confirm_seq: pendingDeleteConfirm.seq })
+        .confirmAgentTool(mindmapId, { approve: false, confirm_seq: pendingConfirm.seq })
         .catch(() => {});
-      setPendingDeleteConfirm(null);
+      setPendingConfirm(null);
     }
     abortRef.current?.abort();
     setLoading(false);
@@ -171,17 +187,17 @@ export default function MindMapAgentPanel({
     setCurrentActions([]);
   };
 
-  const answerDeleteConfirm = async (approve: boolean) => {
-    if (!pendingDeleteConfirm || confirmBusy) return;
+  const answerConfirm = async (approve: boolean) => {
+    if (!pendingConfirm || confirmBusy) return;
     setConfirmBusy(true);
     try {
       await api.mindmaps.confirmAgentTool(mindmapId, {
         approve,
-        confirm_seq: pendingDeleteConfirm.seq,
+        confirm_seq: pendingConfirm.seq,
       });
-      setPendingDeleteConfirm(null);
+      setPendingConfirm(null);
     } catch {
-      setPendingDeleteConfirm(null);
+      setPendingConfirm(null);
     } finally {
       setConfirmBusy(false);
     }
@@ -214,6 +230,7 @@ export default function MindMapAgentPanel({
     setLoading(true);
     setStreamingText("");
     setCurrentActions([]);
+    setPendingConfirm(null);
 
     let accText = "";
     const collectedActions: Array<{ name: string; args: any }> = [];
@@ -232,18 +249,40 @@ export default function MindMapAgentPanel({
         (ev: MindMapAgentSSEEvent) => {
           if (ev.type === "tool_call" && ev.name) {
             if (ev.needs_confirm) {
-              setPendingDeleteConfirm({
-                seq: ev.confirm_seq ?? 0,
-                summary: ev.summary || "将删除选中的节点及其子分支。",
+              // 所有导图写操作（增/改/扩展/删除）均须单次 confirm_seq 确认；
+              // 缺失或非法编号直接中止流，避免悬空等待或发送 422。
+              const seq = Number(ev.confirm_seq);
+              if (!Number.isSafeInteger(seq) || seq <= 0) {
+                abortRef.current?.abort();
+                setLoading(false);
+                setStreamingText("");
+                setCurrentActions([]);
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: `err-${Date.now()}`,
+                    role: "assistant",
+                    content: "⚠️ 导图操作确认编号缺失，请重试。",
+                  },
+                ]);
+                return;
+              }
+              const meta = confirmMetaOf(ev.name);
+              setPendingConfirm({
+                name: ev.name,
+                seq,
+                summary: ev.summary || "",
+                label: meta.label,
+                destructive: meta.destructive,
               });
               return;
             }
             collectedActions.push({ name: ev.name, args: ev.args });
             setCurrentActions([...collectedActions]);
           } else if (ev.type === "tool_result") {
-            setPendingDeleteConfirm(null);
+            setPendingConfirm(null);
           } else if (ev.type === "tree_update" && ev.tree) {
-            onTreeUpdate(ev.tree);
+            onTreeUpdate(ev.tree, ev.version);
           } else if (ev.type === "delta" && ev.text) {
             accText += ev.text;
             flusher.push(accText);
@@ -251,7 +290,7 @@ export default function MindMapAgentPanel({
             flusher.flushNow();
             messagesHandledRef.current = true;
             if (ev.tree) {
-              onTreeUpdate(ev.tree);
+              onTreeUpdate(ev.tree, ev.version);
             }
             setMessages((prev) => [
               ...prev,
@@ -451,29 +490,49 @@ export default function MindMapAgentPanel({
           </div>
         ))}
 
-        {/* 删除节点确认卡 */}
-        {pendingDeleteConfirm && (
+        {/* AI 写操作确认卡：增/改/扩展/删除均需确认，按操作区分文案与警示色 */}
+        {pendingConfirm && (
           <div className="flex justify-start">
-            <div className="max-w-[92%] rounded-xl border border-red-300 bg-red-50 p-3 shadow-sm dark:border-red-700 dark:bg-red-950/40">
-              <p className="text-[12px] font-medium text-red-700 dark:text-red-300">
-                确认删除导图节点？（不可撤销）
+            <div
+              className={`max-w-[92%] rounded-xl border p-3 shadow-sm ${
+                pendingConfirm.destructive
+                  ? "border-red-300 bg-red-50 dark:border-red-700 dark:bg-red-950/40"
+                  : "border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-950/40"
+              }`}
+            >
+              <p
+                className={`text-[12px] font-medium ${
+                  pendingConfirm.destructive
+                    ? "text-red-700 dark:text-red-300"
+                    : "text-amber-800 dark:text-amber-200"
+                }`}
+              >
+                {pendingConfirm.destructive
+                  ? "确认删除导图节点？（不可撤销）"
+                  : `确认${pendingConfirm.label}？`}
               </p>
-              <p className="mt-1 text-[11px] leading-relaxed text-gray-600 dark:text-gray-300">
-                {pendingDeleteConfirm.summary}
-              </p>
+              {pendingConfirm.summary && (
+                <p className="mt-1 max-h-24 overflow-y-auto break-all text-[11px] leading-relaxed text-gray-600 dark:text-gray-300">
+                  {pendingConfirm.summary}
+                </p>
+              )}
               <div className="mt-2 flex items-center gap-1.5">
                 <Button
-                  className="bg-red-600 text-white hover:bg-red-700 !px-2.5 !py-1 text-[11px]"
+                  className={
+                    pendingConfirm.destructive
+                      ? "bg-red-600 text-white hover:bg-red-700 !px-2.5 !py-1 text-[11px]"
+                      : "bg-amber-600 text-white hover:bg-amber-700 !px-2.5 !py-1 text-[11px]"
+                  }
                   disabled={confirmBusy}
-                  onClick={() => void answerDeleteConfirm(true)}
+                  onClick={() => void answerConfirm(true)}
                 >
-                  确认删除
+                  {pendingConfirm.destructive ? "确认删除" : "确认应用"}
                 </Button>
                 <Button
                   variant="ghost"
                   className="!px-2.5 !py-1 text-[11px]"
                   disabled={confirmBusy}
-                  onClick={() => void answerDeleteConfirm(false)}
+                  onClick={() => void answerConfirm(false)}
                 >
                   跳过
                 </Button>

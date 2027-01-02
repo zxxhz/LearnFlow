@@ -1,38 +1,53 @@
 """自有 Markdown 导入 API（PRD 实现备注 12）。
 
-POST /api/courses/import/analyze  上传 md → 章节切分预览（+LLM 修饰课程标题）
-POST /api/courses/import          按确认的切片创建课程（原文归档 + 知识点提取 + 自动出卡）
+POST /api/courses/import/analyze  上传 md → 共享切章预览，返回 import_id（租户/本地临时区）
+POST /api/courses/import          确认 JSON {import_id, spec}，无二次上传；重复确认幂等
 POST /api/courses/import/photo-transcribe  拍照/上传图片 → 视觉 LLM 转写为 Markdown 学习材料
 POST /api/courses/import/pdf-transcribe    轻量 PDF → Markdown（文本层直取；扫描版走视觉转写）
+
+Markdown 导入预览/确认不再依赖模型，切章与切片复用 learnflow_core.imports。
 """
 import asyncio
 import json
-import shutil
 import logging
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel, field_validator
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.db import get_db
-from app.models import Course, Document, KnowledgePoint, Section
-from app.models.base import new_id, utcnow_iso
-from app.schemas.common import OutlineItem
+from app.models import CourseImportRecord
+from app.models.base import utcnow_iso
 from app.schemas.course import CourseOut
-from app.services.docparser import parse_blocks
-from app.services.generation.indexing import rebuild_sections
-from app.services.generation.knowledge import ChapterMeta
+from app.services.course_writes import (
+    canonical_digest,
+    cleanup_course_dir,
+    create_course_with_chapters,
+    execute_idempotent_write,
+    request_id_from,
+)
 from app.services.images import build_vision_messages, compress_to_data_urls
+from app.services.import_preview import (
+    ImportPreviewExpired,
+    ImportPreviewInvalid,
+    ImportPreviewNotFound,
+    cleanup_expired_imports,
+    cleanup_preview,
+    load_import_preview,
+    store_import_preview,
+)
 from app.services.imports import (
     MAX_FILES,
     MAX_FILE_BYTES,
     MD_EXTENSIONS,
     decode_text,
-    detect_chapters,
+    parse_import_spec,
     safe_filename,
-    slice_text,
+    slice_import_chapters,
+)
+from app.services.llm import (
+    OpenAICompatAdapter,
+    create_adapter_from_settings,
 )
 from app.services.pdf_extract import (
     MAX_OCR_PAGES,
@@ -40,65 +55,13 @@ from app.services.pdf_extract import (
     pdf_needs_ocr,
     rasterize_pdf_to_data_urls,
 )
-from app.services.llm import (
-    OpenAICompatAdapter,
-    create_adapter_from_settings,
-)
 from app.services.prompt import render_prompt
-from app.services.prefs import get_preferences
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["imports"])
 
 # 拍照转写的图片数量上限：书籍页面级转写 8 张足够覆盖一个完整章节
 MAX_PHOTO_IMAGES = 8
-
-
-class ImportChapterSpec(BaseModel):
-    file_index: int
-    title: str
-    start_line: int
-    end_line: int
-
-    @field_validator("title")
-    @classmethod
-    def _title(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("章节标题为空")
-        return v
-
-    @field_validator("file_index", "start_line", "end_line")
-    @classmethod
-    def _bounds(cls, v: int, info) -> int:
-        # Python 切片对负数会静默取到文件尾部（负索引=倒数），必须显式拒绝
-        if v < 0:
-            raise ValueError(f"{info.field_name} 不能为负数")
-        return v
-
-    @field_validator("end_line")
-    @classmethod
-    def _order(cls, v: int, info) -> int:
-        start = info.data.get("start_line")
-        if start is not None and v <= start:
-            raise ValueError("end_line 必须大于 start_line")
-        return v
-
-
-class ImportSpec(BaseModel):
-    title: str
-    chapters: list[ImportChapterSpec]
-
-    @field_validator("chapters")
-    @classmethod
-    def _non_empty(cls, v: list[ImportChapterSpec]) -> list[ImportChapterSpec]:
-        if not v:
-            raise ValueError("至少需要一个章节")
-        return v
-
-
-class ImportTitleLLM(BaseModel):
-    title: str
 
 
 async def _read_upload_bytes(
@@ -137,42 +100,6 @@ async def _read_uploads(files: list[UploadFile]) -> tuple[list[str], list[str]]:
     return texts, names
 
 
-async def _llm_title(db: AsyncSession, chapter_titles: list[str]) -> str | None:
-    """LLM 修饰课程标题；未配置/失败返回 None（降级为文件名）。
-
-    导入本身不依赖 LLM，这里捕获一切异常：LLM 层任何故障都不允许让导入 500。
-    """
-    try:
-        adapter: OpenAICompatAdapter = await create_adapter_from_settings(db, scene="generation")
-        listing = "\n".join(f"- {t}" for t in chapter_titles[:40])
-        result = await adapter.chat_json(
-            [{"role": "user", "content": render_prompt("import_title", CHAPTERS=listing)}],
-            ImportTitleLLM,
-        )
-        return result.title.strip() or None
-    except Exception as e:
-        logger.warning("import title suggestion skipped: %r", e)
-        return None
-
-
-async def _extract_kp(
-    adapter: OpenAICompatAdapter, content: str
-) -> ChapterMeta | None:
-    try:
-        return await adapter.chat_json(
-            [
-                {
-                    "role": "user",
-                    "content": render_prompt("import_extract", CONTENT=content[:24_000]),
-                }
-            ],
-            ChapterMeta,
-        )
-    except Exception as e:
-        logger.warning("import kp extraction skipped: %r", e)
-        return None
-
-
 # 拍照解码全局并发闸（v0.5.2 体检 P3）：单请求 8 张×60MP 的解码瞬态内存可观，
 # LAN 多端同时导入再叠多层就是 GB 级；限 2 路并发放大上限
 _PHOTO_DECODE_SEM = asyncio.Semaphore(2)
@@ -188,7 +115,7 @@ async def _vision_transcribe_markdown(
 ) -> str:
     """把一组页面图片经视觉 LLM 转写为 Markdown 学习材料（拍照导入与 PDF 扫描版共用）。"""
     try:
-        adapter = await create_adapter_from_settings(db, scene="generation")
+        adapter = await create_adapter_from_settings(db, scene="vision", fallback_scene="generation")
     except Exception as e:  # noqa: BLE001
         logger.info("vision transcribe adapter unavailable: %r", e)
         raise HTTPException(
@@ -238,7 +165,7 @@ async def import_photo_transcribe(
     hint: str = Form(""),
     db: AsyncSession = Depends(get_db),
 ):
-    """拍照/上传书籍页面图片 → 视觉 LLM 转写为 Markdown 学习材料（解释扩充 + 例题补解答）。
+    """拍照/上传书籍页面图片 → 视觉 LLM 转写为 Markdown 学习材料。
 
     返回 {content}；前端将其合成 File 复用现有 analyze/confirm 建课链路。
     """
@@ -306,174 +233,94 @@ async def import_pdf_transcribe(
 
 
 @router.post("/courses/import/analyze")
-async def import_analyze(
-    files: list[UploadFile] = File(...), db: AsyncSession = Depends(get_db)
-):
+async def import_analyze(files: list[UploadFile] = File(...)):
+    """上传 Markdown 生成短期预览（只写 data/imports/<import_id>/，不写学习库）。"""
     texts, names = await _read_uploads(files)
-
-    chapters: list[dict] = []
-    for i, md in enumerate(texts):
-        chapters.extend(detect_chapters(md, file_index=i, filename=names[i]))
-    if not chapters:
-        raise HTTPException(status_code=400, detail="未能从文件中识别出任何内容")
-
-    llm_available = True
-    llm_title = None
+    cleanup_expired_imports()
     try:
-        await create_adapter_from_settings(db)
-    except Exception:  # 未配置或读取配置失败 → 视为不可用，机械切章不受影响
-        llm_available = False
-    if llm_available:
-        llm_title = await _llm_title(db, [c["title"] for c in chapters])
+        return store_import_preview(names, texts)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
-    fallback_title = (
-        names[0].rsplit(".", 1)[0] if len(names) == 1 else f"导入课程（{len(names)} 个文件）"
-    )
-    return {
-        "title": llm_title or fallback_title,
-        "title_from_llm": llm_title is not None,
-        "llm_available": llm_available,
-        "files": [{"name": n} for n in names],
-        "chapters": chapters,
-    }
+
+class ImportConfirmIn(BaseModel):
+    import_id: str = Field(min_length=1, max_length=128)
+    spec: dict | str
 
 
 @router.post("/courses/import", response_model=CourseOut)
 async def import_confirm(
-    files: list[UploadFile] = File(...),
-    spec: str = Form(...),
+    body: ImportConfirmIn,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    texts, names = await _read_uploads(files)
+    """确认导入：JSON {import_id, spec}，无需再次上传文件；同一 import_id 幂等。"""
+    request_id = request_id_from(request)
+    import_id = body.import_id
     try:
-        spec_obj = ImportSpec.model_validate_json(spec)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"导入参数无效：{e}")
+        spec = parse_import_spec(body.spec)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    spec_dict = spec.as_dict()
+    spec_digest = canonical_digest(spec_dict)
 
-    adapter: OpenAICompatAdapter | None = None
-    try:
-        adapter = await create_adapter_from_settings(db, scene="generation")
-    except Exception:  # 未配置 LLM：跳过知识点提取，导入本身仍可用
-        adapter = None
+    input_digest = canonical_digest({"import_id": import_id, "spec": spec_dict})
 
-    # 显式预生成 id：课程行延后到 Phase 2 才挂起/落库，目录先用 id 建好
-    course = Course(
-        id=new_id(),
-        title=spec_obj.title.strip() or "导入课程",
-        topic=f"导入自：{'、'.join(names)}",
-        outline="[]",
-        status="ready",
+    async def action(session: AsyncSession):
+        existing = await session.get(CourseImportRecord, import_id)
+        if existing is not None:
+            if existing.spec_digest != spec_digest:
+                raise HTTPException(status_code=409, detail="该导入已确认且参数不同")
+            if not existing.response_json:
+                raise HTTPException(status_code=409, detail="该导入正在确认中，请稍后重试")
+            return json.loads(existing.response_json), 200, None, None
+
+        try:
+            meta, texts = load_import_preview(import_id)
+        except ImportPreviewNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        except ImportPreviewExpired as e:
+            raise HTTPException(status_code=410, detail=str(e)) from e
+        except ImportPreviewInvalid as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        try:
+            chapters = slice_import_chapters(texts, spec)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        record = CourseImportRecord(
+            import_id=import_id,
+            spec_digest=spec_digest,
+            course_id="",
+            response_json="",
+            created_at=utcnow_iso(),
+        )
+        session.add(record)
+        await session.flush()
+        file_entries = meta.get("files") or []
+        names = [str(f.get("name") or "document.md") for f in file_entries]
+        topic = f"导入自：{'、'.join(names)}"
+        course, _docs = await create_course_with_chapters(
+            session,
+            title=spec.title,
+            topic=topic,
+            chapters=chapters,
+            source="imported",
+            originals=list(zip(names, texts)),
+        )
+        payload = CourseOut.model_validate(course).model_dump(mode="json")
+        record.course_id = course.id
+        record.response_json = json.dumps(payload, ensure_ascii=False)
+        await session.flush()
+        return payload, 200, lambda: cleanup_course_dir(course.id), None
+
+    response = await execute_idempotent_write(
+        db,
+        operation="courses.import.confirm",
+        request_id=request_id,
+        input_digest=input_digest,
+        action=action,
     )
-
-    # 原件归档（用户磁盘上的源文件只读不写）
-    originals_dir = settings.courses_dir / course.id / "originals"
-    originals_dir.mkdir(parents=True, exist_ok=True)
-
-    outline_items: list[OutlineItem] = []
-    kp_extracted = 0
-    try:
-        # Phase 1：先完成全部章节的 LLM 知识点提取（纯只读，不持写锁）——
-        # 写事务横跨逐章 LLM 调用（最多 20 章 × 数十秒）会占死 SQLite 单写者，
-        # 期间心跳/作答等全部 database is locked
-        chapter_prepared: list[tuple[int, object, str, object]] = []
-        for j, ch in enumerate(spec_obj.chapters):
-            if ch.file_index < 0 or ch.file_index >= len(texts):
-                raise HTTPException(status_code=400, detail="章节引用的文件不存在")
-            content = slice_text(texts[ch.file_index], ch.start_line, ch.end_line)
-            if not content.strip():
-                raise HTTPException(status_code=400, detail=f"章节「{ch.title}」内容为空")
-            meta = await _extract_kp(adapter, content) if adapter is not None else None
-            chapter_prepared.append((j, ch, content, meta))
-
-        # Phase 1 结束后才挂起课程写入：避免提前持 SQLite 写锁横跨整个 LLM 循环
-        db.add(course)
-
-        # Phase 2：无 LLM 的短写事务集中落库
-        for j, ch, content, meta in chapter_prepared:
-            doc = Document(
-                course_id=course.id,
-                chapter_index=j + 1,
-                title=ch.title,
-                version=1,
-                status="done",
-                source="imported",
-            )
-            db.add(doc)
-            await db.flush()
-
-            doc_dir = settings.courses_dir / course.id / doc.id
-            doc_dir.mkdir(parents=True, exist_ok=True)
-            current = doc_dir / "current.md"
-            current.write_text(content, encoding="utf-8")
-            doc.file_path = current.relative_to(settings.data_dir).as_posix()
-
-            await rebuild_sections(db, doc, content, 1)
-
-            # 大纲要点：章内"下一级"标题（analyze 预览按切分层下一级取要点，此处保持同口径；
-            # H1 切分取 H2，H2 切分（无 H1 的笔记）取 H3——硬编码 level==2 会漏掉后者）
-            blocks = parse_blocks(content)
-            heading_levels = [
-                len(b.raw) - len(b.raw.lstrip("#"))
-                for b in blocks
-                if b.block_type == "heading"
-            ]
-            chapter_level = heading_levels[0] if heading_levels else 1
-            points = [
-                b.text
-                for b in blocks
-                if b.block_type == "heading"
-                and (len(b.raw) - len(b.raw.lstrip("#"))) == chapter_level + 1
-            ][:8]
-            outline_items.append(OutlineItem(index=j + 1, title=ch.title, points=points))
-
-            # 知识点落库（提取已在 Phase 1 完成）
-            if meta:
-                doc.summary = meta.summary
-                # 内容变更刷新新者胜时间戳（v0.5.8 全量体检 P1-5 同口径）
-                doc.updated_at = utcnow_iso()
-                kp_extracted += len(meta.knowledge_points)
-                rows = (
-                    await db.scalars(
-                        select(Section).where(Section.document_id == doc.id)
-                    )
-                ).all()
-                section_by_heading: dict[str, str] = {}
-                for row in rows:
-                    hp = json.loads(row.heading_path)
-                    if hp:
-                        section_by_heading.setdefault(hp[-1], row.id)
-                for item in meta.knowledge_points:
-                    sec_ids = (
-                        [section_by_heading[item.heading]]
-                        if item.heading and item.heading in section_by_heading
-                        else []
-                    )
-                    kp = KnowledgePoint(
-                        document_id=doc.id,
-                        title=item.title,
-                        summary=item.summary,
-                        section_ids=json.dumps(sec_ids, ensure_ascii=False),
-                    )
-                    db.add(kp)
-                    await db.flush()
-
-        course.outline = json.dumps([o.model_dump() for o in outline_items], ensure_ascii=False)
-        course.updated_at = utcnow_iso()
-
-        for i, name in enumerate(names):
-            (originals_dir / f"{i:02d}_{name}").write_text(texts[i], encoding="utf-8")
-
-        await db.commit()
-    except Exception:
-        # 中途失败：DB 回滚，但已写入的 courses/{cid}/ 目录会变成无主孤儿——一并清掉
-        await db.rollback()
-        shutil.rmtree(settings.courses_dir / course.id, ignore_errors=True)
-        raise
-
-    logger.info(
-        "imported course %s: %d chapters, %d knowledge points",
-        course.id,
-        len(outline_items),
-        kp_extracted,
-    )
-    return CourseOut.model_validate(course)
+    cleanup_preview(import_id)
+    return response

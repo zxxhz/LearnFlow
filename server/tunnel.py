@@ -17,10 +17,24 @@ import urllib.parse
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from learnflow_core.sync_frames import Assembly, frames
+from server.tenant_activity import tenant_activity
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import WebSocket, WebSocketDisconnect
+
+from learnflow_core.relay_protocol import (
+    HEARTBEAT_ONLY_MODE,
+    NODE_PROTOCOLS,
+    NODE_PROTOCOL_INFER_V1,
+    PAIRED_MODE,
+    SYNC_PROTOCOLS,
+    SYNC_PROTOCOL_V1,
+    negotiate_protocols,
+    sanitize_inference_payload,
+)
+from learnflow_core.sync_core import SyncValidationError, validate_sync_frame_common
 
 from server.admin_db import admin_db
 from server.config import settings
@@ -37,6 +51,35 @@ class WorkerOfflineError(Exception):
 class WorkerRequestTimeoutError(Exception):
     """请求转发给本地 Worker 超时异常。"""
     pass
+
+
+class InferenceError(Exception):
+    """专用推理协议错误基类。"""
+
+    code = "NODE_INFERENCE_ERROR"
+
+    def __init__(self, message: str, detail: str = "", code: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.detail = detail
+        if code:
+            self.code = code
+
+
+class InferenceUnavailableError(InferenceError):
+    code = "NODE_INFERENCE_UNAVAILABLE"
+
+
+class InferenceTimeoutError(InferenceError):
+    code = "NODE_INFERENCE_TIMEOUT"
+
+
+class InferenceDisconnectedError(InferenceError):
+    code = "NODE_INFERENCE_DISCONNECTED"
+
+
+class InferenceRemoteError(InferenceError):
+    code = "NODE_INFERENCE_REMOTE_ERROR"
 
 
 # 下发本地 Worker 前必须剥离的代理链请求头。
@@ -67,8 +110,19 @@ class WorkerConnection:
     connected_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     last_heartbeat: float = field(default_factory=time.time)
     capabilities: list[str] = field(default_factory=list)
-    pending_requests: dict[str, asyncio.Queue] = field(default_factory=dict)
-    response_metadata: dict[str, dict] = field(default_factory=dict)
+    # 批次 5：配对设备身份与独立协议协商
+    auth_kind: str = "legacy"  # legacy(测试) / legacy_unpaired / device
+    paired: bool = False
+    device_id: str = ""
+    device_name: str = ""
+    device_auth_gen: int = 0
+    inference_granted: bool = False
+    sync_granted: bool = False
+    node_protocol: Optional[str] = None
+    sync_protocol: Optional[str] = None
+    hello_done: bool = False
+    pending_infer: dict[str, asyncio.Queue] = field(default_factory=dict)
+    sync_parts: Assembly = field(default_factory=lambda: Assembly("sync_request"))
 
 
 class TunnelManager:
@@ -137,7 +191,7 @@ class TunnelManager:
                 "connected_at": active_worker.connected_at,
                 "last_heartbeat_seconds_ago": round(time.time() - active_worker.last_heartbeat, 1),
                 "capabilities": active_worker.capabilities,
-                "pending_requests_count": len(active_worker.pending_requests),
+                "pending_requests_count": len(active_worker.pending_infer),
             }
         return {
             "online": active_worker is not None,
@@ -165,7 +219,7 @@ class TunnelManager:
                     "connected_at": active_worker.connected_at,
                     "last_heartbeat_seconds_ago": round(now - active_worker.last_heartbeat, 1),
                     "capabilities": active_worker.capabilities,
-                    "pending_requests_count": len(active_worker.pending_requests),
+                    "pending_requests_count": len(active_worker.pending_infer),
                 }
             return {
                 "online": bool(active_workers),
@@ -195,6 +249,13 @@ class TunnelManager:
             client_name=client_info.get("client_name", "本地 LearnFlow 节点"),
             version=client_info.get("version", "1.0.0"),
             capabilities=client_info.get("capabilities", []),
+            auth_kind=str(client_info.get("auth_kind") or "legacy"),
+            paired=bool(client_info.get("paired")),
+            device_id=str(client_info.get("device_id") or ""),
+            device_name=str(client_info.get("device_name") or ""),
+            device_auth_gen=int(client_info.get("device_auth_gen") or 0),
+            inference_granted=bool(client_info.get("inference_granted")),
+            sync_granted=bool(client_info.get("sync_granted")),
         )
         async with self._lock:
             self._workers[worker_id] = worker
@@ -208,15 +269,23 @@ class TunnelManager:
         return worker
 
     async def unregister(self, worker_id: str):
-        """注销断开的本地 Worker 并唤醒所有挂起的请求。"""
+        """注销断开的本地 Worker 并唤醒所有挂起的请求（推理不重放）。"""
         async with self._lock:
             worker = self._workers.pop(worker_id, None)
 
         if worker:
             logger.warning("本地 Worker 断开注销: id=%s", worker_id)
-            # 通知所有该 worker 上挂起等待响应的请求
-            for req_id, q in list(worker.pending_requests.items()):
-                await q.put(("error", "本地 Worker 已断开连接"))
+            for req_id, q in list(worker.pending_infer.items()):
+                await q.put(
+                    (
+                        "fatal",
+                        {
+                            "code": "NODE_INFERENCE_DISCONNECTED",
+                            "message": "本地推理节点连接已断开，结果未知（不会自动重放）",
+                            "detail": f"request_id={req_id}",
+                        },
+                    )
+                )
 
     async def disconnect_user(self, user_id: str, reason: str = "access revoked") -> int:
         """主动关闭某用户的所有 Worker 连接（禁用/轮换/吊销 key 后立即生效）。"""
@@ -225,8 +294,17 @@ class TunnelManager:
             for w in targets:
                 self._workers.pop(w.worker_id, None)
         for w in targets:
-            for req_id, q in list(w.pending_requests.items()):
-                await q.put(("error", "访问密钥已失效，本地节点连接已断开"))
+            for req_id, q in list(w.pending_infer.items()):
+                await q.put(
+                    (
+                        "fatal",
+                        {
+                            "code": "NODE_INFERENCE_DISCONNECTED",
+                            "message": "账号授权已失效，推理连接已断开（结果未知，不会重放）",
+                            "detail": f"request_id={req_id}",
+                        },
+                    )
+                )
             try:
                 await w.websocket.close(code=4401, reason=reason)
             except Exception:  # noqa: BLE001
@@ -234,6 +312,347 @@ class TunnelManager:
         if targets:
             logger.info("已断开用户 %s 的 %d 个 Worker 连接", user_id, len(targets))
         return len(targets)
+
+    async def disconnect_device(
+        self, device_id: str, reason: str = "device revoked", close_code: int = 4403
+    ) -> int:
+        """关闭指定设备的活跃连接并终止在途推理（不重放）。"""
+        if not device_id:
+            return 0
+        async with self._lock:
+            targets = [w for w in self._workers.values() if w.device_id == device_id]
+            for w in targets:
+                self._workers.pop(w.worker_id, None)
+        for w in targets:
+            for req_id, q in list(w.pending_infer.items()):
+                await q.put(
+                    (
+                        "fatal",
+                        {
+                            "code": "NODE_INFERENCE_DISCONNECTED",
+                            "message": reason,
+                            "detail": f"request_id={req_id}",
+                        },
+                    )
+                )
+            try:
+                await w.websocket.close(code=close_code, reason=reason)
+            except Exception:  # noqa: BLE001
+                pass
+        if targets:
+            logger.info("已断开设备 %s 的 %d 个连接：%s", device_id, len(targets), reason)
+        return len(targets)
+
+    async def notify_device_updated(self, device: dict[str, Any], reason: str = "grants updated") -> int:
+        """把最新授权与代次通知在线设备；撤销推理授权时中止在途推理。"""
+        device_id = str(device.get("device_id") or "")
+        if not device_id:
+            return 0
+        async with self._lock:
+            targets = [w for w in self._workers.values() if w.device_id == device_id]
+        for w in targets:
+            w.device_auth_gen = int(device.get("auth_gen") or w.device_auth_gen)
+            grants = device.get("grants") if isinstance(device.get("grants"), dict) else {}
+            w.inference_granted = bool(grants.get("inference"))
+            w.sync_granted = bool(grants.get("sync"))
+            if not w.inference_granted:
+                for req_id, q in list(w.pending_infer.items()):
+                    try:
+                        await w.websocket.send_text(
+                            json.dumps({"type": "infer_cancel", "request_id": req_id})
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await q.put(
+                        (
+                            "fatal",
+                            {
+                                "code": "NODE_INFERENCE_REVOKED",
+                                "message": "推理授权已撤销，推理已取消",
+                                "detail": f"request_id={req_id}",
+                            },
+                        )
+                    )
+            try:
+                await w.websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "device_updated",
+                            "device_id": device_id,
+                            "device_gen": w.device_auth_gen,
+                            "grants": {
+                                "sync": w.sync_granted,
+                                "inference": w.inference_granted,
+                            },
+                            "reason": reason,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return len(targets)
+
+    def _worker_is_active_inference(self, worker: WorkerConnection, user_id: Optional[str] = None) -> bool:
+        if worker.auth_kind != "device" or not worker.device_id:
+            return False
+        if time.time() - worker.last_heartbeat >= 60:
+            return False
+        if not worker.hello_done or worker.node_protocol != NODE_PROTOCOL_INFER_V1:
+            return False
+        fresh = admin_db.validate_active_device(
+            worker.device_id,
+            expected_gen=worker.device_auth_gen,
+            user_id=user_id or worker.user_id,
+        )
+        if not fresh:
+            return False
+        grants = fresh.get("grants") or {}
+        return bool(grants.get("inference"))
+
+    def is_device_online(self, user_id: str, device_id: str) -> bool:
+        if not device_id:
+            return False
+        scope = self._scope_user(user_id)
+        for worker in list(self._workers.values()):
+            if scope is not None and worker.user_id != scope:
+                continue
+            if worker.auth_kind == "device" and worker.device_id == device_id:
+                return True
+        return False
+
+    def has_inference_node(self, user_id: Optional[str] = None) -> bool:
+        scope = self._scope_user(user_id)
+        for worker in list(self._workers.values()):
+            if scope is not None and worker.user_id != scope:
+                continue
+            if self._worker_is_active_inference(worker, scope):
+                return True
+        return False
+
+    def get_inference_worker(self, user_id: Optional[str] = None) -> Optional[WorkerConnection]:
+        scope = self._scope_user(user_id)
+        for worker in reversed(list(self._workers.values())):
+            if scope is not None and worker.user_id != scope:
+                continue
+            if self._worker_is_active_inference(worker, scope):
+                return worker
+        return None
+
+    async def _handle_hello(self, worker: WorkerConnection, msg: dict[str, Any]) -> None:
+        if worker.auth_kind != "device":
+            # 兼容未配对节点：只能注册与心跳，不协商任何业务协议
+            worker.hello_done = True
+            worker.node_protocol = None
+            worker.sync_protocol = None
+            try:
+                await worker.websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "hello_ack",
+                            "ok": True,
+                            "mode": HEARTBEAT_ONLY_MODE,
+                            "paired": False,
+                            "device_gen": None,
+                            "node_protocol": None,
+                            "sync_protocol": None,
+                            "grants": {"sync": False, "inference": False},
+                            "supported": {"node": list(NODE_PROTOCOLS), "sync": list(SYNC_PROTOCOLS)},
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+        fresh = admin_db.validate_active_device(worker.device_id, user_id=worker.user_id)
+        if not fresh:
+            try:
+                await worker.websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "hello_error",
+                            "code": "DEVICE_UNAUTHORIZED",
+                            "detail": "设备未配对、已撤销或账号代次已失效",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                await worker.websocket.close(code=4401, reason="device unauthorized")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+        client_gen = msg.get("device_gen")
+        try:
+            client_gen_int = int(client_gen)
+        except (TypeError, ValueError):
+            client_gen_int = -1
+        if client_gen_int != int(fresh.get("auth_gen") or 0):
+            try:
+                await worker.websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "hello_error",
+                            "code": "DEVICE_GENERATION_MISMATCH",
+                            "detail": "设备授权代次已变化，请刷新配对状态后重连",
+                            "device_gen": int(fresh.get("auth_gen") or 0),
+                            "grants": fresh.get("grants") or {"sync": False, "inference": False},
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                await worker.websocket.close(code=4403, reason="device generation mismatch")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+        protocols_alias = msg.get("protocols") if isinstance(msg.get("protocols"), dict) else {}
+        node_offered = msg.get("node_protocols")
+        if node_offered is None:
+            node_offered = (
+                msg.get("node_protocol")
+                or msg.get("node_protocol_version")
+                or protocols_alias.get("node")
+                or protocols_alias.get("node_protocol")
+            )
+        sync_offered = msg.get("sync_protocols")
+        if sync_offered is None:
+            sync_offered = (
+                msg.get("sync_protocol")
+                or msg.get("sync_protocol_version")
+                or protocols_alias.get("sync")
+                or protocols_alias.get("sync_protocol")
+            )
+        if isinstance(node_offered, str):
+            node_offered = [node_offered]
+        if isinstance(sync_offered, str):
+            sync_offered = [sync_offered]
+        negotiated = negotiate_protocols(node_offered, sync_offered)
+        grants = fresh.get("grants") or {}
+        worker.device_auth_gen = int(fresh.get("auth_gen") or 0)
+        worker.inference_granted = bool(grants.get("inference"))
+        worker.sync_granted = bool(grants.get("sync"))
+        worker.device_name = str(fresh.get("device_name") or worker.device_name)
+        worker.node_protocol = negotiated["node_protocol"]
+        worker.sync_protocol = negotiated["sync_protocol"]
+        worker.hello_done = True
+        try:
+            await worker.websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "hello_ack",
+                        "ok": True,
+                        "mode": PAIRED_MODE,
+                        "paired": True,
+                        "device_id": worker.device_id,
+                        "device_name": worker.device_name,
+                        "device_gen": worker.device_auth_gen,
+                        "account": {
+                            "id": str(fresh.get("account_id") or ""),
+                            "name": str(fresh.get("account_name") or ""),
+                        },
+                        "node_protocol": worker.node_protocol,
+                        "sync_protocol": worker.sync_protocol,
+                        "negotiated": {
+                            "node_protocol": worker.node_protocol,
+                            "sync_protocol": worker.sync_protocol,
+                        },
+                        "protocols": {
+                            "node": worker.node_protocol,
+                            "sync": worker.sync_protocol,
+                        },
+                        "grants": {
+                            "sync": worker.sync_granted,
+                            "inference": worker.inference_granted,
+                        },
+                        "supported": {"node": list(NODE_PROTOCOLS), "sync": list(SYNC_PROTOCOLS)},
+                        "server_time": datetime.now(timezone.utc).isoformat(),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _handle_sync_request(self, worker: WorkerConnection, msg: dict[str, Any]) -> None:
+        request_id = str(msg.get("request_id") or "")
+
+        async def _send_error(code: str, message: str, *, retryable: bool = False) -> None:
+            try:
+                await worker.websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "sync_error",
+                            "request_id": request_id,
+                            "ok": False,
+                            "code": code,
+                            "message": message,
+                            "retryable": bool(retryable),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        if worker.auth_kind != "device" or not worker.device_id:
+            await _send_error("SYNC_NOT_PAIRED", "设备尚未完成配对，拒绝同步")
+            return
+        if not worker.hello_done or worker.sync_protocol != SYNC_PROTOCOL_V1:
+            await _send_error("SYNC_PROTOCOL_NOT_NEGOTIATED", "未协商同步协议 lf-sync/1")
+            return
+        fresh = admin_db.validate_active_device(worker.device_id, user_id=worker.user_id)
+        if not fresh:
+            await _send_error("DEVICE_UNAUTHORIZED", "设备未配对、已撤销或账号代次已失效")
+            return
+        if int(fresh.get("auth_gen") or 0) != int(worker.device_auth_gen):
+            await _send_error("DEVICE_GENERATION_MISMATCH", "设备授权代次已变化")
+            return
+        if not bool((fresh.get("grants") or {}).get("sync")):
+            await _send_error("SYNC_NOT_AUTHORIZED", "本设备未获得同步授权")
+            return
+        ok, code, message = validate_sync_frame_common(msg)
+        if not ok:
+            await _send_error(code, message)
+            return
+        if str(msg.get("device_id") or "") != worker.device_id:
+            await _send_error("SYNC_DEVICE_MISMATCH", "同步帧 device_id 与连接设备不一致")
+            return
+        if int(msg.get("device_gen") or 0) != int(fresh.get("auth_gen") or 0):
+            await _send_error("DEVICE_GENERATION_MISMATCH", "设备授权代次已变化")
+            return
+        if str(msg.get("sync_protocol") or "") != SYNC_PROTOCOL_V1:
+            await _send_error("SYNC_PROTOCOL_NOT_NEGOTIATED", "未协商同步协议 lf-sync/1")
+            return
+        from server import sync_engine
+
+        try:
+            result = await sync_engine.handle_sync_request(
+                user_id=worker.user_id,
+                device_id=worker.device_id,
+                request_id=request_id,
+                body=msg,
+            )
+        except sync_engine.SyncError as exc:
+            await _send_error(exc.code, exc.message, retryable=exc.retryable)
+            return
+        except SyncValidationError as exc:
+            await _send_error(getattr(exc, "code", "SYNC_INVALID_PAYLOAD"), str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("处理同步请求失败: %s", exc, exc_info=True)
+            await _send_error("SYNC_INTERNAL_ERROR", "云端同步处理失败，请稍后重试", retryable=True)
+            return
+        try:
+            for part in frames({"type": "sync_response", "request_id": request_id, "ok": True, "result": result}):
+                await worker.websocket.send_text(part)
+        except ValueError as exc:
+            logger.warning("同步响应分片超限: %s", exc)
+            await _send_error("SYNC_TOO_LARGE", str(exc) or "同步响应超过 64 MiB")
+        except Exception:  # noqa: BLE001
+            pass
 
     async def handle_message(self, worker: WorkerConnection, raw_message: str):
         """处理本地 Worker 发送过来的 WebSocket 消息。"""
@@ -243,6 +662,48 @@ class TunnelManager:
             logger.warning("收到无效 JSON 帧: %s", raw_message[:100])
             return
 
+        if msg.get("type") == "sync_part":
+            if not worker.sync_granted or worker.sync_protocol != SYNC_PROTOCOL_V1:
+                try:
+                    await worker.websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "sync_error",
+                                "request_id": "",
+                                "ok": False,
+                                "code": "SYNC_NOT_AUTHORIZED",
+                                "message": "设备未获分片同步授权",
+                                "retryable": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            try:
+                msg = worker.sync_parts.accept(msg)
+            except ValueError as exc:
+                worker.sync_parts.reset()
+                try:
+                    await worker.websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "sync_error",
+                                "request_id": "",
+                                "ok": False,
+                                "code": "SYNC_INVALID_PART",
+                                "message": str(exc),
+                                "retryable": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            if msg is None:
+                return
         msg_type = msg.get("type")
         worker.last_heartbeat = time.time()
 
@@ -270,287 +731,245 @@ class TunnelManager:
                 pass
             return
 
-        request_id = msg.get("request_id")
-        if not request_id:
+        # 2.1 协议独立协商（节点推理协议与同步协议分开）
+        elif msg_type == "hello":
+            await self._handle_hello(worker, msg)
             return
 
-        queue = worker.pending_requests.get(request_id)
-        if not queue:
-            # 请求可能已超时或取消
-            return
-
-        # 3. 响应启动头信息
-        if msg_type in ("response_start", "start"):
-            status_code = msg.get("status_code", 200)
-            headers = msg.get("headers", {})
-            worker.response_metadata[request_id] = {
-                "status_code": status_code,
-                "headers": headers,
-            }
-            await queue.put(("start", {"status_code": status_code, "headers": headers}))
-
-        # 4. 响应数据块 Chunk
-        elif msg_type in ("chunk", "response_chunk"):
-            data = msg.get("data", "")
-            is_base64 = msg.get("is_base64", False)
-            if is_base64 and isinstance(data, str):
-                try:
-                    raw_bytes = base64.b64decode(data)
-                except Exception:
-                    raw_bytes = data.encode("utf-8")
-            elif isinstance(data, str):
-                raw_bytes = data.encode("utf-8")
-            elif isinstance(data, bytes):
-                raw_bytes = data
-            else:
-                raw_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
-
-            await queue.put(("chunk", raw_bytes))
-
-        # 5. 响应结束
-        elif msg_type in ("end", "response_end"):
-            status_code = msg.get("status_code", 200)
-            headers = msg.get("headers", {})
-            await queue.put(("end", {"status_code": status_code, "headers": headers}))
-
-        # 6. 响应异常
-        elif msg_type in ("error", "response_error"):
-            detail = msg.get("detail", msg.get("error", "本地处理发生未知异常"))
-            status_code = msg.get("status_code") or 500
+        # 2.15 专用同步协议请求（复用设备连接，授权/代次/协议分别校验）
+        elif msg_type == "sync_request":
+            tenant_activity.enter(worker.user_id)
             try:
-                status_code = int(status_code)
-            except (TypeError, ValueError):
-                status_code = 500
-            if not (400 <= status_code < 600):
-                status_code = 500
-            await queue.put(("error", {"detail": str(detail), "status_code": status_code}))
+                await self._handle_sync_request(worker, msg)
+            finally:
+                tenant_activity.leave(worker.user_id)
+            return
 
-    async def _send_cancel(self, worker: "WorkerConnection", request_id: str) -> None:
-        """向本地 worker 下发取消帧：下游断连/超时后本地中止生成，不再空烧 token。"""
-        try:
-            await worker.websocket.send_text(
-                json.dumps({"type": "cancel", "request_id": request_id})
-            )
-        except Exception:
-            pass
+        # 2.2 专用推理协议回传帧
+        elif msg_type in (
+            "infer_start",
+            "infer_delta",
+            "infer_usage",
+            "infer_end",
+            "infer_error",
+        ):
+            request_id = str(msg.get("request_id") or "")
+            queue = worker.pending_infer.get(request_id)
+            if not queue:
+                # 已取消/超时/重连前的迟到帧直接丢弃，不重放
+                return
+            if msg_type == "infer_start":
+                return
+            if msg_type == "infer_delta":
+                text = msg.get("text")
+                if isinstance(text, str) and text:
+                    await queue.put(("delta", text))
+                return
+            if msg_type == "infer_usage":
+                usage = msg.get("usage")
+                if isinstance(usage, dict):
+                    await queue.put(("usage", usage))
+                return
+            if msg_type == "infer_end":
+                await queue.put(("end", msg))
+                return
+            # infer_error
+            await queue.put(("remote_error", msg))
+            return
 
-    async def dispatch_request(
+        if msg_type in ("request", "response_start", "start", "chunk", "response_chunk", "end", "response_end", "error", "response_error"):
+            logger.debug("忽略已下线的旧 HTTP 隧道帧: type=%s", msg_type)
+            return
+
+    async def dispatch_inference(
         self,
-        method: str,
-        path: str,
-        headers: Optional[dict[str, str]] = None,
-        query_params: Optional[dict[str, Any]] = None,
-        body: Any = None,
+        *,
+        user_id: str,
+        payload: dict[str, Any],
         timeout: float = 180.0,
-        meta_out: Optional[dict[str, Any]] = None,
-        user_id: Optional[str] = None,
-    ) -> AsyncIterator[bytes]:
-        """将请求打包通过 WebSocket 派发给本地 Worker，并以异步迭代器流式返回字节块。
+    ) -> AsyncIterator[dict[str, Any]]:
+        """通过专用推理协议下发一次生成请求并流式产出事件（不重放、不走 HTTP）。"""
+        try:
+            clean_payload = sanitize_inference_payload(payload)
+        except ValueError as exc:
+            raise InferenceUnavailableError("推理请求不符合专用协议白名单", str(exc)) from exc
 
-        适配 FastAPI 的 StreamingResponse。
-
-        meta_out：可选的元信息回填字典。Worker 回传的响应头（"start"/"end" 帧）会写入
-        {"status_code": int, "headers": dict}；流式调用方可忽略，聚合调用方（dispatch_full）
-        依赖它还原本地真实 HTTP 状态码。
-        """
-        worker = self.get_active_worker(user_id)
+        worker = self.get_inference_worker(user_id)
         if not worker:
-            raise WorkerOfflineError("本地 AI 节点未连接，请启动本地 LearnFlow 客户端并在设置中开启中转。")
+            raise InferenceUnavailableError(
+                "没有已授权且在线的本地推理节点",
+                "需要配对设备、开启推理授权并完成节点协议协商",
+            )
+        fresh = admin_db.validate_active_device(
+            worker.device_id,
+            expected_gen=worker.device_auth_gen,
+            user_id=worker.user_id,
+        )
+        if not fresh or not bool((fresh.get("grants") or {}).get("inference")):
+            raise InferenceUnavailableError("本地推理授权已失效", "设备已撤销或推理授权已关闭")
 
         request_id = uuid.uuid4().hex
         queue: asyncio.Queue = asyncio.Queue()
-        worker.pending_requests[request_id] = queue
-
-        # 处理 body 内容
-        body_str: Optional[str] = None
-        is_body_b64 = False
-        if body is not None:
-            if isinstance(body, bytes):
-                try:
-                    body_str = body.decode("utf-8")
-                except UnicodeDecodeError:
-                    body_str = base64.b64encode(body).decode("ascii")
-                    is_body_b64 = True
-            elif isinstance(body, str):
-                body_str = body
-            else:
-                body_str = json.dumps(body, ensure_ascii=False)
-
-        # 过滤敏感请求头，保留重要业务头
-        safe_headers = {}
-        if headers:
-            for k, v in headers.items():
-                k_lower = k.lower()
-                if k_lower not in ("host", "content-length", "connection") and k_lower not in _FORWARDED_HEADERS:
-                    safe_headers[k] = v
-
-        request_payload = {
-            "type": "request",
+        worker.pending_infer[request_id] = queue
+        frame = {
+            "type": "infer_request",
             "request_id": request_id,
-            "method": method.upper(),
-            "path": path,
-            "headers": safe_headers,
-            "query_params": query_params or {},
-            "body": body_str,
-            "is_body_b64": is_body_b64,
+            "device_id": worker.device_id,
+            "device_gen": worker.device_auth_gen,
+            "payload": clean_payload,
         }
-
-        try:
-            await worker.websocket.send_text(json.dumps(request_payload, ensure_ascii=False))
-        except Exception as e:
-            worker.pending_requests.pop(request_id, None)
-            worker.response_metadata.pop(request_id, None)
-            raise WorkerOfflineError(f"向本地节点下发请求失败: {e}") from e
-
-        # 流式读取队列中的数据并 yield 出来
         finished = False
         try:
+            try:
+                await worker.websocket.send_text(json.dumps(frame, ensure_ascii=False))
+            except Exception as exc:  # noqa: BLE001
+                raise InferenceDisconnectedError(
+                    "向本地推理节点发送请求失败", str(exc)
+                ) from exc
             while True:
                 try:
-                    event_type, payload = await asyncio.wait_for(queue.get(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    # 下发取消帧让本地中止任务（v0.5.3 体检 P3：本地不再继续烧 token）
-                    await self._send_cancel(worker, request_id)
+                    event_type, data = await asyncio.wait_for(queue.get(), timeout=timeout)
+                except asyncio.TimeoutError as exc:
+                    try:
+                        await worker.websocket.send_text(
+                            json.dumps({"type": "infer_cancel", "request_id": request_id})
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                     finished = True
-                    raise WorkerRequestTimeoutError(f"等待本地节点响应超时 ({timeout}s)")
-
-                if event_type == "chunk":
-                    yield payload
+                    raise InferenceTimeoutError(
+                        "等待本地推理节点响应超时", f"timeout={timeout}s"
+                    ) from exc
+                if event_type == "delta":
+                    yield {"type": "delta", "text": str(data)}
+                elif event_type == "usage":
+                    yield {"type": "usage", "usage": data}
                 elif event_type == "end":
-                    if meta_out is not None:
-                        meta_out["status_code"] = payload.get("status_code", 200)
-                        meta_out["headers"] = payload.get("headers", {}) or {}
                     finished = True
-                    break
-                elif event_type == "error":
-                    # issue 14：区分流式/普通响应——流式仍下发 SSE error 事件；
-                    # 普通请求（dispatch_full）据 meta_out["error"] 聚合为非 2xx JSON 错误。
-                    if isinstance(payload, dict):
-                        err_detail = str(payload.get("detail") or "本地处理发生未知异常")
-                        err_status = int(payload.get("status_code") or 500)
-                    else:
-                        err_detail = str(payload)
-                        err_status = 500
-                    if meta_out is not None:
-                        meta_out["error"] = err_detail
-                        meta_out["status_code"] = err_status
-                    err_text = f"data: {{\"type\":\"error\",\"detail\":{json.dumps(err_detail)}}}\n\n"
-                    yield err_text.encode("utf-8")
+                    status = str(data.get("status") or "ok")
+                    if status == "cancelled":
+                        raise InferenceDisconnectedError(
+                            "本地推理已取消（结果未知，不会自动重放）",
+                            f"request_id={request_id}",
+                            code="NODE_INFERENCE_CANCELLED",
+                        )
+                    yield {
+                        "type": "end",
+                        "content": str(data.get("content") or ""),
+                        "tool_calls": data.get("tool_calls") if isinstance(data.get("tool_calls"), list) else [],
+                        "usage": data.get("usage") if isinstance(data.get("usage"), dict) else {},
+                        "usage_estimated": bool(data.get("usage_estimated")),
+                        "status": status,
+                    }
+                    return
+                elif event_type == "remote_error":
                     finished = True
-                    break
-                elif event_type == "start":
-                    if meta_out is not None:
-                        meta_out["status_code"] = payload.get("status_code", 200)
-                        meta_out["headers"] = payload.get("headers", {}) or {}
-                    # 元信息已记录，继续等待 chunk
-                    continue
+                    code = str(data.get("code") or "NODE_INFERENCE_ERROR")
+                    message = str(data.get("message") or "本地推理失败")
+                    detail = str(data.get("detail") or "")
+                    raise InferenceRemoteError(message, detail, code=code)
+                elif event_type == "fatal":
+                    finished = True
+                    code = str(data.get("code") or "NODE_INFERENCE_ERROR")
+                    message = str(data.get("message") or "本地推理节点不可用")
+                    detail = str(data.get("detail") or "")
+                    raise InferenceDisconnectedError(message, detail, code=code)
         finally:
-            worker.pending_requests.pop(request_id, None)
-            worker.response_metadata.pop(request_id, None)
-            # 仅在下游提前断连/异常未正常结束时通知本地取消任务
+            worker.pending_infer.pop(request_id, None)
             if not finished:
-                await self._send_cancel(worker, request_id)
-
-    async def dispatch_full(
-        self,
-        method: str,
-        path: str,
-        headers: Optional[dict[str, str]] = None,
-        query_params: Optional[dict[str, Any]] = None,
-        body: Any = None,
-        timeout: float = 60.0,
-        user_id: Optional[str] = None,
-    ) -> tuple[int, dict[str, str], bytes]:
-        """对于普通非流式 REST 请求，聚合全部返回结果。
-        返回 (status_code, headers, body_bytes)。
-        """
-        worker = self.get_active_worker(user_id)
-        if not worker:
-            raise WorkerOfflineError("本地 AI 节点未连接，请启动本地 LearnFlow 客户端。")
-
-        meta: dict[str, Any] = {}
-        chunks: list[bytes] = []
-
-        async for chunk in self.dispatch_request(
-            method=method,
-            path=path,
-            headers=headers,
-            query_params=query_params,
-            body=body,
-            timeout=timeout,
-            meta_out=meta,
-            user_id=user_id,
-        ):
-            chunks.append(chunk)
-
-        full_body = b"".join(chunks)
-        # issue 14：本地错误帧（error frame）不能返回 HTTP 200 + SSE 文本。
-        # 普通 REST 请求聚合时若收到 error 帧，返回明确的非 2xx 状态码与可解析 JSON 错误。
-        if meta.get("error"):
-            err_status = int(meta.get("status_code") or 500)
-            if not (400 <= err_status < 600):
-                err_status = 500
-            detail = str(meta.get("error") or "本地处理发生未知异常")
-            json_body = json.dumps({"detail": detail, "error": detail}, ensure_ascii=False).encode("utf-8")
-            return err_status, {"content-type": "application/json; charset=utf-8"}, json_body
-        # 还原本地 Worker 回传的真实状态码与响应头（此前硬编码 200，
-        # 导致本地 403/401 等错误体被云端以 200 包裹，前端把错误体当业务数据渲染直接崩溃）
-        resp_status = meta.get("status_code", 200)
-        resp_headers = {
-            k: v
-            for k, v in (meta.get("headers") or {}).items()
-            if k.lower() not in _DROP_RESPONSE_HEADERS
-        }
-        return resp_status, resp_headers, full_body
+                try:
+                    await worker.websocket.send_text(
+                        json.dumps({"type": "infer_cancel", "request_id": request_id})
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 tunnel_manager = TunnelManager()
 
 
 async def handle_relay_websocket(websocket: WebSocket):
-    """WebSocket /ws/relay 核心端点处理函数（必须使用有效的用户 API key）。"""
-    token = websocket.query_params.get("token", "")
-    if not token:
-        token = websocket.headers.get("x-server-token") or websocket.headers.get("x-access-token", "")
-    if not token:
-        cookie_str = websocket.headers.get("cookie", "")
-        for part in cookie_str.split(";"):
-            part = part.strip()
-            if part.startswith("lf_server_token="):
-                token = urllib.parse.unquote(part[16:]).strip()
-                break
-            elif part.startswith("lf_token="):
-                token = urllib.parse.unquote(part[9:]).strip()
-                break
+    """WebSocket /ws/relay 核心端点处理函数。
 
-    user = admin_db.get_api_user_by_key(token) if token else None
-    if not user or not user.get("enabled"):
-        logger.warning("本地 Worker 鉴权失败，拒绝连接")
-        await websocket.close(code=4401, reason="Unauthorized token")
-        return
-
-    user_id = str(user["id"])
+    支持两种身份：
+    - 已配对设备：固定 device_id + device_secret（校验账号启用、账号代次、设备代次），
+      完成节点协议/同步协议独立协商后仅可经授权使用专用推理协议；
+    - 兼容未配对节点：仍可用账号 API key 连接，但只允许注册与心跳，不接收业务请求。
+    """
     client_ip = websocket.client.host if websocket.client else ""
-    admin_db.touch_api_user_last_used(user_id, ip=client_ip, force=True)
+    device_id = (websocket.headers.get("x-device-id") or "").strip()
+    device_secret = (websocket.headers.get("x-device-token") or "").strip()
+    auth_kind = "legacy_unpaired"
+    device: Optional[dict[str, Any]] = None
+    user_id = ""
+
+    if device_id or device_secret:
+        device = admin_db.verify_device_credentials(device_id, device_secret)
+        if not device:
+            logger.warning("配对设备鉴权失败，拒绝连接: device_id=%s", device_id[:64])
+            await websocket.close(code=4401, reason="Unauthorized device")
+            return
+        auth_kind = "device"
+        user_id = str(device.get("account_id") or "")
+        admin_db.touch_api_user_last_used(user_id, ip=client_ip, force=True)
+        admin_db.touch_device_last_seen(device_id, ip=client_ip)
+    else:
+        token = websocket.query_params.get("token", "")
+        if not token:
+            token = websocket.headers.get("x-server-token") or websocket.headers.get("x-access-token", "")
+        if not token:
+            cookie_str = websocket.headers.get("cookie", "")
+            for part in cookie_str.split(";"):
+                part = part.strip()
+                if part.startswith("lf_server_token="):
+                    token = urllib.parse.unquote(part[16:]).strip()
+                    break
+                elif part.startswith("lf_token="):
+                    token = urllib.parse.unquote(part[9:]).strip()
+                    break
+
+        user = admin_db.get_api_user_by_key(token) if token else None
+        if not user or not user.get("enabled"):
+            logger.warning("本地 Worker 鉴权失败，拒绝连接")
+            await websocket.close(code=4401, reason="Unauthorized token")
+            return
+        user_id = str(user["id"])
+        admin_db.touch_api_user_last_used(user_id, ip=client_ip, force=True)
 
     await websocket.accept()
+
+    if auth_kind == "device" and device:
+        # 同一固定设备重连时替换旧连接，旧连接在途推理不重放
+        await tunnel_manager.disconnect_device(
+            device_id, reason="replaced by new connection", close_code=4409
+        )
 
     # 提取客户端元信息
     client_info = {
         "client_id": websocket.query_params.get("client_id", "learnflow-local"),
         "client_name": websocket.query_params.get("client_name", "本地 LearnFlow 节点"),
         "version": websocket.query_params.get("version", "1.0.0"),
+        "auth_kind": auth_kind,
+        "paired": bool(device),
+        "device_id": device_id if device else "",
+        "device_name": str((device or {}).get("device_name") or websocket.query_params.get("client_name", "")),
+        "device_auth_gen": int((device or {}).get("auth_gen") or 0),
+        "inference_granted": bool(((device or {}).get("grants") or {}).get("inference")),
+        "sync_granted": bool(((device or {}).get("grants") or {}).get("sync")),
     }
 
     worker = await tunnel_manager.register(websocket, client_info, user_id=user_id)
 
-    # 发送连接建立确认帧
+    # 发送连接建立确认帧（兼容既有客户端先收 registered 的顺序）
     try:
         await websocket.send_text(
             json.dumps({
                 "type": "registered",
                 "status": "ok",
                 "worker_id": worker.worker_id,
+                "paired": bool(device),
+                "auth_kind": auth_kind,
+                "device_id": worker.device_id,
                 "server_time": datetime.now(timezone.utc).isoformat(),
             })
         )

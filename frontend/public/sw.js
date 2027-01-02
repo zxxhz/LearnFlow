@@ -1,9 +1,10 @@
-// LearnFlow PWA Service Worker
-// 缓存名随版本 bump：发版 bump 版本号时同步更新此处，激活时自动清掉旧缓存
-const CACHE_NAME = "learnflow-v0.6.8";
+// LearnFlow Web PWA Service Worker
+// 缓存名绑定 Web 构建标识（构建时由 Vite 插件替换 __LF_WEB_BUILD__）
+// 仅缓存明确允许的静态资源；激活清理仅限本应用缓存名前缀，不删除同源其他缓存。
+const CACHE_PREFIX = "learnflow-web-";
+const CACHE_NAME = CACHE_PREFIX + "__LF_WEB_BUILD__";
 
-// 自动推导部署基路径（来自 SW 脚本自身地址）：
-// /sw.js -> "/"，/app/sw.js -> "/app/"；同时兼容根路径与子路径部署。
+// 自动推导部署基路径（来自 SW 脚本自身地址）：/app/sw.js -> "/app/"
 const BASE = new URL("./", self.location.href).pathname;
 const INDEX_URL = BASE + "index.html";
 
@@ -11,13 +12,38 @@ const PRECACHE_URLS = [
   BASE,
   INDEX_URL,
   BASE + "manifest.webmanifest",
-  BASE + "favicon.ico",
   BASE + "icons/icon-192.png",
   BASE + "icons/icon-512.png",
+  BASE + "icons/icon-maskable-512.png",
   BASE + "icons/apple-touch-icon.png",
 ];
 
-// 1. 安装时预缓存基础核心资源（容错：受鉴权保护的页面返回 401 时跳过，不阻断 SW 安装）
+// 认证、管理、接口与隧道请求一律直通网络，绝不缓存或拦截
+const PRIVATE_PATH_PREFIXES = ["/api/", "/auth/", "/admin/", "/ws/"];
+
+function isPrivatePath(pathname) {
+  return PRIVATE_PATH_PREFIXES.some(
+    (prefix) => pathname === prefix.slice(0, -1) || pathname.startsWith(prefix)
+  );
+}
+
+function isCacheableStatic(pathname) {
+  if (pathname === BASE || pathname === INDEX_URL) return true;
+  if (pathname === BASE + "manifest.webmanifest") return true;
+  if (pathname === BASE + "favicon.ico") return true;
+  if (pathname.startsWith(BASE + "assets/")) return true;
+  if (pathname.startsWith(BASE + "icons/")) return true;
+  return false;
+}
+
+function isNavigationAsset(pathname) {
+  return pathname === BASE || pathname === INDEX_URL;
+}
+
+function matchOwnCache(key) {
+  return caches.open(CACHE_NAME).then((cache) => cache.match(key));
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
@@ -25,7 +51,7 @@ self.addEventListener("install", (event) => {
       .then((cache) =>
         Promise.allSettled(
           PRECACHE_URLS.map((url) =>
-            fetch(url, { credentials: "same-origin" }).then((res) => {
+            fetch(url, { credentials: "same-origin", cache: "no-store" }).then((res) => {
               if (res && res.ok) return cache.put(url, res);
               return undefined;
             })
@@ -36,7 +62,6 @@ self.addEventListener("install", (event) => {
   );
 });
 
-// 2. 激活时清理旧版本缓存
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
@@ -44,7 +69,7 @@ self.addEventListener("activate", (event) => {
       .then((cacheNames) =>
         Promise.all(
           cacheNames
-            .filter((name) => name !== CACHE_NAME)
+            .filter((name) => name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME)
             .map((name) => caches.delete(name))
         )
       )
@@ -52,103 +77,86 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-// 3. 请求代理策略
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // 只处理同源 GET 请求；所有 API 请求与非 GET 请求直通网络
   if (request.method !== "GET" || url.origin !== self.location.origin) {
     return;
   }
 
-  // API 路由绝不走静态缓存（避免答题/学习记录/Token 等动态状态被拦截）
-  // API 始终挂载在站点根 /api/，不随前端部署基路径变化
-  if (url.pathname.startsWith("/api/")) {
+  if (isPrivatePath(url.pathname)) {
     return;
   }
 
-  // 只接管当前应用基路径下的请求（/app/ 部署时忽略站点根其他路径）
-  // 兼容子路径无尾斜杠访问（/app 也属于 /app/ 应用）
+  // 只接管当前应用基路径下的请求
   const baseNoSlash = BASE.length > 1 ? BASE.slice(0, -1) : "";
   if (url.pathname !== baseNoSlash && !url.pathname.startsWith(BASE)) {
     return;
   }
 
-  // 页面导航请求（HTML）：网络优先，网络失败或 5xx 时回落到缓存 index.html
+  // 页面导航：始终网络优先，不缓存带身份或深链接的响应；离线时回落到应用壳
   if (request.mode === "navigate") {
-    // 导航 URL 常携带 token 等敏感 query：缓存键统一剥掉 search，
-    // 避免访问令牌随 URL 落盘；命中/回落查找同样按无 query 键匹配
-    const cleanUrl = new URL(request.url);
-    cleanUrl.search = "";
-    const cleanRequest = new Request(cleanUrl.href);
     event.respondWith(
       fetch(request)
-        .then(async (response) => {
-          if (response && response.status === 200) {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(cleanRequest, clone));
-            return response;
-          }
+        .then((response) => {
           if (response && response.status >= 500) {
-            // 服务端 5xx（如后端重启瞬间）：同样回落缓存，而非把错误页直接渲染给用户
-            const cached = (await caches.match(cleanRequest)) || (await caches.match(INDEX_URL));
-            if (cached) return cached;
+            return matchOwnCache(INDEX_URL).then((cached) => cached || response);
           }
           return response;
         })
         .catch(async () => {
-          const cached = await caches.match(cleanRequest);
+          const cached = await matchOwnCache(INDEX_URL);
           if (cached) return cached;
-          return caches.match(INDEX_URL);
+          return matchOwnCache(BASE);
         })
     );
     return;
   }
 
-  // 静态打包资源（基路径下的 assets/*、icons/* 等带 hash 资产）：缓存优先 + 后台更新
-  if (
-    url.pathname.startsWith(BASE + "assets/") ||
-    url.pathname.startsWith(BASE + "icons/")
-  ) {
-    event.respondWith(
-      caches.match(request).then((cachedResponse) => {
-        if (cachedResponse) {
-          // 异步刷新缓存
-          fetch(request)
-            .then((networkResponse) => {
-              if (networkResponse && networkResponse.status === 200) {
-                caches.open(CACHE_NAME).then((cache) =>
-                  cache.put(request, networkResponse)
-                );
-              }
-            })
-            .catch(() => {});
-          return cachedResponse;
-        }
+  if (!isCacheableStatic(url.pathname)) {
+    return;
+  }
 
-        return fetch(request).then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200) {
-            const clone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+  // 应用壳文件：网络优先，失败回落缓存
+  if (isNavigationAsset(url.pathname) || url.pathname === BASE + "manifest.webmanifest") {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.ok) {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname, clone));
           }
-          return networkResponse;
-        });
-      })
+          return response;
+        })
+        .catch(() => matchOwnCache(url.pathname))
     );
     return;
   }
 
-  // 其余同源静态资源：网络优先，回落缓存
+  // 带版本/哈希的静态资源：缓存优先 + 后台刷新
   event.respondWith(
-    fetch(request)
-      .then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200) {
+    matchOwnCache(request).then((cachedResponse) => {
+      if (cachedResponse) {
+        fetch(request)
+          .then((networkResponse) => {
+            if (networkResponse && networkResponse.ok) {
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(request, networkResponse));
+            }
+          })
+          .catch(() => {});
+        return cachedResponse;
+      }
+
+      return fetch(request).then((networkResponse) => {
+        if (networkResponse && networkResponse.ok) {
           const clone = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
         }
         return networkResponse;
-      })
-      .catch(() => caches.match(request))
+      });
+    })
   );
 });

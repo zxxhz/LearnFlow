@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -135,9 +137,52 @@ class AdminDatabase:
                     key_created_at TEXT NOT NULL,
                     last_used_at TEXT,
                     last_used_ip TEXT NOT NULL DEFAULT '',
-                    rotated_at TEXT
+                    rotated_at TEXT,
+                    session_gen INTEGER NOT NULL DEFAULT 1,
+                    deleting INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_api_users_key_hash ON api_users(key_hash);
+
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_hash TEXT NOT NULL UNIQUE,
+                    user_id TEXT NOT NULL,
+                    session_gen INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    last_seen_at TEXT,
+                    revoked_at TEXT,
+                    ip TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+
+                CREATE TABLE IF NOT EXISTS paired_devices (
+                    device_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    secret_hash TEXT NOT NULL,
+                    auth_gen INTEGER NOT NULL DEFAULT 1,
+                    sync_granted INTEGER NOT NULL DEFAULT 0,
+                    inference_granted INTEGER NOT NULL DEFAULT 0,
+                    account_session_gen INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    paired_at TEXT NOT NULL,
+                    last_seen_at TEXT,
+                    last_seen_ip TEXT NOT NULL DEFAULT '',
+                    revoked_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_paired_devices_user ON paired_devices(user_id);
+
+                CREATE TABLE IF NOT EXISTS device_pairing_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT,
+                    claimed_device_id TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_device_pairing_codes_user ON device_pairing_codes(user_id);
 
                 CREATE TABLE IF NOT EXISTS site_settings (
                     key TEXT PRIMARY KEY,
@@ -161,8 +206,33 @@ class AdminDatabase:
                     last_failed_at REAL NOT NULL DEFAULT 0,
                     locked_until REAL NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS deletion_manifest (
+                    user_id TEXT PRIMARY KEY,
+                    user_name TEXT NOT NULL DEFAULT '',
+                    deleted_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tenant_upgrade_failures (
+                    user_id TEXT PRIMARY KEY,
+                    failed_at TEXT NOT NULL,
+                    from_version TEXT NOT NULL DEFAULT '',
+                    target_version TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    backup_path TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
+            # 老库幂等补列（SQLite CREATE TABLE IF NOT EXISTS 不会为既有表追加新列）
+            for alter_sql in (
+                "ALTER TABLE api_users ADD COLUMN session_gen INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE api_users ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0",
+            ):
+                try:
+                    conn.execute(alter_sql)
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
         self.reload_cache()
 
     def reload_cache(self) -> None:
@@ -412,6 +482,7 @@ class AdminDatabase:
 
     # ---------------- API 用户与 Key ----------------
     def _user_public(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "id": row["id"],
             "name": row["name"],
@@ -423,6 +494,8 @@ class AdminDatabase:
             "last_used_at": row["last_used_at"],
             "last_used_ip": row["last_used_ip"],
             "rotated_at": row["rotated_at"],
+            "session_gen": int(row["session_gen"]) if "session_gen" in keys and row["session_gen"] is not None else 1,
+            "deleting": bool(row["deleting"]) if "deleting" in keys else False,
         }
 
     def list_api_users(self) -> list[dict[str, Any]]:
@@ -448,6 +521,7 @@ class AdminDatabase:
             ).fetchone()
             if not row:
                 return None
+            keys = row.keys()
             return {
                 "id": row["id"],
                 "name": row["name"],
@@ -457,6 +531,8 @@ class AdminDatabase:
                 "created_at": row["created_at"],
                 "key_created_at": row["key_created_at"],
                 "last_used_at": row["last_used_at"],
+                "session_gen": int(row["session_gen"]) if "session_gen" in keys and row["session_gen"] is not None else 1,
+                "deleting": bool(row["deleting"]) if "deleting" in keys else False,
             }
 
     def key_hash_exists(self, key_hash: str) -> bool:
@@ -494,9 +570,21 @@ class AdminDatabase:
         if enabled is not None:
             fields.append("enabled = ?")
             values.append(1 if enabled else 0)
-        if fields:
-            values.append(user_id)
-            with self._get_connection() as conn:
+        with self._get_connection() as conn:
+            if enabled is False:
+                # 禁用与撤销会话必须同一事务完成
+                fields.append("session_gen = session_gen + 1")
+                values.append(user_id)
+                conn.execute(
+                    f"UPDATE api_users SET {', '.join(fields)} WHERE id = ?", values
+                )
+                now = now_iso()
+                conn.execute(
+                    "UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                    (now, user_id),
+                )
+            elif fields:
+                values.append(user_id)
                 conn.execute(
                     f"UPDATE api_users SET {', '.join(fields)} WHERE id = ?", values
                 )
@@ -506,20 +594,534 @@ class AdminDatabase:
         now = now_iso()
         with self._get_connection() as conn:
             conn.execute(
-                "UPDATE api_users SET key_hash = ?, key_prefix = ?, key_created_at = ?, rotated_at = ? WHERE id = ?",
+                "UPDATE api_users SET key_hash = ?, key_prefix = ?, key_created_at = ?, rotated_at = ?, "
+                "session_gen = session_gen + 1 WHERE id = ?",
                 (key_hash, key_prefix, now, now, user_id),
             )
-            self._last_touch.pop(user_id, None)
+            conn.execute(
+                "UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (now, user_id),
+            )
+        self._last_touch.pop(user_id, None)
         return self.get_api_user_by_id(user_id)
 
-    def delete_api_user(self, user_id: str) -> bool:
+    # ---------------- 用户会话（HttpOnly 不透明 Cookie + session_gen 撤销） ----------------
+    def create_user_session(
+        self,
+        user_id: str,
+        session_gen: int,
+        ip: str = "",
+        user_agent: str = "",
+        ttl_seconds: int = 2592000,
+    ) -> str:
+        raw = "lfs_" + secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        expires = datetime.fromtimestamp(now.timestamp() + int(ttl_seconds), timezone.utc).isoformat()
         with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO user_sessions "
+                "(session_hash, user_id, session_gen, created_at, expires_at, last_seen_at, revoked_at, ip, user_agent) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                (
+                    hash_api_key(raw),
+                    user_id,
+                    int(session_gen),
+                    now.isoformat(),
+                    expires,
+                    now.isoformat(),
+                    (ip or "")[:128],
+                    (user_agent or "")[:300],
+                ),
+            )
+        return raw
+
+    def get_active_user_session(self, raw_token: str) -> Optional[dict[str, Any]]:
+        if not raw_token:
+            return None
+        token_hash = hash_api_key(raw_token)
+        now = now_iso()
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT s.*, u.name AS user_name, u.enabled AS user_enabled, u.deleting AS user_deleting, "
+                "u.session_gen AS user_session_gen "
+                "FROM user_sessions s JOIN api_users u ON u.id = s.user_id "
+                "WHERE s.session_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if not row:
+                return None
+            if row["revoked_at"] is not None:
+                return None
+            if str(row["expires_at"]) <= now:
+                return None
+            if not bool(row["user_enabled"]):
+                return None
+            if bool(row["user_deleting"]):
+                return None
+            if int(row["session_gen"]) != int(row["user_session_gen"]):
+                return None
+            conn.execute(
+                "UPDATE user_sessions SET last_seen_at = ? WHERE id = ?", (now, row["id"])
+            )
+            return {
+                "session_id": int(row["id"]),
+                "user_id": str(row["user_id"]),
+                "user_name": str(row["user_name"] or ""),
+                "session_gen": int(row["session_gen"]),
+                "expires_at": str(row["expires_at"]),
+            }
+
+    def revoke_user_session(self, raw_token: str) -> bool:
+        if not raw_token:
+            return False
+        token_hash = hash_api_key(raw_token)
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "UPDATE user_sessions SET revoked_at = ? WHERE session_hash = ? AND revoked_at IS NULL",
+                (now_iso(), token_hash),
+            )
+            return cur.rowcount > 0
+
+    def revoke_all_user_sessions(self, user_id: str) -> int:
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (now_iso(), user_id),
+            )
+            return int(cur.rowcount or 0)
+
+    def bump_user_session_gen(self, user_id: str) -> int:
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE api_users SET session_gen = session_gen + 1 WHERE id = ?", (user_id,)
+            )
+            row = conn.execute(
+                "SELECT session_gen FROM api_users WHERE id = ?", (user_id,)
+            ).fetchone()
+            return int(row["session_gen"]) if row else 0
+
+    def mark_api_user_deleting(self, user_id: str) -> None:
+        now = now_iso()
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE api_users SET deleting = 1, enabled = 0, session_gen = session_gen + 1 WHERE id = ?",
+                (user_id,),
+            )
+            conn.execute(
+                "UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (now, user_id),
+            )
+
+    def delete_api_user(self, user_id: str) -> bool:
+        existing = self.get_api_user_by_id(user_id)
+        with self._get_connection() as conn:
+            if existing is not None:
+                conn.execute(
+                    "INSERT INTO deletion_manifest (user_id, user_name, deleted_at) "
+                    "VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                    " user_name = excluded.user_name, deleted_at = excluded.deleted_at",
+                    (user_id, str(existing.get("name") or ""), now_iso()),
+                )
             cur = conn.execute("DELETE FROM api_users WHERE id = ?", (user_id,))
             deleted = cur.rowcount > 0
+            conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM paired_devices WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM device_pairing_codes WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM tenant_upgrade_failures WHERE user_id = ?", (user_id,))
         if deleted:
             with self._touch_lock:
                 self._last_touch.pop(user_id, None)
+            try:
+                self._write_deletion_manifest_file()
+            except Exception:  # noqa: BLE001
+                logger.warning("写入 deletion_manifest.json 失败", exc_info=True)
         return deleted
+
+    # ---------------- 可靠删除清单与升级失败隔离 ----------------
+    def _deletion_manifest_path(self) -> Path:
+        return Path(self.db_path).resolve().parent / "deletion_manifest.json"
+
+    def _write_deletion_manifest_file(self) -> None:
+        entries = self.list_deletion_manifest()
+        payload = {
+            "format": "learnflow-deletion-manifest-v1",
+            "entries": entries,
+        }
+        path = self._deletion_manifest_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+    def record_deletion_manifest(
+        self, user_id: str, user_name: str = "", deleted_at: Optional[str] = None
+    ) -> None:
+        now = deleted_at or now_iso()
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO deletion_manifest (user_id, user_name, deleted_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                " user_name = excluded.user_name, deleted_at = excluded.deleted_at",
+                (str(user_id), str(user_name or ""), now),
+            )
+        self._write_deletion_manifest_file()
+
+    def list_deletion_manifest(self) -> list[dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT user_id, user_name, deleted_at FROM deletion_manifest "
+                "ORDER BY deleted_at ASC, user_id ASC"
+            ).fetchall()
+        return [
+            {
+                "user_id": str(r["user_id"]),
+                "user_name": str(r["user_name"] or ""),
+                "deleted_at": str(r["deleted_at"] or ""),
+            }
+            for r in rows
+        ]
+
+    def mark_tenant_upgrade_failed(
+        self,
+        user_id: str,
+        *,
+        from_version: str,
+        target_version: str,
+        error: str,
+        backup_path: str = "",
+    ) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO tenant_upgrade_failures "
+                "(user_id, failed_at, from_version, target_version, error, backup_path) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                " failed_at=excluded.failed_at, from_version=excluded.from_version, "
+                " target_version=excluded.target_version, error=excluded.error, "
+                " backup_path=excluded.backup_path",
+                (
+                    str(user_id),
+                    now_iso(),
+                    str(from_version or ""),
+                    str(target_version or ""),
+                    str(error or "")[:1000],
+                    str(backup_path or ""),
+                ),
+            )
+
+    def clear_tenant_upgrade_failure(self, user_id: str) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "DELETE FROM tenant_upgrade_failures WHERE user_id = ?", (str(user_id),)
+            )
+
+    def get_tenant_upgrade_failure(self, user_id: str) -> Optional[dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM tenant_upgrade_failures WHERE user_id = ?", (str(user_id),)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "user_id": str(row["user_id"]),
+            "failed_at": str(row["failed_at"] or ""),
+            "from_version": str(row["from_version"] or ""),
+            "target_version": str(row["target_version"] or ""),
+            "error": str(row["error"] or ""),
+            "backup_path": str(row["backup_path"] or ""),
+        }
+
+    def list_tenant_upgrade_failures(self) -> list[dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tenant_upgrade_failures ORDER BY failed_at ASC, user_id ASC"
+            ).fetchall()
+        return [
+            {
+                "user_id": str(row["user_id"]),
+                "failed_at": str(row["failed_at"] or ""),
+                "from_version": str(row["from_version"] or ""),
+                "target_version": str(row["target_version"] or ""),
+                "error": str(row["error"] or ""),
+                "backup_path": str(row["backup_path"] or ""),
+            }
+            for row in rows
+        ]
+
+    # ---------------- 配对设备与独立授权（批次 5 首轮） ----------------
+    @staticmethod
+    def _device_public(row: sqlite3.Row, user_name: str = "") -> dict[str, Any]:
+        sync_granted = bool(row["sync_granted"])
+        inference_granted = bool(row["inference_granted"])
+        return {
+            "device_id": str(row["device_id"]),
+            "account_id": str(row["user_id"]),
+            "account_name": str(user_name or ""),
+            "device_name": str(row["device_name"] or ""),
+            "auth_gen": int(row["auth_gen"] or 0),
+            "grants": {
+                "sync": sync_granted,
+                "inference": inference_granted,
+            },
+            "sync_granted": sync_granted,
+            "inference_granted": inference_granted,
+            "account_session_gen": int(row["account_session_gen"] or 0),
+            "created_at": str(row["created_at"] or ""),
+            "paired_at": str(row["paired_at"] or ""),
+            "last_seen_at": row["last_seen_at"],
+            "last_seen_ip": str(row["last_seen_ip"] or ""),
+            "revoked_at": row["revoked_at"],
+        }
+
+    def create_pairing_code(self, user_id: str, ttl_seconds: int = 600) -> dict[str, Any]:
+        """为已认证账号签发一次性、短效、绑定账号的配对码（只存哈希）。"""
+        ttl = max(60, min(int(ttl_seconds), 1800))
+        code = "lfp_" + secrets.token_urlsafe(18)
+        now_dt = datetime.now(timezone.utc)
+        created_at = now_dt.isoformat()
+        expires_at = datetime.fromtimestamp(now_dt.timestamp() + ttl, timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO device_pairing_codes "
+                "(code_hash, user_id, created_at, expires_at, used_at, claimed_device_id) "
+                "VALUES (?, ?, ?, ?, NULL, '')",
+                (hash_api_key(code), user_id, created_at, expires_at),
+            )
+        return {"code": code, "created_at": created_at, "expires_at": expires_at, "ttl_seconds": ttl}
+
+    def claim_pairing_code(
+        self,
+        *,
+        code: str,
+        device_id: str,
+        device_secret_hash: str,
+        device_name: str = "",
+    ) -> tuple[str, Optional[dict[str, Any]]]:
+        """消费配对码并把固定设备身份绑定到该账号；同步/推理授权默认关闭。"""
+        if not code or not device_id or not device_secret_hash:
+            return "invalid", None
+        code_hash = hash_api_key(code)
+        now = now_iso()
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM device_pairing_codes WHERE code_hash = ?", (code_hash,)
+            ).fetchone()
+            if not row:
+                return "invalid", None
+            if row["used_at"] is not None:
+                return "used", None
+            if str(row["expires_at"]) <= now:
+                return "expired", None
+            user_id = str(row["user_id"])
+            user_row = conn.execute(
+                "SELECT * FROM api_users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if not user_row:
+                return "account_unavailable", None
+            if not bool(user_row["enabled"]) or bool(user_row["deleting"]):
+                return "account_unavailable", None
+            existing = conn.execute(
+                "SELECT * FROM paired_devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if (
+                existing is not None
+                and str(existing["user_id"]) != user_id
+                and existing["revoked_at"] is None
+            ):
+                return "device_bound_other", None
+            auth_gen = int(existing["auth_gen"] or 1) + 1 if existing is not None else 1
+            created_at = str(existing["created_at"]) if existing is not None else now
+            conn.execute(
+                "INSERT INTO paired_devices "
+                "(device_id, user_id, device_name, secret_hash, auth_gen, sync_granted, "
+                " inference_granted, account_session_gen, created_at, paired_at, last_seen_at, "
+                " last_seen_ip, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, NULL, '', NULL) "
+                "ON CONFLICT(device_id) DO UPDATE SET "
+                " user_id = excluded.user_id, device_name = excluded.device_name, "
+                " secret_hash = excluded.secret_hash, auth_gen = excluded.auth_gen, "
+                " sync_granted = 0, inference_granted = 0, "
+                " account_session_gen = excluded.account_session_gen, "
+                " paired_at = excluded.paired_at, last_seen_at = NULL, "
+                " last_seen_ip = '', revoked_at = NULL",
+                (
+                    device_id,
+                    user_id,
+                    (device_name or "")[:120],
+                    device_secret_hash,
+                    auth_gen,
+                    int(user_row["session_gen"] or 1),
+                    created_at,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE device_pairing_codes SET used_at = ?, claimed_device_id = ? "
+                "WHERE code_hash = ? AND used_at IS NULL",
+                (now, device_id, code_hash),
+            )
+            dev_row = conn.execute(
+                "SELECT * FROM paired_devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+        if dev_row is None:
+            return "invalid", None
+        return "ok", self._device_public(dev_row, str(user_row["name"] or ""))
+
+    def list_devices(self, user_id: str) -> list[dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT d.*, u.name AS account_name FROM paired_devices d "
+                "JOIN api_users u ON u.id = d.user_id WHERE d.user_id = ? "
+                "ORDER BY d.paired_at DESC",
+                (user_id,),
+            ).fetchall()
+            return [self._device_public(r, str(r["account_name"] or "")) for r in rows]
+
+    def get_device(self, device_id: str) -> Optional[dict[str, Any]]:
+        if not device_id:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT d.*, u.name AS account_name FROM paired_devices d "
+                "JOIN api_users u ON u.id = d.user_id WHERE d.device_id = ?",
+                (device_id,),
+            ).fetchone()
+            return self._device_public(row, str(row["account_name"] or "")) if row else None
+
+    def verify_device_credentials(
+        self, device_id: str, device_secret: str
+    ) -> Optional[dict[str, Any]]:
+        """校验固定设备凭据 + 账号启用状态 + 账号/设备代次；失败返回 None。"""
+        if not device_id or not device_secret:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT d.*, u.name AS account_name, u.enabled AS user_enabled, "
+                "u.deleting AS user_deleting, u.session_gen AS user_session_gen "
+                "FROM paired_devices d JOIN api_users u ON u.id = d.user_id "
+                "WHERE d.device_id = ?",
+                (device_id,),
+            ).fetchone()
+            if not row:
+                return None
+            if row["revoked_at"] is not None:
+                return None
+            if not bool(row["user_enabled"]) or bool(row["user_deleting"]):
+                return None
+            if int(row["account_session_gen"] or 0) != int(row["user_session_gen"] or 0):
+                return None
+            expected_hash = str(row["secret_hash"] or "")
+            actual_hash = hash_api_key(device_secret)
+            try:
+                if not secrets.compare_digest(expected_hash, actual_hash):
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+            device = self._device_public(row, str(row["account_name"] or ""))
+            device["account_session_gen"] = int(row["user_session_gen"] or 0)
+            return device
+
+    def validate_active_device(
+        self, device_id: str, *, expected_gen: Optional[int] = None, user_id: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        """按当前库状态重新校验设备授权与代次（不依赖长连接缓存）。"""
+        if not device_id:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT d.*, u.name AS account_name, u.enabled AS user_enabled, "
+                "u.deleting AS user_deleting, u.session_gen AS user_session_gen "
+                "FROM paired_devices d JOIN api_users u ON u.id = d.user_id "
+                "WHERE d.device_id = ?",
+                (device_id,),
+            ).fetchone()
+            if not row:
+                return None
+            if row["revoked_at"] is not None:
+                return None
+            if not bool(row["user_enabled"]) or bool(row["user_deleting"]):
+                return None
+            if int(row["account_session_gen"] or 0) != int(row["user_session_gen"] or 0):
+                return None
+            if expected_gen is not None and int(row["auth_gen"] or 0) != int(expected_gen):
+                return None
+            if user_id is not None and str(row["user_id"]) != str(user_id):
+                return None
+            device = self._device_public(row, str(row["account_name"] or ""))
+            device["account_session_gen"] = int(row["user_session_gen"] or 0)
+            return device
+
+    def update_device_grants(
+        self,
+        user_id: str,
+        device_id: str,
+        *,
+        sync: Optional[bool] = None,
+        inference: Optional[bool] = None,
+    ) -> Optional[dict[str, Any]]:
+        """显式更新同步/推理授权（分开控制），每次变更递增设备代次。"""
+        if sync is None and inference is None:
+            return None
+        fields: list[str] = []
+        values: list[Any] = []
+        if sync is not None:
+            fields.append("sync_granted = ?")
+            values.append(1 if sync else 0)
+        if inference is not None:
+            fields.append("inference_granted = ?")
+            values.append(1 if inference else 0)
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM paired_devices WHERE device_id = ? AND user_id = ?",
+                (device_id, user_id),
+            ).fetchone()
+            if not row or row["revoked_at"] is not None:
+                return None
+            conn.execute(
+                f"UPDATE paired_devices SET {', '.join(fields)}, "
+                "auth_gen = auth_gen + 1 WHERE device_id = ? AND user_id = ?",
+                [*values, device_id, user_id],
+            )
+        return self.get_device(device_id)
+
+    def revoke_device(self, user_id: str, device_id: str) -> Optional[dict[str, Any]]:
+        now = now_iso()
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM paired_devices WHERE device_id = ? AND user_id = ?",
+                (device_id, user_id),
+            ).fetchone()
+            if not row:
+                return None
+            if row["revoked_at"] is None:
+                conn.execute(
+                    "UPDATE paired_devices SET revoked_at = ?, auth_gen = auth_gen + 1 "
+                    "WHERE device_id = ? AND user_id = ?",
+                    (now, device_id, user_id),
+                )
+        return self.get_device(device_id)
+
+    def touch_device_last_seen(self, device_id: str, ip: str = "") -> None:
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "UPDATE paired_devices SET last_seen_at = ?, last_seen_ip = ? "
+                    "WHERE device_id = ?",
+                    (now_iso(), (ip or "")[:128], device_id),
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("更新设备最后使用时间失败", exc_info=True)
 
     def touch_api_user_last_used(
         self, user_id: str, ip: str = "", min_interval: float = 30.0, force: bool = False

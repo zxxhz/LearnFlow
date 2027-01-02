@@ -1058,6 +1058,30 @@ async def delete_exercise(db: AsyncSession, exercise_id: str) -> None:
         )
     ).all()
     doomed = [*child_ids, exercise.id]
+    from app.models.revisit import RevisitEvent, RevisitPlan
+    from app.services.bank import _record_tombstones
+
+    att_ids = list(
+        (
+            await db.scalars(
+                select(ExerciseAttempt.id).where(ExerciseAttempt.exercise_id.in_(doomed))
+            )
+        ).all()
+    )
+    plan_ids = list(
+        (await db.scalars(select(RevisitPlan.id).where(RevisitPlan.exercise_id.in_(doomed)))).all()
+    )
+    event_ids = list(
+        (
+            await db.scalars(
+                select(RevisitEvent.id).where(RevisitEvent.exercise_id.in_(doomed))
+            )
+        ).all()
+    )
+    await _record_tombstones(db, "exercise", doomed)
+    await _record_tombstones(db, "exercise_attempt", att_ids)
+    await _record_tombstones(db, "revisit_plan", plan_ids)
+    await _record_tombstones(db, "revisit_event", event_ids)
     await db.execute(
         ExerciseAttempt.__table__.delete().where(ExerciseAttempt.exercise_id.in_(doomed))
     )

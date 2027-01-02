@@ -1,3 +1,4 @@
+import { supportsLanToken } from "@platform-bridge";
 // 统一 API 客户端：错误统一抛 Error(detail 中文消息)
 import type {
   Anchor,
@@ -7,13 +8,16 @@ import type {
   CodeExecution,
   Course,
   CourseDetail,
+  CourseGenerateResult,
   CourseListItem,
+  CourseTaskResponse,
   DashboardSummary,
   RevisitEventOut,
   RevisitItemOut,
   RevisitPlanOut,
   RevisitSummaryOut,
   DocumentContent,
+  DocumentMeta,
   Exercise,
   ExerciseAttempt,
   HighlightComparisonOut,
@@ -92,15 +96,22 @@ import type {
   RelaySyncResult,
   RelayAiMode,
   RelayAiModeResult,
+  PairingCodeResult,
+  RelayDevice,
+  RelayDeviceGrants,
+  RelayDevicesResponse,
+  RelayPairingStatus,
+  SyncConflict,
+  SyncRunResult,
   ServerSystemVersion,
-  ServerUpdateTriggerResult,
   ServerLLMConfig,
   ServerLLMTestResult,
   UsageDailyOut,
 } from "./types";
 import { streamSSE, subscribeSSE } from "./sse";
+import { isDesktopShell } from "@platform-bridge";
 import { showToast } from "./toast";
-import { getCachedJson, setCachedJson, setOfflineCacheScope } from "./offlineCache";
+import { getCachedJson, setCachedJson, cacheGeneration } from "./offlineCache";
 
 const BASE = "/api";
 
@@ -115,6 +126,7 @@ export function notifyAuthExpired(): void {
 }
 
 export function getAccessToken(): string {
+  if (!supportsLanToken) return "";
   if (typeof window === "undefined") return "";
   try {
     const fromStorage = localStorage.getItem("lf_access_token");
@@ -216,14 +228,18 @@ export async function saveBlobAs(
   // 引擎/慢设备上是异步取流，立即 revoke 会让下载静默失败（0 字节）；延迟回收宁晚勿早
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 
-  showToast(`✅ 导出成功：已保存至系统“下载”目录（${name}）`, {
-    action: {
-      label: "打开下载目录",
-      onClick: () => {
-        api.settings.openDownloadsDir().catch(() => {});
+  if (isDesktopShell()) {
+    showToast(`✅ 导出成功：已保存至系统“下载”目录（${name}）`, {
+      action: {
+        label: "打开下载目录",
+        onClick: () => {
+          api.settings.openDownloadsDir().catch(() => {});
+        },
       },
-    },
-  });
+    });
+  } else {
+    showToast(`✅ 导出成功：已开始下载（${name}）`);
+  }
 
   return { ok: true, name };
 }
@@ -337,10 +353,19 @@ function jsonBody(body: unknown): RequestInit {
   return { body: JSON.stringify(body) };
 }
 
+function idempotencyHeaders(requestKey?: string): Record<string, string> {
+  return requestKey ? { "Idempotency-Key": requestKey } : {};
+}
+
 /** 只读 GET 网络优先 + 断网 IndexedDB 回落（绝不吞掉 401/403/4xx 业务错误）。 */
 async function requestWithOfflineCache<T>(path: string, cacheKey: string): Promise<T> {
+  const started = cacheGeneration();
+  function checkSession() {
+    if (started !== cacheGeneration()) throw new DOMException("学习会话已切换", "AbortError");
+  }
   try {
     const data = await request<T>(path);
+    checkSession();
     void setCachedJson(cacheKey, data);
     return data;
   } catch (err) {
@@ -349,7 +374,9 @@ async function requestWithOfflineCache<T>(path: string, cacheKey: string): Promi
       (typeof navigator !== "undefined" && !navigator.onLine) ||
       err instanceof TypeError;
     if (isNetworkErr) {
+      checkSession();
       const cached = await getCachedJson<T>(cacheKey);
+      checkSession();
       if (cached !== null) {
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("learnflow:offline-hit", { detail: { path } }));
@@ -364,11 +391,7 @@ async function requestWithOfflineCache<T>(path: string, cacheKey: string): Promi
 // ===== 云端自建中转 (Cloud Relay) API 调用 =====
 
 export async function getRelayConfig(): Promise<RelayConfig> {
-  const cfg = await request<RelayConfig>("/relay/config");
-  if (cfg?.current_user?.id) {
-    setOfflineCacheScope(cfg.current_user.id);
-  }
-  return cfg;
+  return request<RelayConfig>("/relay/config");
 }
 
 export async function updateRelayConfig(config: Partial<RelayConfig>): Promise<RelayConfig> {
@@ -407,43 +430,6 @@ export async function triggerRelaySync(): Promise<RelaySyncResult> {
   });
 }
 
-export async function pullRelayData(): Promise<RelaySyncResult> {
-  return request<RelaySyncResult>("/relay/sync/pull", { method: "POST" });
-}
-
-export async function pushRelayData(): Promise<RelaySyncResult> {
-  try {
-    return await request<RelaySyncResult>("/relay/sync/push", { method: "POST" });
-  } catch (err: unknown) {
-    if (isHttpStatus(err, 404)) {
-      return await triggerRelaySync();
-    }
-    throw err;
-  }
-}
-
-export async function syncBothRelayData(): Promise<RelaySyncResult> {
-  try {
-    return await request<RelaySyncResult>("/relay/sync/both", { method: "POST" });
-  } catch (err: unknown) {
-    if (isHttpStatus(err, 404)) {
-      return await triggerRelaySync();
-    }
-    throw err;
-  }
-}
-
-export async function getRelayAiMode(): Promise<RelayAiModeResult> {
-  return request<RelayAiModeResult>("/relay/ai-mode");
-}
-
-export async function setRelayAiMode(mode: RelayAiMode): Promise<RelayAiModeResult> {
-  return request<RelayAiModeResult>("/relay/ai-mode", {
-    method: "POST",
-    ...jsonBody({ ai_mode: mode }),
-  });
-}
-
 export async function getRelayStatus(): Promise<RelayStatus> {
   return request<RelayStatus>("/relay/status");
 }
@@ -452,42 +438,98 @@ export async function getServerSystemVersion(): Promise<ServerSystemVersion> {
   return request<ServerSystemVersion>("/relay/system/version");
 }
 
-export async function triggerServerUpdate(): Promise<ServerUpdateTriggerResult> {
-  return request<ServerUpdateTriggerResult>("/relay/system/update", {
+// ===== 批次 5：配对、设备授权、新同步协议与冲突处理 =====
+// 云端 Web（账号侧）与桌面本机管理员（设备侧）共用冲突接口路径；
+// 其余设备管理/配对接口按平台分别调用，均沿用现有 /api/relay 路由。
+
+export async function createPairingCode(ttlSeconds = 600): Promise<PairingCodeResult> {
+  return request<PairingCodeResult>("/relay/pairing/codes", {
     method: "POST",
+    ...jsonBody({ ttl_seconds: ttlSeconds }),
   });
 }
 
-export async function getServerLLMConfig(): Promise<ServerLLMConfig> {
-  return request<ServerLLMConfig>("/relay/server-llm");
+export async function listRelayDevices(): Promise<RelayDevicesResponse> {
+  return request<RelayDevicesResponse>("/relay/devices");
 }
 
-export async function updateServerLLMConfig(data: {
-  ai_mode?: RelayAiMode;
-  server_llm_base_url?: string;
-  server_llm_api_key?: string;
-  server_llm_model?: string;
-  scenes?: {
-    vision?: { base_url?: string; api_key?: string; model?: string };
-    light?: { base_url?: string; api_key?: string; model?: string };
-  };
-}): Promise<any> {
-  return request<any>("/relay/server-llm", {
-    method: "POST",
-    ...jsonBody(data),
-  });
+export async function updateRelayDeviceGrants(
+  deviceId: string,
+  grants: Partial<RelayDeviceGrants>
+): Promise<{ ok: boolean; device: RelayDevice; account?: { id: string; name: string } }> {
+  return request<{ ok: boolean; device: RelayDevice; account?: { id: string; name: string } }>(
+    `/relay/devices/${encodeURIComponent(deviceId)}/grants`,
+    { method: "POST", ...jsonBody(grants) }
+  );
 }
 
-export async function testServerLLMConnection(data: {
-  server_llm_base_url?: string;
-  server_llm_api_key?: string;
-  server_llm_model?: string;
-  scene?: "vision" | "light";
-}): Promise<ServerLLMTestResult> {
-  return request<ServerLLMTestResult>("/relay/server-llm/test", {
-    method: "POST",
-    ...jsonBody(data),
-  });
+export async function revokeRelayDevice(
+  deviceId: string
+): Promise<{ ok: boolean; device: RelayDevice; account?: { id: string; name: string } }> {
+  return request<{ ok: boolean; device: RelayDevice; account?: { id: string; name: string } }>(
+    `/relay/devices/${encodeURIComponent(deviceId)}/revoke`,
+    { method: "POST" }
+  );
+}
+
+export async function getRelayPairingStatus(): Promise<RelayPairingStatus> {
+  return request<RelayPairingStatus>("/relay/pairing/status");
+}
+
+export async function claimRelayPairing(body: {
+  pairing_code: string;
+  server_url?: string;
+  device_name?: string;
+}): Promise<RelayConfig & { ok: boolean; pairing?: Record<string, unknown> }> {
+  return request<RelayConfig & { ok: boolean; pairing?: Record<string, unknown> }>(
+    "/relay/pairing/claim",
+    { method: "POST", ...jsonBody(body) }
+  );
+}
+
+export async function refreshRelayPairing(): Promise<
+  RelayConfig & { refresh?: { ok?: boolean; paired?: boolean; code?: string; detail?: string } }
+> {
+  return request<
+    RelayConfig & { refresh?: { ok?: boolean; paired?: boolean; code?: string; detail?: string } }
+  >("/relay/pairing/refresh", { method: "POST" });
+}
+
+export async function unpairRelayDevice(): Promise<
+  RelayConfig & { unpair?: { ok?: boolean; paired?: boolean; detail?: string } }
+> {
+  return request<RelayConfig & { unpair?: { ok?: boolean; paired?: boolean; detail?: string } }>(
+    "/relay/pairing/unpair",
+    { method: "POST" }
+  );
+}
+
+export async function runRelaySync(
+  action: "both",
+  confirmAccountChange = false
+): Promise<SyncRunResult> {
+  const query = confirmAccountChange ? "?confirm_account_change=true" : "";
+  const path = `/relay/sync/${action}`;
+  return request<SyncRunResult>(`${path}${query}`, { method: "POST" });
+}
+
+export async function listSyncConflicts(includeResolved = false): Promise<{
+  ok: boolean;
+  conflicts: SyncConflict[];
+}> {
+  const query = includeResolved ? "?include_resolved=true" : "";
+  return request<{ ok: boolean; conflicts: SyncConflict[] }>(`/relay/sync/conflicts${query}`);
+}
+
+export async function resolveSyncConflict(
+  conflictId: string,
+  choice: "local" | "remote" | "merged",
+  payload?: Record<string, unknown>
+): Promise<{ ok: boolean; conflict: SyncConflict & Record<string, unknown> }> {
+  return request<{ ok: boolean; conflict: SyncConflict & Record<string, unknown> }>(
+    `/relay/sync/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+    { method: "POST", ...jsonBody({ choice, ...(payload ? { payload } : {}) }) }
+  );
 }
 
 export async function getRelayMe(): Promise<{ ok: boolean; user: RelayConfig["current_user"] }> {
@@ -566,18 +608,46 @@ export const api = {
       }),
   },
   courses: {
-    create: (body: {
-      topic: string;
-      level?: string | null;
-      scope?: string | null;
-      chapter_count?: number | null;
-    }) => request<{ course: Course; outline: OutlineItem[] }>("/courses", {
+    create: (
+      body: {
+        topic: string;
+        level?: string | null;
+        scope?: string | null;
+        chapter_count?: number | null;
+      },
+      requestKey?: string
+    ) => request<{ course: Course; outline: OutlineItem[] }>("/courses", {
       method: "POST",
+      headers: idempotencyHeaders(requestKey),
       ...jsonBody(body),
     }),
-    saveOutline: (id: string, outline: OutlineItem[]) =>
+    createManual: (
+      body: {
+        title: string;
+        topic?: string | null;
+        level?: string | null;
+        scope?: string | null;
+        chapters: { title: string; markdown: string }[];
+      },
+      requestKey?: string
+    ) => request<CourseDetail>("/courses/manual", {
+      method: "POST",
+      headers: idempotencyHeaders(requestKey),
+      ...jsonBody(body),
+    }),
+    addDocument: (
+      id: string,
+      body: { title: string; markdown: string },
+      requestKey?: string
+    ) => request<DocumentMeta>(`/courses/${id}/documents`, {
+      method: "POST",
+      headers: idempotencyHeaders(requestKey),
+      ...jsonBody(body),
+    }),
+    saveOutline: (id: string, outline: OutlineItem[], requestKey?: string) =>
       request<Course>(`/courses/${id}/outline`, {
         method: "PUT",
+        headers: idempotencyHeaders(requestKey),
         ...jsonBody({ outline }),
       }),
     rename: (id: string, title: string) =>
@@ -585,11 +655,17 @@ export const api = {
         method: "PATCH",
         ...jsonBody({ title }),
       }),
-    generate: (id: string, options?: { auto_highlight?: boolean }) =>
-      request<Course>(`/courses/${id}/generate`, {
+    generate: (
+      id: string,
+      options?: { auto_highlight?: boolean; confirm_retry?: boolean; confirm_interrupted?: boolean },
+      requestKey?: string
+    ) =>
+      request<CourseGenerateResult>(`/courses/${id}/generate`, {
         method: "POST",
+        headers: idempotencyHeaders(requestKey),
         ...(options ? jsonBody(options) : {}),
       }),
+    task: (id: string) => request<CourseTaskResponse>(`/courses/${id}/task`),
     list: () => requestWithOfflineCache<CourseListItem[]>("/courses", "courses:list"),
     get: (id: string) => requestWithOfflineCache<CourseDetail>(`/courses/${id}`, `courses:${id}`),
     exportMd: (id: string) => downloadFile(`/courses/${id}/export.md`),
@@ -648,24 +724,45 @@ export const api = {
         body: fd,
       });
     },
-    importConfirm: (files: File[], spec: ImportSpec) => {
-      const fd = new FormData();
-      files.forEach((f) => fd.append("files", f));
-      fd.append("spec", JSON.stringify(spec));
-      return request<Course>("/courses/import", { method: "POST", body: fd });
-    },
+    importConfirm: (importId: string, spec: ImportSpec, requestKey?: string) =>
+      request<Course>("/courses/import", {
+        method: "POST",
+        headers: idempotencyHeaders(requestKey),
+        ...jsonBody({ import_id: importId, spec }),
+      }),
     delete: (id: string) =>
       request<void>(`/courses/${id}`, { method: "DELETE" }),
   },
   documents: {
     getContent: (id: string) =>
       requestWithOfflineCache<DocumentContent>(`/documents/${id}/content`, `doc:${id}`),
-    regenerate: (id: string, instruction?: string, auto_highlight?: boolean) =>
-      request<{ ok: boolean }>(`/documents/${id}/regenerate`, {
+    updateContent: (
+      id: string,
+      body: { markdown: string; base_revision: number },
+      requestKey?: string
+    ) => request<DocumentContent>(`/documents/${id}/content`, {
+      method: "PUT",
+      headers: idempotencyHeaders(requestKey),
+      ...jsonBody(body),
+    }),
+    regenerate: (
+      id: string,
+      instruction?: string,
+      auto_highlight?: boolean,
+      options?: {
+        confirm_retry?: boolean;
+        confirm_interrupted?: boolean;
+        requestKey?: string;
+      }
+    ) =>
+      request<{ ok: boolean; task_id?: string; status?: string }>(`/documents/${id}/regenerate`, {
         method: "POST",
+        headers: idempotencyHeaders(options?.requestKey),
         ...jsonBody({
           instruction: instruction ?? null,
           ...(auto_highlight !== undefined ? { auto_highlight } : {}),
+          ...(options?.confirm_retry ? { confirm_retry: true } : {}),
+          ...(options?.confirm_interrupted ? { confirm_interrupted: true } : {}),
         }),
       }),
     executions: (id: string) =>
@@ -1051,9 +1148,14 @@ export const api = {
   annotations: {
     listForDoc: (docId: string) =>
       request<Annotation[]>(`/documents/${docId}/annotations`),
-    create: (docId: string, body: Anchor & { color: AnnotationColor; note?: string | null }) =>
+    create: (
+      docId: string,
+      body: Anchor & { color: AnnotationColor; note?: string | null },
+      requestKey?: string
+    ) =>
       request<AnnotationCreated>(`/documents/${docId}/annotations`, {
         method: "POST",
+        headers: idempotencyHeaders(requestKey),
         ...jsonBody(body),
       }),
     update: (
@@ -1063,13 +1165,18 @@ export const api = {
         note?: string | null;
         status?: string;
         anchor?: Anchor;
-      }
+      },
+      requestKey?: string
     ) => request<Annotation>(`/annotations/${id}`, {
       method: "PATCH",
+      headers: idempotencyHeaders(requestKey),
       ...jsonBody(body),
     }),
-    remove: (id: string) =>
-      request<void>(`/annotations/${id}`, { method: "DELETE" }),
+    remove: (id: string, requestKey?: string) =>
+      request<void>(`/annotations/${id}`, {
+        method: "DELETE",
+        headers: idempotencyHeaders(requestKey),
+      }),
     conversation: (id: string) =>
       request<{ conversation_id: string }>(`/annotations/${id}/conversation`),
   },
@@ -1102,7 +1209,7 @@ export const api = {
     /** 落学员对敏感工具的授权决定（remember 仅 run_sandbox_code 生效） */
     confirmTool: (
       conversationId: string,
-      body: { approve: boolean; remember?: boolean; confirm_seq?: number }
+      body: { approve: boolean; remember?: boolean; confirm_seq: number }
     ) =>
       request<{ ok: boolean }>(`/conversations/${conversationId}/tool-confirm`, {
         method: "POST",
@@ -1173,7 +1280,7 @@ export const api = {
     ) => streamSSE<MindMapAgentSSEEvent>(`/mindmaps/${id}/agent`, body, onEvent, signal),
     confirmAgentTool: (
       id: string,
-      body: { approve: boolean; confirm_seq?: number }
+      body: { approve: boolean; confirm_seq: number }
     ) =>
       request<{ ok: boolean }>(`/mindmaps/${id}/agent/confirm`, {
         method: "POST",
@@ -1199,17 +1306,19 @@ export const api = {
     updateConfig: updateRelayConfig,
     testConnection: testRelayConnection,
     triggerSync: triggerRelaySync,
-    pullData: pullRelayData,
-    pushData: pushRelayData,
-    syncBoth: syncBothRelayData,
-    getAiMode: getRelayAiMode,
-    setAiMode: setRelayAiMode,
     getStatus: getRelayStatus,
     getServerVersion: getServerSystemVersion,
-    triggerServerUpdate: triggerServerUpdate,
-    getServerLLMConfig: getServerLLMConfig,
-    updateServerLLMConfig: updateServerLLMConfig,
-    testServerLLMConnection: testServerLLMConnection,
+    createPairingCode,
+    listDevices: listRelayDevices,
+    updateDeviceGrants: updateRelayDeviceGrants,
+    revokeDevice: revokeRelayDevice,
+    getPairingStatus: getRelayPairingStatus,
+    claimPairing: claimRelayPairing,
+    refreshPairing: refreshRelayPairing,
+    unpairDevice: unpairRelayDevice,
+    runSync: runRelaySync,
+    listConflicts: listSyncConflicts,
+    resolveConflict: resolveSyncConflict,
   },
 };
 

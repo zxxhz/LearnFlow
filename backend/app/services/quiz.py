@@ -285,6 +285,26 @@ async def delete_quiz(db: AsyncSession, quiz_id: str) -> None:
     quiz = await db.get(Quiz, quiz_id)
     if quiz is None:
         raise LookupError("小测不存在")
+    from app.models import ExerciseAttempt
+    from app.services.bank import _record_tombstones
+
+    ex_ids = list(
+        (await db.scalars(select(Exercise.id).where(Exercise.quiz_id == quiz_id))).all()
+    )
+    att_ids = (
+        list(
+            (
+                await db.scalars(
+                    select(ExerciseAttempt.id).where(ExerciseAttempt.exercise_id.in_(ex_ids))
+                )
+            ).all()
+        )
+        if ex_ids
+        else []
+    )
+    await _record_tombstones(db, "exercise", ex_ids)
+    await _record_tombstones(db, "exercise_attempt", att_ids)
+    await _record_tombstones(db, "quiz", [quiz_id])
     await _delete_quiz_rows(db, quiz_id)
     await db.delete(quiz)
     await db.commit()

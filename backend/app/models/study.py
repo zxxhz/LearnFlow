@@ -72,4 +72,6 @@ class LearnerMisconception(UUIDPk, CreatedAt, Base):
     scope: Mapped[str] = mapped_column(String(20), default="general")
     source_type: Mapped[str] = mapped_column(String(20), default="")
     source_id: Mapped[str] = mapped_column(String(64), default="")
+    # 合并多端同自然键误区时保留全部证据来源（JSON 数组）
+    evidence_sources: Mapped[str] = mapped_column(Text, default="[]")
 

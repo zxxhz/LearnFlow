@@ -107,11 +107,15 @@ interface DrillDraft {
   aiExplains?: Record<string, string>;
 }
 
-const draftKey = (bankId: string) => `learnflow.bank-drill.${bankId}`;
+import { scopedStorageKey } from "../../lib/userStorage";
+
+const draftKey = (bankId: string) => scopedStorageKey("learnflow.bank-drill.", bankId);
 
 function loadDraft(bankId: string): DrillDraft | null {
   try {
-    const raw = localStorage.getItem(draftKey(bankId));
+    const key = draftKey(bankId);
+    if (!key) return null;
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const d = JSON.parse(raw) as DrillDraft;
     if (d.round?.bank_id !== bankId || d.round.questions.length === 0) return null;
@@ -124,8 +128,10 @@ function loadDraft(bankId: string): DrillDraft | null {
 
 function saveDraft(bankId: string, d: DrillDraft | null) {
   try {
-    if (!d) localStorage.removeItem(draftKey(bankId));
-    else localStorage.setItem(draftKey(bankId), JSON.stringify(d));
+    const key = draftKey(bankId);
+    if (!key) return;
+    if (!d) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(d));
   } catch {
     // 存储不可用（隐私模式 / 配额满）：进度持久化失败不影响作答
   }
@@ -804,12 +810,15 @@ export default function BankDrillPage() {
             onQuestionUpdated={handleQuestionUpdated}
             onNext={() => setIdx((i) => i + 1)}
             onAskAssistant={(userAnswer, judgeStatus) => {
-              openAssistant({
-                kind: "bank",
-                bank_question_id: current.id,
-                user_answer: userAnswer.join(",") || undefined,
-                judge_status: judgeStatus,
-              }, `📝 题库第 ${current.seq} 题`);
+              openAssistant(
+                {
+                  kind: "bank",
+                  bank_question_id: current.id,
+                  user_answer: userAnswer.join(",") || undefined,
+                  judge_status: judgeStatus,
+                },
+                `📝 题库第 ${current.seq} 题`
+              );
             }}
           />
         </div>
@@ -870,7 +879,7 @@ export default function BankDrillPage() {
 
         <Toast message={toastMsg} onDone={() => setToastMsg("")} />
 
-        {/* 统一 AI 助教面板：单题会话，浮于刷题视图之上 */}
+        {/* 统一 AI 助教面板：单题会话，浮于刷题视图之上（本地与云端共用） */}
         {assistant && (
           <AssistantPanel
             open

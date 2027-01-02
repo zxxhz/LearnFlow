@@ -1,7 +1,8 @@
-// 统一 LLM 配置可用性判断 Hook（复用现有 React Query 缓存，零额外请求）
+// 统一 LLM 配置可用性判断 Hook（按 deployment 与 access_scope 区分，零越权请求）
 import { useQuery } from "@tanstack/react-query";
-import { api, getRelayConfig, getRelayStatus } from "./api";
-import { resolveRelayAiMode } from "./relayAiMode";
+import { api } from "./api";
+import { usePlatform } from "../platform/PlatformContext";
+import { useCapabilities } from "../platform/CapabilitiesContext";
 
 export interface LlmStatus {
   isLoaded: boolean;
@@ -11,49 +12,45 @@ export interface LlmStatus {
 }
 
 export function useLlmStatus(): LlmStatus {
-  const { data: relayConfig, isFetched: relayFetched } = useQuery({
-    queryKey: ["relay-config"],
-    queryFn: getRelayConfig,
-    staleTime: 30_000,
-    retry: 1,
-  });
-
-  const isRelayServer = Boolean(
-    relayConfig?.is_relay_server ||
-      relayConfig?.service === "LearnFlow-Relay-Server"
-  );
-
-  const { data: relayStatus, isFetched: statusFetched } = useQuery({
-    queryKey: ["relay-status"],
-    queryFn: getRelayStatus,
-    enabled: isRelayServer,
-    staleTime: 15_000,
-    retry: 1,
-  });
+  const platform = usePlatform();
+  const isCloud = platform.deployment === "cloud";
+  const capabilities = useCapabilities();
+  const scope = capabilities?.access_scope ?? null;
+  const isLocalAdmin = !isCloud && scope === "local_admin";
+  const isLocalNonAdmin = !isCloud && (scope === "local_browser" || scope === "lan_client");
 
   const { data: settings, isFetched: settingsFetched } = useQuery({
     queryKey: ["settings"],
     queryFn: api.settings.get,
-    enabled: relayFetched && !isRelayServer,
+    enabled: isLocalAdmin,
     staleTime: 30_000,
   });
 
-  if (!relayFetched) {
-    return { isLoaded: false, isConfigured: true, isRelayServer: false, reason: "" };
+  if (isCloud) {
+    // 云端模型配置严格由能力接口的 course_generate === "ready" 反映；设置页保存后刷新能力
+    const state = capabilities?.features?.course_generate;
+    return {
+      isLoaded: capabilities !== null,
+      isConfigured: state === "ready",
+      isRelayServer: false,
+      reason: "尚未配置云端模型（Base URL / API Key / 模型名）",
+    };
   }
 
-  if (isRelayServer) {
-    const resolved = resolveRelayAiMode({
-      config: relayConfig,
-      status: relayStatus,
-      isRelayServer,
-    });
+  if (isLocalNonAdmin) {
+    // 局域网 / 本机普通浏览器不调用管理接口（relay/config 或明文 settings），直接读能力状态
+    const state = capabilities?.features?.course_generate;
     return {
-      isLoaded: statusFetched || relayConfig !== undefined,
-      isConfigured: resolved.available,
-      isRelayServer: true,
-      reason: resolved.unavailableReason || "尚未配置云端大模型 API Key",
+      isLoaded: true,
+      isConfigured: state === "ready",
+      isRelayServer: false,
+      reason: "本机尚未配置大模型，请在桌面客户端设置中配置",
     };
+  }
+
+  if (!isLocalAdmin) {
+    // 桌面端 capabilities 尚未返回前的瞬态：不提前弹未配置横幅
+    return { isLoaded: false, isConfigured: true, isRelayServer: false, reason: "" };
   }
 
   const llm = settings?.llm;

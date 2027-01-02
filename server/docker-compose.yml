@@ -1,66 +1,81 @@
 services:
   # ========================================================
-  # 1. LearnFlow 云端中转服务端 (对外 Web 界面与 API 业务容器)
-  #    【安全设计】：不挂载宿主机 docker.sock，杜绝特权逃逸风险！
+  # 1. learnflow-web：唯一对外入口（静态首页 + /app/ + Nginx 分流）
+  #    不挂载用户数据卷；可独立于 Server 启动/更新
   # ========================================================
-  learnflow-relay:
-    image: ghcr.io/zxxhz/learnflow-server:latest
-    container_name: learnflow-relay
+  learnflow-web:
+    # 独立发布/更新时由部署脚本注入 LEARNFLOW_WEB_IMAGE=ghcr.io/...@sha256:<digest>
+    # 本地联调仍默认 learnflow-web:${WEB_TAG:-local} 并走 build
+    image: ${LEARNFLOW_WEB_IMAGE:-learnflow-web:${WEB_TAG:-local}}
+    pull_policy: ${LEARNFLOW_WEB_PULL_POLICY:-never}
+    build:
+      context: ..
+      dockerfile: frontend/Dockerfile
     restart: unless-stopped
-    pull_policy: always
     ports:
-      # 格式为 "宿主机端口:容器内端口"，支持通过 SERVER_PORT 环境变量同时动态指定两端端口
-      - "${SERVER_PORT:-8421}:${SERVER_PORT:-8421}"
+      - "${WEB_PORT:-8421}:80"
     environment:
-      # 服务监听端口（改动此处会同时生效于容器内部 Uvicorn 与端口映射）
-      - SERVER_PORT=${SERVER_PORT:-8421}
-      # 可选：固定首次初始化码；不设置则首次启动在内存中自动生成并只输出到启动日志（不落盘）
-      - ADMIN_SETUP_TOKEN=${ADMIN_SETUP_TOKEN:-}
-      # 可选：管理员会话有效期（小时）
-      - ADMIN_SESSION_HOURS=${ADMIN_SESSION_HOURS:-12}
-      # 安全更新通信：通过隔离内网向独立的 Watchtower 触发热更新（需显式配置 WATCHTOWER_TOKEN）
-      - WATCHTOWER_URL=${WATCHTOWER_URL:-http://watchtower:8080/v1/update}
-      - WATCHTOWER_TOKEN=${WATCHTOWER_TOKEN:-}
-      - DATA_DIR=/app/data
-      - STATIC_DIR=/app/static
+      # 公开首页备案与入口配置（启动时生成静态 /index.html；修改后重新创建 Web 生效）
+      - SITE_ICP_NUMBER=${SITE_ICP_NUMBER:-}
+      - SITE_ICP_URL=${SITE_ICP_URL:-https://beian.miit.gov.cn/}
+      - SITE_POLICE_NUMBER=${SITE_POLICE_NUMBER:-}
+      - SITE_POLICE_URL=${SITE_POLICE_URL:-https://beian.mps.gov.cn/}
+      - SITE_SHOW_APP_ENTRY=${SITE_SHOW_APP_ENTRY:-1}
+      # 存在宿主机反代（TLS 终结）时显式声明其 IP/CIDR，例如 172.17.0.1/32
+      - TRUSTED_HOST_PROXIES=${TRUSTED_HOST_PROXIES:-}
     networks:
-      - default
-      - relay-internal
-    volumes:
-      # 持久化存储 SQLite 数据库、讲义缓存及云端大模型配置 (server_config.json)
-      - ./data:/app/data
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      learnflow-net:
+        ipv4_address: 172.28.0.10
     healthcheck:
-      # 动态健康检查，自动适配 SERVER_PORT
-      test: ["CMD", "python", "-c", "import os, urllib.request; p=os.getenv('SERVER_PORT','8421'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health')"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 5s
 
   # ========================================================
-  # 2. Watchtower 安全更新运维容器 (内部专用，不暴露公网端口)
-  #    【安全设计】：由专职运维容器持有 docker.sock，且仅响应内网带 Token 的 API 触发
+  # 2. learnflow-server：云端 FastAPI / 管理后台 / 同步 / 隧道
+  #    不对外暴露端口，独占业务数据卷；不挂 docker.sock
   # ========================================================
-  watchtower:
-    image: containrrr/watchtower:latest
-    container_name: learnflow-watchtower
+  learnflow-server:
+    # 独立发布/更新时由部署脚本注入 LEARNFLOW_SERVER_IMAGE=ghcr.io/...@sha256:<digest>
+    image: ${LEARNFLOW_SERVER_IMAGE:-learnflow-server:${SERVER_TAG:-local}}
+    pull_policy: ${LEARNFLOW_SERVER_PULL_POLICY:-never}
+    build:
+      context: ..
+      dockerfile: Dockerfile
     restart: unless-stopped
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+    expose:
+      - "8421"
     environment:
-      # 显式声明 Docker API 协议版本，解决高版本 Docker Daemon 报 client version 1.25 is too old
-      - DOCKER_API_VERSION=1.44
-      - WATCHTOWER_CLEANUP=true         # 更新后自动清理无用旧镜像，释放磁盘空间
-      - WATCHTOWER_LABEL_ENABLE=true    # 仅更新带有 enable=true 标签的容器，不干扰宿主机其他服务
-      - WATCHTOWER_HTTP_API_UPDATE=true # 开启内网 HTTP API 触发模式，供网页/桌面端点击一键更新
-      - WATCHTOWER_HTTP_API_TOKEN=${WATCHTOWER_TOKEN:-}
-      # 默认巡检间隔设为 1 天（主要依靠 Web 端点击触发更新，如需自动轮询可改为 300 即 5分钟）
-      - WATCHTOWER_POLL_INTERVAL=86400
+      - SERVER_PORT=8421
+      - SERVER_SECRET_KEYS=${SERVER_SECRET_KEYS:-}
+      # 只信任明确声明的代理地址：默认仅 learnflow-web 容器（172.28.0.10）
+      # 若宿主机反代直接连接 Server，在此追加完整可信链 CIDR
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-172.28.0.10/32}
+      - ADMIN_SETUP_TOKEN=${ADMIN_SETUP_TOKEN:-}
+      - ADMIN_SESSION_HOURS=${ADMIN_SESSION_HOURS:-12}
+      - DATA_DIR=/app/data
+      # 组件发布清单只读检查地址（默认 main 分支 server-updates/version.json 等）
+      - UPDATE_MANIFEST_BASE_URL=${UPDATE_MANIFEST_BASE_URL:-https://raw.githubusercontent.com/zxxhz/LearnFlow/main}
     networks:
-      - relay-internal
+      learnflow-net: {}
+    volumes:
+      # 仅 Server 挂载业务数据卷（admin.db、每用户 learnflow.db 与受管文件）
+      - learnflow-data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; p=os.getenv('SERVER_PORT','8421'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 
 networks:
-  relay-internal:
-    internal: true
+  learnflow-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  learnflow-data:

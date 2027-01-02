@@ -21,8 +21,10 @@ export interface ExamDraft {
   savedAt?: number;
 }
 
+import { scopedStorageKey } from "../../lib/userStorage";
+
 const EXAM_DRAFT_PREFIX = "learnflow.bank-exam-draft.";
-export const examDraftKey = (bankId: string) => `${EXAM_DRAFT_PREFIX}${bankId}`;
+export const examDraftKey = (bankId: string) => scopedStorageKey(EXAM_DRAFT_PREFIX, bankId) || "";
 
 function sanitizeQuestion(q: Partial<BankQuestion>): BankQuestion {
   return {
@@ -158,7 +160,9 @@ export function normalizeExamDraft(raw: unknown, bankId: string): ExamDraft | nu
 
 export function loadExamDraft(bankId: string): ExamDraft | null {
   try {
-    const raw = localStorage.getItem(examDraftKey(bankId));
+    const key = examDraftKey(bankId);
+    if (!key) return null;
+    const raw = localStorage.getItem(key);
     return raw ? normalizeExamDraft(JSON.parse(raw), bankId) : null;
   } catch {
     return null;
@@ -167,8 +171,10 @@ export function loadExamDraft(bankId: string): ExamDraft | null {
 
 export function saveExamDraft(bankId: string, draft: ExamDraft | null): boolean {
   try {
-    if (!draft) localStorage.removeItem(examDraftKey(bankId));
-    else localStorage.setItem(examDraftKey(bankId), JSON.stringify(draft));
+    const key = examDraftKey(bankId);
+    if (!key) return false;
+    if (!draft) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(draft));
     return true;
   } catch {
     return false;

@@ -16,7 +16,34 @@ export interface OutlineItem {
   points: string[];
 }
 
-export type CourseStatus = "draft" | "generating" | "ready" | "archived";
+export type CapabilityState =
+  | "ready"
+  | "needs_model"
+  | "unavailable"
+  | "disabled"
+  | "connected"
+  | "disconnected"
+  | "not_applicable";
+
+export interface CapabilityFeatures {
+  course_import: CapabilityState;
+  course_generate: CapabilityState;
+  code_execution: CapabilityState;
+  local_worker: CapabilityState;
+}
+
+export interface CapabilitiesResponse {
+  deployment: "local" | "cloud";
+  api_version: string;
+  instance_id: string;
+  auth_status: "anonymous" | "expired" | "authenticated";
+  authenticated: boolean;
+  access_scope: "local_admin" | "local_browser" | "lan_client" | "cloud_user" | null;
+  user: { id: string; name: string; session_gen: number } | null;
+  features: CapabilityFeatures;
+}
+
+export type CourseStatus = "draft" | "generating" | "ready" | "failed" | "archived";
 export type DocStatus = "pending" | "generating" | "done" | "failed";
 
 export interface Course {
@@ -255,6 +282,8 @@ export interface Preferences {
   drill_font_size?: number;
   /** 题库掌握阈值（1–5）：某题最近连续答对 N 遍（未撤回）自动进入已掌握 */
   bank_mastery_threshold?: number;
+  /** 云端租户 AI 路由偏好：cloud（默认）/ local / auto */
+  ai_mode?: RelayAiMode;
 }
 
 
@@ -264,12 +293,13 @@ export interface SceneLLMConfig {
   model: string;
 }
 
-export type SceneName = "generation" | "chat" | "task";
+export type SceneName = "generation" | "chat" | "task" | "vision";
 
 export interface ScenesConfig {
   generation: SceneLLMConfig;
   chat: SceneLLMConfig;
   task: SceneLLMConfig;
+  vision?: SceneLLMConfig;
 }
 
 export interface SettingsData {
@@ -529,6 +559,8 @@ export interface ImportAnalysis {
   llm_available: boolean;
   files: { name: string }[];
   chapters: ImportChapter[];
+  import_id?: string;
+  expires_at?: string;
 }
 
 export interface ImportSpec {
@@ -632,21 +664,99 @@ export interface ProgressSSEEvent {
     | "chapter_done"
     | "chapter_failed"
     | "course_done"
+    | "task_interrupted"
+    | "task_resumed"
+    | "task_cancelled"
     | "error";
+  seq?: number;
+  task_id?: string;
   index?: number;
   title?: string;
   document_id?: string;
   error?: string;
+  detail?: string;
   status?: string;
+  task_status?: string;
   documents?: {
     document_id: string;
     chapter_index: number;
     title: string;
     status: string;
     version: number;
+    error?: string | null;
     source?: string;
   }[];
 }
+
+export interface CourseTaskStep {
+  id: string;
+  task_id: string;
+  course_id: string;
+  document_id: string;
+  chapter_index: number;
+  operation: string;
+  input_version: number;
+  round: number;
+  status: string;
+  attempt_count: number;
+  error: string | null;
+  summary: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CourseTask {
+  id: string;
+  kind: string;
+  course_id: string;
+  input_version: number;
+  dedupe_key: string;
+  status: string;
+  error: string | null;
+  last_seq: number;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  steps?: CourseTaskStep[];
+}
+
+export interface CourseTaskAttempt {
+  id: string;
+  task_id: string;
+  step_id: string;
+  chapter_index: number;
+  operation: string;
+  round: number;
+  scene: string;
+  model: string;
+  status: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  usage_estimated: boolean;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+}
+
+export interface CourseTaskUsage {
+  attempts: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_attempts: number;
+}
+
+export interface CourseTaskResponse {
+  task: CourseTask | null;
+  steps: CourseTaskStep[];
+  attempts: CourseTaskAttempt[];
+  usage: CourseTaskUsage | Record<string, never>;
+}
+
+export type CourseGenerateResult = Course & { task?: CourseTask | null };
 
 /** 题库 AI 错题深度解析 SSE（/banks/questions/:id/ai-explain） */
 export interface BankExplainSSEEvent {
@@ -1103,6 +1213,7 @@ export interface MindMapSummary {
   node_count: number;
   source?: "manual" | "import" | "generate" | "course";
   course_id?: string | null;
+  version?: number;
   created_at: string;
   updated_at: string;
 }
@@ -1127,6 +1238,7 @@ export interface MindMapDetail {
   };
   source?: "manual" | "import" | "generate" | "course";
   course_id?: string | null;
+  version?: number;
   created_at: string;
   updated_at: string;
   /** 云端详情是否含有真实树数据；false 表示 root 为服务端合成的空根 */
@@ -1146,6 +1258,9 @@ export interface MindMapUpdateInput {
   topic?: string;
   root?: MindMapNode | Record<string, any>;
   settings?: Record<string, any>;
+  /** 乐观并发控制：客户端最后已知的云端版本/更新时间，冲突时返回 409 VERSION_CONFLICT */
+  base_version?: number;
+  base_updated_at?: string;
 }
 
 export interface MindMapGenerateInput {
@@ -1175,8 +1290,11 @@ export interface MindMapAgentSSEEvent {
   needs_confirm?: boolean;
   confirm_seq?: number;
   summary?: string;
+  success?: boolean;
+  label?: string;
   text?: string;
   tree?: MindMapNode;
+  version?: number;
   detail?: string;
 }
 
@@ -1185,6 +1303,8 @@ export interface MindMapNodeDetailSSEEvent {
   text?: string;
   detail?: string;
   node_id?: string;
+  persisted?: boolean;
+  version?: number;
 }
 
 export interface MindMapNodeQASSEEvent {
@@ -1207,6 +1327,58 @@ export interface RelayCurrentUser {
   note?: string;
 }
 
+export interface RelayProtocolSet {
+  node: string[];
+  sync: string[];
+}
+
+export interface RelayDeviceGrants {
+  sync: boolean;
+  inference: boolean;
+}
+
+export interface RelayDevice {
+  device_id: string;
+  account_id?: string;
+  account_name?: string;
+  device_name: string;
+  auth_gen: number;
+  grants: RelayDeviceGrants;
+  sync_granted?: boolean;
+  inference_granted?: boolean;
+  account_session_gen?: number;
+  created_at?: string;
+  paired_at?: string;
+  last_seen_at?: string | null;
+  last_seen_ip?: string;
+  revoked_at?: string | null;
+  worker_online?: boolean;
+  worker_info?: Record<string, unknown> | null;
+}
+
+export interface PairingCodeResult {
+  ok: boolean;
+  code: string;
+  expires_at: string;
+  created_at?: string;
+  account: { id: string; name: string };
+  supported_protocols?: RelayProtocolSet;
+}
+
+export interface RelayDevicesResponse {
+  ok: boolean;
+  account: { id: string; name: string };
+  devices: RelayDevice[];
+  supported_protocols?: RelayProtocolSet;
+}
+
+export interface RelayPairingStatus {
+  ok: boolean;
+  device_identity: { device_id: string; created_at?: string };
+  supported_protocols?: RelayProtocolSet;
+  status: RelayConfig;
+}
+
 export interface RelayConfig {
   enabled: boolean;
   server_url: string;
@@ -1220,6 +1392,7 @@ export interface RelayConfig {
   ai_unavailable_reason?: string;
   status?: RelayConnectionState;
   last_sync_at?: string | null;
+  last_connected_at?: string | null;
   last_error?: string | null;
   latency_ms?: number | null;
   is_relay_server?: boolean;
@@ -1230,6 +1403,18 @@ export interface RelayConfig {
   server_llm_model?: string;
   server_llm_base_url?: string;
   current_user?: RelayCurrentUser | null;
+  // 批次 5：固定设备身份、配对与分开授权
+  paired?: boolean;
+  account?: { id: string; name: string };
+  device_id?: string;
+  device_name?: string;
+  device_gen?: number;
+  grants?: RelayDeviceGrants;
+  paired_at?: string | null;
+  node_protocol?: string | null;
+  sync_protocol?: string | null;
+  negotiated_mode?: string | null;
+  supported_protocols?: RelayProtocolSet;
 }
 
 export interface RelayStatus {
@@ -1313,7 +1498,78 @@ export interface RelayAiModeResult {
   message?: string;
 }
 
+export interface SyncRunCounts {
+  written?: number;
+  deleted?: number;
+  conflicts?: number;
+  resolutions?: number;
+}
+
+/** 新同步协议（lf-sync/1）结果：不再使用旧 HTTP 覆盖同步字段。 */
+export interface SyncRunResult {
+  ok: boolean;
+  operation_id?: string;
+  mode?: "pull" | "push" | "both" | string;
+  auto?: boolean;
+  cursor?: string;
+  counts?: SyncRunCounts;
+  conflicts?: number;
+}
+
+export interface SyncConflictEntry {
+  exists: boolean;
+  payload?: Record<string, unknown> | null;
+  digest?: string | null;
+  revision?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface SyncConflict {
+  id: string;
+  domain: string;
+  entity_id: string;
+  kind: string;
+  status: string;
+  local: SyncConflictEntry | null;
+  remote: SyncConflictEntry | null;
+  base?: SyncConflictEntry | null;
+  base_revision?: string;
+  local_revision?: string;
+  remote_revision?: string;
+  resolution?: string;
+  created_at?: string;
+  resolved_at?: string | null;
+  resolved_revision?: string;
+  resolved_uploaded?: boolean;
+}
+
+export interface ApiCompatRange {
+  min: string;
+  max: string;
+}
+
+export interface ServerComponentVersion {
+  component: "server" | "web";
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_title?: string;
+  release_notes?: string;
+  published_at?: string;
+  html_url?: string;
+  image?: string;
+  digest?: string;
+  image_ref?: string;
+  api_version?: string;
+  supported_api?: ApiCompatRange | null;
+  requires_server_api?: ApiCompatRange | null;
+  order?: string[];
+  published?: boolean;
+  check_error?: string | null;
+}
+
 export interface ServerSystemVersion {
+  component?: string;
   current_version: string;
   latest_version: string;
   has_update: boolean;
@@ -1323,15 +1579,18 @@ export interface ServerSystemVersion {
   html_url?: string;
   in_container: boolean;
   can_auto_update: boolean;
-  update_driver: "watchtower" | "docker_socket" | "command" | "manual";
+  update_driver: "disabled" | "manual";
+  update_mode?: string;
+  manifest_url?: string;
+  web_manifest_url?: string;
+  update_order?: string[];
+  update_instructions?: string;
+  deploy_command?: string;
+  current_api_version?: string;
+  supported_api?: ApiCompatRange | null;
+  components?: Record<string, ServerComponentVersion>;
+  web?: ServerComponentVersion;
   check_error?: string | null;
-}
-
-export interface ServerUpdateTriggerResult {
-  status: string;
-  message: string;
-  driver: string;
-  estimated_seconds: number;
 }
 
 export interface ServerAIUsageBucket {

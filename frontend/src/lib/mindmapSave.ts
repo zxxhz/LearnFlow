@@ -12,6 +12,8 @@ export interface MindmapAutosaverOptions<T> {
   /** 真正落库一个快照；version 为该快照对应的编辑版本 */
   persist: (tree: T, version: number) => Promise<void>;
   onStatus?: (status: MindmapSaveStatus) => void;
+  /** 返回 false 表示该错误不可重试（如 409 版本冲突），保持未保存状态并停止自动重试 */
+  shouldRetry?: (error: unknown) => boolean;
 }
 
 export class MindmapAutosaver<T> {
@@ -26,12 +28,14 @@ export class MindmapAutosaver<T> {
   private readonly retryMs: number;
   private readonly persist: (tree: T, version: number) => Promise<void>;
   private readonly onStatus?: (status: MindmapSaveStatus) => void;
+  private readonly shouldRetry: (error: unknown) => boolean;
 
   constructor(options: MindmapAutosaverOptions<T>) {
     this.debounceMs = options.debounceMs ?? 800;
     this.retryMs = options.retryMs ?? 3000;
     this.persist = options.persist;
     this.onStatus = options.onStatus;
+    this.shouldRetry = options.shouldRetry ?? (() => true);
   }
 
   get hasUnsavedChanges(): boolean {
@@ -55,6 +59,16 @@ export class MindmapAutosaver<T> {
       void this.kick();
     }, this.debounceMs);
     return this.editVersion;
+  }
+
+  /** 丢弃未保存快照（版本冲突后选择重新加载云端或另存时使用） */
+  reset(): void {
+    this.clearDebounceTimer();
+    this.clearRetryTimer();
+    this.latestTree = null;
+    this.editVersion = 0;
+    this.savedVersion = 0;
+    this.setStatus("saved");
   }
 
   /** 立即把最新待存快照按串行队列落库，并等待本轮队列结束 */
@@ -102,13 +116,13 @@ export class MindmapAutosaver<T> {
       this.clearDebounceTimer();
       try {
         await this.persist(tree, version);
-      } catch {
+      } catch (error) {
         this.setStatus("unsaved");
         if (version < this.editVersion && this.latestTree !== null) {
           // 旧快照失败不应阻塞后续新编辑：继续串行尝试最新快照
           continue;
         }
-        if (!this.disposed && this.hasUnsavedChanges) {
+        if (!this.disposed && this.hasUnsavedChanges && this.shouldRetry(error)) {
           this.scheduleRetry();
         }
         return;

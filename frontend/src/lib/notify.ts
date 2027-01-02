@@ -1,18 +1,14 @@
-// 桌面通知：Tauri 插件优先，浏览器 Notification 兜底（两者都不可用则静默）
+// 通知：桌面壳由 @platform-bridge 尝试原生通知；其余环境回退浏览器 Notification
+import { sendNativeNotification } from "@platform-bridge";
+
 export async function notify(title: string, body: string): Promise<void> {
   try {
-    const mod = await import("@tauri-apps/plugin-notification");
-    let granted = await mod.isPermissionGranted();
-    if (!granted) granted = (await mod.requestPermission()) === "granted";
-    if (granted) {
-      mod.sendNotification({ title, body });
-      return;
-    }
+    if (await sendNativeNotification(title, body)) return;
   } catch {
-    /* 非 Tauri 环境，走浏览器通知 */
+    /* 原生通知不可用：走浏览器通知 */
   }
   try {
-    if (!("Notification" in window)) return;
+    if (typeof window === "undefined" || !("Notification" in window)) return;
     if (Notification.permission === "granted") {
       new Notification(title, { body });
     } else if (Notification.permission !== "denied") {

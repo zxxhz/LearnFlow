@@ -2,49 +2,72 @@
 .git
 .github
 .gitignore
+.gitattributes
 .vscode
 .idea
 .zcode
+.zcodeignore
+.agents
+.impeccable
+.mimosa
+.openchamber
+.tmp
+.dockerignore
+
+# 本地数据与密钥
+.env
+.env.*
+*.pem
+*.key
+data/
+server/data/
+backend/data/
 
 # Python
-__pycache__/
-*.py[cod]
+**/__pycache__/
+**/*.py[cod]
 *$py.class
 *.so
 .Python
-env/
+**/.venv/
+**/venv/
 build/
-develop-eggs/
 dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
-parts/
 sdist/
-var/
 wheels/
-*.egg-info/
+**/*.egg-info/
 .installed.cfg
-*.egg
-.venv/
-backend/.venv/
-server/.venv/
-backend/data/
-server/data/
 
 # Node.js
-node_modules/
-frontend/node_modules/
+**/node_modules/
 frontend/dist/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# Tauri & Rust
-src-tauri/target/
-src-tauri/gen/
-release/
+# 仅本地开发/测试使用，Server 与 Web 镜像均不需要
+backend/
+desktop/
+src-tauri/
 docs/
+demos/
+scripts/
+release/
+tests/
+frontend/tests/
+server/test_*.py
+server/_test_support.py
+server/*.md
+server/docker-compose.yml
+**/.env*
+**/*.pem
+**/*.key
+**/*.db*
+**/*.sqlite*
+**/.npmrc
+**/build/
+**/.pytest_cache/

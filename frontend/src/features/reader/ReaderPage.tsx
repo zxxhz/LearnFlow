@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import { subscribeSSE } from "../../lib/sse";
 import { alignSections, parseBlocks } from "../../lib/markdown";
 import { anchorFromSelection, type AnchorRange } from "../../lib/anchor";
@@ -34,6 +34,8 @@ import { FontSizeControl } from "../../components/FontSizeControl";
 import ErrorBoundary from "../../components/ErrorBoundary";
 import { showToast } from "../../lib/toast";
 import { markPageAssistantOpen } from "../../lib/pageAssistant";
+import { useCapabilities, useIsCloud } from "../../platform/CapabilitiesContext";
+import { RequestKeyKeeper } from "../../lib/requestKey";
 
 /** 小屏左侧抽屉壳：蒙层淡入 + 内容从左滑入/滑出（20ms 挂载 + 过渡 + 延迟卸载，与全站抽屉一致）。
  *  children 在出场动画期间保持挂载，动画结束后才真正卸载。 */
@@ -91,7 +93,15 @@ export default function ReaderPage() {
   const { theme, toggle: toggleTheme } = useTheme();
   const { adhdMode, setAdhdMode, prefsLoaded } = useAdhdMode();
   const { fontSize: courseFontSize, setFontSize: setCourseFontSize } = useFontSize("course");
-
+  const isCloud = useIsCloud();
+  const cap = useCapabilities();
+  const canRun = !isCloud && cap?.access_scope === "local_admin" && cap.features.code_execution === "ready";
+  const createAnnKeyKeeper = useRef(new RequestKeyKeeper());
+  const updateAnnKeyKeeper = useRef(new RequestKeyKeeper());
+  const deleteAnnKeyKeeper = useRef(new RequestKeyKeeper());
+  const editKeyKeeper = useRef(new RequestKeyKeeper());
+  const regenKeyKeeper = useRef(new RequestKeyKeeper());
+  const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const contentQuery = useQuery({
     queryKey: ["doc", documentId],
@@ -117,7 +127,7 @@ export default function ReaderPage() {
   const execsQuery = useQuery({
     queryKey: ["execs", documentId],
     queryFn: () => api.documents.executions(documentId!),
-    enabled: !!documentId,
+    enabled: !!documentId && canRun,
   });
   const exercisesQuery = useQuery({
     queryKey: ["exercises", documentId],
@@ -230,6 +240,7 @@ export default function ReaderPage() {
   const [reAnchoring, setReAnchoring] = useState<Annotation | null>(null);
   const [flashSection, setFlashSection] = useState<string | null>(null);
   const [regenOpen, setRegenOpen] = useState(false);
+  const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
   const [regenInstruction, setRegenInstruction] = useState("");
   const [regenAutoHighlight, setRegenAutoHighlight] = useState(false);
   const [regenMsg, setRegenMsg] = useState("");
@@ -243,6 +254,79 @@ export default function ReaderPage() {
   const [annToDelete, setAnnToDelete] = useState<Annotation | null>(null);
   // 讲义单段修订后波及的下游练习（非空时弹一致性提醒，§11）
   const [reviseImpact, setReviseImpact] = useState<SectionPracticeImpact[] | null>(null);
+  // 正文编辑（云端与桌面共用）：409 时保留编辑稿并提示，可复制草稿或手动加载最新正文
+  const [editOpen, setEditOpen] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [editBaseVersion, setEditBaseVersion] = useState(1);
+  const [editErr, setEditErr] = useState("");
+  const [editConflict, setEditConflict] = useState("");
+  const [editReloading, setEditReloading] = useState(false);
+  const saveEdit = useMutation({
+    mutationFn: () => {
+      const payload = { markdown: editDraft, base_revision: editBaseVersion };
+      const key = editKeyKeeper.current.keyFor({ documentId, ...payload });
+      return api.documents.updateContent(documentId!, payload, key);
+    },
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["doc", documentId], updated);
+      queryClient.invalidateQueries({ queryKey: ["doc-anns", documentId] });
+      if (courseId) {
+        queryClient.invalidateQueries({ queryKey: ["course", courseId] });
+      }
+      queryClient.invalidateQueries({ queryKey: ["courses"] });
+      editKeyKeeper.current.reset();
+      setEditOpen(false);
+      setEditDraft("");
+      setEditErr("");
+      setEditConflict("");
+      showToast("✅ 正文已保存");
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 409) {
+        setEditConflict(err.message);
+        setEditErr("");
+      } else {
+        setEditErr((err as Error).message);
+        setEditConflict("");
+      }
+    },
+  });
+  const openEditContent = () => {
+    if (!content) return;
+    editKeyKeeper.current.reset();
+    setEditDraft(content.markdown);
+    setEditBaseVersion(content.document.version);
+    setEditErr("");
+    setEditConflict("");
+    setEditOpen(true);
+  };
+  const copyEditDraft = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(editDraft);
+      showToast("已复制当前草稿");
+    } catch {
+      showToast("当前浏览器不支持快捷复制，请手动选择文本复制");
+    }
+  };
+  const reloadLatestContent = async () => {
+    if (!documentId || editReloading) return;
+    setEditReloading(true);
+    try {
+      const latest = await api.documents.getContent(documentId);
+      queryClient.setQueryData(["doc", documentId], latest);
+      setEditDraft(latest.markdown);
+      setEditBaseVersion(latest.document.version);
+      setEditConflict("");
+      setEditErr("");
+      editKeyKeeper.current.reset();
+      showToast("已加载最新正文，可合并草稿后重新保存");
+    } catch (e) {
+      setEditErr((e as Error).message);
+    } finally {
+      setEditReloading(false);
+    }
+  };
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     const saved = safeStorage.get("learnflow-reader-sidebar-open");
     return saved !== null ? saved === "true" : true;
@@ -270,7 +354,7 @@ export default function ReaderPage() {
   // 运行态按 sectionId 记录：两个代码块并发时不能共用单值，
   // 否则先完成者把后者的运行态与错误提示全部清掉
   const onRunCode = async (sectionId: string, lang: string, code: string) => {
-    if (!documentId) return;
+    if (!documentId || !canRun) return;
     setRunningSections((prev) => ({ ...prev, [sectionId]: true }));
     setRunErrors((prev) => ({ ...prev, [sectionId]: "" }));
     try {
@@ -437,7 +521,10 @@ export default function ReaderPage() {
 
   // Rules of Hooks：必须位于所有条件 return 之前（首个 hook 数须与数据到达后的完整渲染一致），
   // 否则首屏 isLoading 早退分支会触发「Rendered more hooks」整页崩溃（v0.5.1 体检 P0）
-  const assistantApi = useMemo(() => ({ openAssistant: openAssistantFromChild }), [openAssistantFromChild]);
+  const assistantApi = useMemo(
+    () => ({ openAssistant: openAssistantFromChild }),
+    [openAssistantFromChild]
+  );
 
   const isRightPanelOpen = Boolean(
     isCardOpen ||
@@ -520,14 +607,14 @@ export default function ReaderPage() {
     mutationFn: async (openCard: boolean) => {
       if (!selection || !documentId) return null;
       const anchor = selection.anchor;
-      const res = await api.annotations.create(documentId, {
-        ...anchor,
-        color: toolbarColor,
-      });
+      const payload = { ...anchor, color: toolbarColor };
+      const key = createAnnKeyKeeper.current.keyFor({ documentId, ...payload });
+      const res = await api.annotations.create(documentId, payload, key);
       return { res, openCard, anchor };
     },
     onSuccess: (data) => {
       if (!data) return;
+      createAnnKeyKeeper.current.reset();
       window.getSelection()?.removeAllRanges();
       setSelection(null);
       invalidate();
@@ -550,7 +637,7 @@ export default function ReaderPage() {
 
   const handleAdoptHighlight = async (item: CompareHighlightItem) => {
     if (!documentId) return;
-    await api.annotations.create(documentId, {
+    const payload = {
       section_id: item.section_id,
       exact: item.exact,
       prefix: item.prefix,
@@ -558,7 +645,10 @@ export default function ReaderPage() {
       start_offset: item.start_offset,
       end_offset: item.end_offset,
       color: item.color || "yellow",
-    });
+    };
+    const key = createAnnKeyKeeper.current.keyFor({ documentId, ...payload });
+    await api.annotations.create(documentId, payload, key);
+    createAnnKeyKeeper.current.reset();
     await invalidate();
     queryClient.invalidateQueries({ queryKey: ["compare-highlights", documentId] });
   };
@@ -567,11 +657,14 @@ export default function ReaderPage() {
     if (!selection || !documentId) return;
     try {
       setCreating(true);
-      await api.annotations.create(documentId, {
+      const payload = {
         ...selection.anchor,
         color: toolbarColor,
         note: noteText,
-      });
+      };
+      const key = createAnnKeyKeeper.current.keyFor({ documentId, ...payload });
+      await api.annotations.create(documentId, payload, key);
+      createAnnKeyKeeper.current.reset();
       window.getSelection()?.removeAllRanges();
       setSelection(null);
       await invalidate();
@@ -638,9 +731,11 @@ export default function ReaderPage() {
       setTimeout(() => {
         const anchor = anchorFromSelection();
         if (!anchor) return;
+        const key = updateAnnKeyKeeper.current.keyFor({ id: reAnchoring.id, anchor });
         api.annotations
-          .update(reAnchoring.id, { anchor })
+          .update(reAnchoring.id, { anchor }, key)
           .then(() => {
+            updateAnnKeyKeeper.current.reset();
             setReAnchoring(null);
             window.getSelection()?.removeAllRanges();
             invalidate();
@@ -749,9 +844,16 @@ export default function ReaderPage() {
     // 的 documentId 是旧章，不中断会误清新章的 regenMsg
     setReviseTarget(null);
     progressAbortRef.current?.abort();
+    if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
     setTocOpen(false);
     setRegenOpen(false);
+    setRegenConfirmOpen(false);
     setRegenInstruction("");
+    setEditOpen(false);
+    setEditDraft("");
+    setEditErr("");
+    setEditConflict("");
+    editKeyKeeper.current.reset();
     for (const key of Object.keys(closeTimerRef.current)) {
       clearTimeout(closeTimerRef.current[key]);
       delete closeTimerRef.current[key];
@@ -760,51 +862,126 @@ export default function ReaderPage() {
 
   // ===== 重新生成本章 =====
   const progressAbortRef = useRef<AbortController | null>(null);
-  // 卸载时中断章节生成进度订阅
+  // 卸载时中断章节生成进度订阅与重连定时器
   useEffect(() => {
     return () => {
+      if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
       progressAbortRef.current?.abort();
     };
   }, []);
 
   const regenerate = useMutation({
-    mutationFn: () =>
-      api.documents.regenerate(
+    mutationFn: (confirmRetry: boolean) => {
+      const payload = {
+        documentId,
+        instruction: regenInstruction.trim() || undefined,
+        autoHighlight: regenAutoHighlight,
+        confirmRetry,
+      };
+      const key = regenKeyKeeper.current.keyFor(payload);
+      return api.documents.regenerate(
         documentId!,
         regenInstruction.trim() || undefined,
-        regenAutoHighlight
-      ),
-    onSuccess: () => {
-      setRegenOpen(false);
-      setRegenMsg("重新生成中…");
-      progressAbortRef.current?.abort();
-      const ac = new AbortController();
-      progressAbortRef.current = ac;
-      subscribeSSE<ProgressSSEEvent>(
-        `/courses/${courseId}/progress`,
-        (ev) => {
-          // 只响应当前章节的事件，其他章节的重生成进度不干扰本页提示
-          if (ev.document_id && ev.document_id !== documentId) return;
-          if (ev.type === "chapter_done") {
-            setRegenMsg("");
-            progressAbortRef.current?.abort();
-            queryClient.invalidateQueries({ queryKey: ["doc", documentId] });
-            invalidate();
-            queryClient.invalidateQueries({ queryKey: ["doc-kps", documentId] });
-            queryClient.invalidateQueries({ queryKey: ["exercises", documentId] });
-          } else if (ev.type === "chapter_failed") {
-            setRegenMsg(`重新生成失败：${ev.error ?? "未知错误"}`);
-            progressAbortRef.current?.abort();
-          }
-        },
-        ac.signal
-      ).catch(() => {
-        // 断流兜底：进度事件可能半途丢失，强制刷新正文使最新生成内容落地
-        queryClient.invalidateQueries({ queryKey: ["doc", documentId] });
-        setRegenMsg("");
-      });
+        regenAutoHighlight,
+        {
+          ...(confirmRetry ? { confirm_retry: true } : {}),
+          requestKey: key,
+        }
+      );
     },
-    onError: (e) => showToast(`❌ ${(e as Error).message}`),
+    onSuccess: () => {
+      regenKeyKeeper.current.reset();
+      setRegenOpen(false);
+      setRegenConfirmOpen(false);
+      setRegenMsg("重新生成中…");
+      queryClient.invalidateQueries({ queryKey: ["course-task", courseId] });
+      progressAbortRef.current?.abort();
+      if (progressTimerRef.current) clearTimeout(progressTimerRef.current);
+      let disposed = false;
+      let terminal = false;
+      const refresh = () => {
+        queryClient.invalidateQueries({ queryKey: ["doc", documentId] });
+        invalidate();
+        queryClient.invalidateQueries({ queryKey: ["doc-kps", documentId] });
+        queryClient.invalidateQueries({ queryKey: ["course-task", courseId] });
+        queryClient.invalidateQueries({ queryKey: ["course", courseId] });
+        queryClient.invalidateQueries({ queryKey: ["courses"] });
+      };
+      const connect = () => {
+        if (disposed || terminal) return;
+        const ac = new AbortController();
+        progressAbortRef.current = ac;
+        subscribeSSE<ProgressSSEEvent>(
+          `/courses/${courseId}/progress`,
+          (ev) => {
+            if (disposed || terminal) return;
+            if (ev.type === "snapshot" && ev.documents) {
+              const current = ev.documents.find((d) => d.document_id === documentId);
+              if (current?.status === "done") {
+                terminal = true;
+                setRegenMsg("");
+                refresh();
+                ac.abort();
+              } else if (current?.status === "failed") {
+                terminal = true;
+                setRegenMsg(`重新生成失败：${current.error ?? "未知错误"}`);
+                refresh();
+                ac.abort();
+              }
+              return;
+            }
+            // 只响应当前章节的事件，其他章节的重生成进度不干扰本页提示
+            if (ev.document_id && ev.document_id !== documentId) return;
+            if (ev.type === "chapter_done") {
+              terminal = true;
+              setRegenMsg("");
+              refresh();
+              ac.abort();
+            } else if (ev.type === "chapter_failed") {
+              terminal = true;
+              setRegenMsg(`重新生成失败：${ev.error ?? "未知错误"}`);
+              refresh();
+              ac.abort();
+            } else if (ev.type === "task_interrupted" || ev.type === "task_cancelled") {
+              terminal = true;
+              setRegenMsg("生成被中断，模型调用结果未知，可能已产生额外费用；请确认后重试。");
+              refresh();
+              ac.abort();
+            } else if (ev.type === "course_done") {
+              terminal = true;
+              refresh();
+              setRegenMsg("");
+              ac.abort();
+            }
+          },
+          ac.signal
+        )
+          .then(() => {
+            if (disposed || terminal || ac.signal.aborted) return;
+            progressTimerRef.current = setTimeout(connect, 1200);
+          })
+          .catch(() => {
+            if (disposed || ac.signal.aborted) return;
+            // 断流兜底：进度事件可能半途丢失，刷新正文并重连获取最新快照
+            refresh();
+            progressTimerRef.current = setTimeout(connect, 1500);
+          });
+      };
+      connect();
+      // 组件卸载或切章时通过 progressAbortRef + timer 清理
+    },
+    onError: (e, confirmRetry) => {
+      if (
+        !confirmRetry &&
+        e instanceof ApiError &&
+        e.status === 409 &&
+        (e.data as { code?: string } | undefined)?.code === "CONFIRM_RETRY_REQUIRED"
+      ) {
+        setRegenConfirmOpen(true);
+        return;
+      }
+      showToast(`❌ ${(e as Error).message}`);
+    },
   });
 
   if (contentQuery.isLoading) {
@@ -992,6 +1169,14 @@ export default function ReaderPage() {
             </Button>
             <Button
               variant="ghost"
+              className="text-xs whitespace-nowrap shrink-0"
+              onClick={openEditContent}
+              title="编辑本章 Markdown 正文（保存时校验版本）"
+            >
+              ✏️ 编辑正文
+            </Button>
+            <Button
+              variant="ghost"
               className={`text-xs whitespace-nowrap shrink-0 transition-colors ${
                 drawerOpen && !isClosingDrawer
                   ? "bg-brand-50 text-brand-700 dark:bg-brand-950/40 dark:text-brand-300 font-semibold"
@@ -1108,6 +1293,8 @@ export default function ReaderPage() {
                   onRun={onRunCode}
                   adhdMode={adhdMode}
                   pIndex={paragraphIndices[i]}
+                  interactive={canRun}
+                  canPlot={true}
                   onReviseSection={
                     doc.source === "imported"
                       ? undefined
@@ -1118,7 +1305,7 @@ export default function ReaderPage() {
             );
           })}
 
-          {/* 章末自主重点对比自测 */}
+          {/* 章末自主重点对比自测（桌面与云端共用云端生成模型 highlights） */}
           {documentId && (
             <ChapterHighlightCompare
               documentId={documentId}
@@ -1128,7 +1315,7 @@ export default function ReaderPage() {
             />
           )}
 
-          {/* 章末学习达成与结构复盘卡片 */}
+          {/* 章末学习达成与结构复盘卡片（桌面与云端均展示） */}
           <ChapterSummaryCard
             chapterIndex={doc.chapter_index}
             chapterTitle={doc.title}
@@ -1278,6 +1465,7 @@ export default function ReaderPage() {
           onHighlight={() => createAnnotation.mutate(false)}
           onNote={handleCreateNote}
           onDismiss={() => setSelection(null)}
+          allowAsk
         />
       )}
 
@@ -1301,7 +1489,7 @@ export default function ReaderPage() {
         />
       )}
 
-      {/* 重新生成对话框 */}
+      {/* 重新生成对话框（桌面与云端共用，云端确认后写模型 attempt 与任务） */}
       <Modal open={regenOpen} onClose={() => setRegenOpen(false)} title="重新生成本章">
         <p className="text-sm text-gray-600 dark:text-gray-400">
           将重新生成本章内容（当前版本会保留为历史快照，标注会尽力保留锚定）。
@@ -1331,9 +1519,83 @@ export default function ReaderPage() {
           <Button variant="secondary" onClick={() => setRegenOpen(false)}>
             取消
           </Button>
-          <Button disabled={regenerate.isPending} onClick={() => regenerate.mutate()}>
+          <Button disabled={regenerate.isPending} onClick={() => regenerate.mutate(false)}>
             {regenerate.isPending ? "提交中…" : "开始重新生成"}
           </Button>
+        </div>
+      </Modal>
+      <ConfirmDialog
+        open={regenConfirmOpen}
+        title="确认重试本章生成？"
+        message="上次生成失败或中断，结果未知；重试会重新调用云端模型，可能产生额外费用。确认后才会发起重试。"
+        confirmText="确认重试"
+        onCancel={() => setRegenConfirmOpen(false)}
+        onConfirm={() => {
+          setRegenConfirmOpen(false);
+          regenerate.mutate(true);
+        }}
+      />
+
+      {/* 正文编辑对话框（base_revision 冲突时保留草稿，不覆盖新版本） */}
+      <Modal
+        open={editOpen}
+        onClose={() => {
+          if (!saveEdit.isPending) setEditOpen(false);
+        }}
+        title="编辑正文"
+        width="max-w-3xl"
+      >
+        <div className="space-y-3">
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            当前版本 v{editBaseVersion}。保存会创建新版本并重建段落索引，批注会尽力重新定位；若正文已被其他页面更新，将返回冲突并保留你的编辑稿。
+          </p>
+          {editConflict && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              <p className="font-medium">⚠️ 版本冲突：{editConflict}</p>
+              <p className="mt-1">你的草稿仍保留在下方编辑器中，未覆盖线上正文。</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button variant="secondary" className="text-xs" onClick={() => void copyEditDraft()}>
+                  复制草稿
+                </Button>
+                <Button
+                  variant="secondary"
+                  className="text-xs"
+                  disabled={editReloading}
+                  onClick={() => void reloadLatestContent()}
+                >
+                  {editReloading ? "加载中…" : "加载最新正文"}
+                </Button>
+              </div>
+            </div>
+          )}
+          {editErr && <p className="text-sm text-red-600 dark:text-red-400">{editErr}</p>}
+          <Textarea
+            rows={18}
+            className="font-mono text-xs"
+            value={editDraft}
+            onChange={(e) => setEditDraft(e.target.value)}
+            aria-label="Markdown 正文"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-gray-400 dark:text-gray-500">
+              草稿长度：{editDraft.length} 字符
+            </span>
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" disabled={saveEdit.isPending} onClick={() => setEditOpen(false)}>
+                取消
+              </Button>
+              <Button
+                disabled={saveEdit.isPending || editDraft === content.markdown}
+                onClick={() => {
+                  setEditErr("");
+                  setEditConflict("");
+                  saveEdit.mutate();
+                }}
+              >
+                {saveEdit.isPending ? "保存中…" : "保存正文"}
+              </Button>
+            </div>
+          </div>
         </div>
       </Modal>
 
@@ -1346,9 +1608,11 @@ export default function ReaderPage() {
           const a = annToDelete;
           setAnnToDelete(null);
           if (!a) return;
+          const key = deleteAnnKeyKeeper.current.keyFor({ id: a.id });
           api.annotations
-            .remove(a.id)
+            .remove(a.id, key)
             .then(() => {
+              deleteAnnKeyKeeper.current.reset();
               invalidate();
               if (activeAnn?.id === a.id) {
                 closeAnnotation();
@@ -1396,7 +1660,7 @@ export default function ReaderPage() {
         onCancel={() => setReviseImpact(null)}
       />
 
-      {/* 单段落手术式重写与核验弹窗 */}
+      {/* 单段落手术式重写与核验弹窗（桌面与云端共用；409 冲突保留修订稿） */}
       {reviseTarget && documentId && (
         <SectionReviseModal
           isOpen={true}
@@ -1411,43 +1675,57 @@ export default function ReaderPage() {
             queryClient.invalidateQueries({ queryKey: ["compare-highlights", documentId] });
             setFlashSection(reviseTarget.sectionId);
             setTimeout(() => setFlashSection(null), 2500);
-            // 下游一致性：该段落挂载了练习时提醒按新讲义重新生成（§11）
-            if (affectedPractice && affectedPractice.length > 0) {
+            // 下游一致性：仅当确实波及关联练习时提醒；云端暂无练习域不弹空提醒
+            if (affectedPractice && affectedPractice.some((it) => it.exercise_count > 0)) {
               setReviseImpact(affectedPractice);
+            } else {
+              showToast("✅ 段落修订已应用");
             }
           }}
         />
       )}
 
-      {/* 统一 AI 助教面板：划线提问（阅读场景）与练习辅导（练习场景）共用，上下文跨讲义/练习延续 */}
+      {/* 统一 AI 助教面板：本地与云端共用同一会话/流式/确认协议；划线入口同时承载标注管理 */}
       {(assistantOpen || currentActiveAnn) && (
         <AssistantPanel
           open={assistantOpen || !!currentActiveAnn}
           closing={isClosingCard}
           contextType="document"
           contextId={doc.id}
-          contextLabel={assistantLabel || "📖 本章讲义"}
+          contextLabel={assistantLabel || (currentActiveAnn ? "🖍 个人批注" : "📖 本章讲义")}
           scene={assistantScene}
           annotation={currentActiveAnn}
           fontSize={courseFontSize}
           onClose={closeAnnotation}
           onJumpAnnotation={(a) => jumpTo(a.section_id, a.id)}
           onColorChange={(a, c) => {
+            const key = updateAnnKeyKeeper.current.keyFor({ id: a.id, color: c });
             api.annotations
-              .update(a.id, { color: c })
-              .then(() => invalidate())
+              .update(a.id, { color: c }, key)
+              .then(() => {
+                updateAnnKeyKeeper.current.reset();
+                invalidate();
+              })
               .catch((e) => showToast(`❌ ${(e as Error).message}`));
           }}
           onNoteSave={(a, note) => {
+            const key = updateAnnKeyKeeper.current.keyFor({ id: a.id, note });
             api.annotations
-              .update(a.id, { note })
-              .then(() => invalidate())
+              .update(a.id, { note }, key)
+              .then(() => {
+                updateAnnKeyKeeper.current.reset();
+                invalidate();
+              })
               .catch((e) => showToast(`❌ ${(e as Error).message}`));
           }}
           onDeleteAnnotation={(a) => {
+            const key = deleteAnnKeyKeeper.current.keyFor({ id: a.id });
             api.annotations
-              .remove(a.id)
-              .then(() => invalidate())
+              .remove(a.id, key)
+              .then(() => {
+                deleteAnnKeyKeeper.current.reset();
+                invalidate();
+              })
               .catch((e) => showToast(`❌ ${(e as Error).message}`));
           }}
         />

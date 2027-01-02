@@ -56,6 +56,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         raise
     await init_db()
 
+    from app.services.import_preview import cleanup_expired_imports
+
+    cleanup_expired_imports()  # 启动补扫过期/无主导入预览
+
     from app.sample_course import seed_sample_course
     from app.services.mindmap import seed_sample_mindmap
     from app.services.search import backfill_fts
@@ -254,8 +258,88 @@ def _is_trusted_host(h_host: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
+def _path_is(path: str, base: str) -> bool:
+    return path == base or path.startswith(base + "/")
+
+
+def _is_desktop_discovery(method: str, path: str) -> bool:
+    return (method in ("GET", "HEAD") and path == "/api/system/probe") or (
+        method == "POST" and path == "/api/system/desktop-auth"
+    )
+
+
+def _requires_desktop_admin(method: str, path: str) -> bool:
+    """需要 local_admin 的路由清单（其余业务接口本机浏览器/局域网可用）。"""
+    if method == "POST" and path == "/api/executions":
+        return True
+    if _path_is(path, "/api/runtime") or _path_is(path, "/api/relay") or _path_is(path, "/api/update"):
+        return True
+    if _path_is(path, "/api/system"):
+        # 仅放行桌面壳探测与换取管理会话两个发现端点
+        if _is_desktop_discovery(method, path):
+            return False
+        return True
+    if path in (
+        "/api/settings/open-data-dir",
+        "/api/settings/open-downloads-dir",
+        "/api/settings/llm/test",
+        "/api/llm/ollama/models",
+    ):
+        return True
+    if _path_is(path, "/api/settings/mirrors"):
+        return True
+    return False
+
+
+def _admin_scope_error_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"code": "ADMIN_SCOPE_REQUIRED", "detail": "仅桌面管理端允许此操作"},
+    )
+
+
+def _extract_lan_token(scope, headers: dict[bytes, bytes]) -> tuple[str, bool]:
+    """提取局域网访问令牌；返回 (token, 是否来自 query)。"""
+    import urllib.parse
+
+    query_str = scope.get("query_string", b"").decode("latin-1")
+    for chunk in query_str.split("&"):
+        if chunk.startswith("token="):
+            return urllib.parse.unquote(chunk[6:]), True
+    token = headers.get(b"x-access-token", b"").decode("latin-1")
+    if token:
+        return token, False
+    cookie_header = headers.get(b"cookie", b"").decode("latin-1")
+    for item in cookie_header.split(";"):
+        item = item.strip()
+        if item.startswith("lf_token="):
+            return urllib.parse.unquote(item[9:]), False
+    return "", False
+
+
+def _lan_token_is_valid(token: str) -> bool:
+    import secrets
+
+    from app.services.system import get_access_token, is_lan_access_enabled
+
+    if not token or not token.isascii() or not is_lan_access_enabled():
+        return False
+    expected = get_access_token()
+    if not expected or not expected.isascii():
+        return False
+    try:
+        return secrets.compare_digest(token, expected)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class _AccessGuard:
-    """纯 ASGI 中间件：非回环来源（局域网）必须携带访问令牌；本机与桌面壳直通。
+    """纯 ASGI 中间件：判定访问范围（local_admin/local_browser/lan_client）与认证状态。
+
+    - 仅回环来源 + 有效桌面管理凭据（Header 令牌或已签发会话 Cookie）才是 local_admin；
+      绝不凭回环 IP 或前端自报头授予管理权限。
+    - 非回环来源（局域网）须开启局域网访问并携带有效访问令牌。
+    - 路由级拦截：敏感管理路由要求 local_admin，否则 403 ADMIN_SCOPE_REQUIRED。
 
     不用 BaseHTTPMiddleware：避免对流式响应（SSE）引入缓冲层。
     """
@@ -264,169 +348,237 @@ class _AccessGuard:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            headers = {k.lower(): v for k, v in scope.get("headers", [])}
-            host_header = headers.get(b"host", b"").decode("latin-1").strip().lower()
-            parsed_host = _parse_host_header(host_header) if host_header else ("", 80)
-            h_host, host_port = parsed_host if parsed_host else (None, 80)
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-            # 1. Host 头合法性校验（防 DNS rebinding 攻击）：
-            # 攻击者通过公共域名绑定 127.0.0.1 试图 drive-by 绕过回环免令牌限制，
-            # 任何 Host 头非本机回环/机器名/合法 IP 的请求一律拒绝
-            if host_header and (parsed_host is None or not _is_trusted_host(h_host or "")):
-                res = JSONResponse(status_code=403, content={"detail": "非法的 Host 请求头，拒绝访问"})
-                await res(scope, receive, send)
+        state = scope.get("state")
+        if not isinstance(state, dict):
+            state = {}
+            scope["state"] = state
+        state["lf_access_scope"] = None
+        state["lf_auth_status"] = "anonymous"
+
+        method = scope.get("method", "")
+        path = scope.get("path", "")
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        host_header = headers.get(b"host", b"").decode("latin-1").strip().lower()
+        parsed_host = _parse_host_header(host_header) if host_header else ("", 80)
+        h_host, host_port = parsed_host if parsed_host else (None, 80)
+
+        # 1. Host 头合法性校验（防 DNS rebinding 攻击）：
+        # 攻击者通过公共域名绑定 127.0.0.1 试图 drive-by 绕过回环免令牌限制，
+        # 任何 Host 头非本机回环/机器名/合法 IP 的请求一律拒绝
+        if host_header and (parsed_host is None or not _is_trusted_host(h_host or "")):
+            res = JSONResponse(status_code=403, content={"detail": "非法的 Host 请求头，拒绝访问"})
+            await res(scope, receive, send)
+            return
+
+        # 2. 变更类 /api 请求的同源校验（对回环与局域网一视同仁）：
+        # multipart/form-data 与 form 编码属 CORS simple request，无 preflight，
+        # 回环免令牌端口上本机浏览器恶意页面可 drive-by 提交（如视觉调用烧额度）。
+        # 浏览器对 POST 必带 Origin；合法客户端（桌面壳/手机 PWA）Origin 与 Host 同源，
+        # 非浏览器客户端（curl）不带 Origin → 放行，不影响任何正常用法。
+        if method not in ("GET", "HEAD", "OPTIONS") and path.startswith("/api/"):
+            origin = headers.get(b"origin", b"").decode("latin-1").strip()
+            sec_fetch_site = headers.get(b"sec-fetch-site", b"").decode("latin-1").strip().lower()
+
+            def _reject() -> JSONResponse:
+                return JSONResponse(status_code=403, content={"detail": "跨站请求已被拒绝"})
+
+            # Sec-Fetch-Site 由现代浏览器强制携带，非同源直接拒
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                await _reject()(scope, receive, send)
                 return
+            if origin:
+                try:
+                    from urllib.parse import urlsplit
 
-            # 2. 变更类 /api 请求的同源校验（对回环与局域网一视同仁）：
-            # multipart/form-data 与 form 编码属 CORS simple request，无 preflight，
-            # 回环免令牌端口上本机浏览器恶意页面可 drive-by 提交（如视觉调用烧额度）。
-            # 浏览器对 POST 必带 Origin；合法客户端（桌面壳/手机 PWA）Origin 与 Host 同源，
-            # 非浏览器客户端（curl）不带 Origin → 放行，不影响任何正常用法。
-            if scope.get("method") not in ("GET", "HEAD", "OPTIONS") and scope.get("path", "").startswith("/api/"):
-                origin = headers.get(b"origin", b"").decode("latin-1").strip()
-                sec_fetch_site = headers.get(b"sec-fetch-site", b"").decode("latin-1").strip().lower()
+                    o = urlsplit(origin)
+                    origin_host = (o.hostname or "").lower()
+                    origin_port = o.port or (443 if o.scheme == "https" else 80)
 
-                def _reject() -> JSONResponse:
-                    return JSONResponse(status_code=403, content={"detail": "跨站请求已被拒绝"})
-
-                # Sec-Fetch-Site 由现代浏览器强制携带，非同源直接拒
-                if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
-                    await _reject()(scope, receive, send)
-                    return
-                if origin:
-                    try:
-                        from urllib.parse import urlsplit
-
-                        o = urlsplit(origin)
-                        origin_host = (o.hostname or "").lower()
-                        origin_port = o.port or (443 if o.scheme == "https" else 80)
-
-                        if origin_host != h_host or origin_port != host_port:
-                            await _reject()(scope, receive, send)
-                            return
-                    except Exception:  # noqa: BLE001  Origin 畸形按拒绝处理
+                    if origin_host != h_host or origin_port != host_port:
                         await _reject()(scope, receive, send)
                         return
-
-            client = scope.get("client")
-            host = client[0] if client else ""
-            if host.startswith("::ffff:"):  # IPv4-mapped IPv6 归一化（双栈绑定下的本机回环）
-                host = host[7:]
-            if host not in ("127.0.0.1", "::1"):
-                from app.services.system import get_access_token, is_lan_access_enabled
-
-                path = scope.get("path", "")
-                is_html_req = not path.startswith("/api/") and any(
-                    k.lower() == b"accept" and b"text/html" in v.lower()
-                    for k, v in scope.get("headers", [])
-                )
-
-                if not is_lan_access_enabled():
-                    detail_msg = "局域网访问已在设置中关闭。如需从其他设备访问，请在设置中开启「局域网访问」。"
-                    if is_html_req:
-                        resp = HTMLResponse(
-                            status_code=403,
-                            content=_render_lan_auth_html("局域网访问未开启", detail_msg, show_input=False),
-                        )
-                    else:
-                        resp = JSONResponse(
-                            status_code=403,
-                            content={"detail": detail_msg},
-                        )
-                    await resp(scope, receive, send)
+                except Exception:  # noqa: BLE001  Origin 畸形按拒绝处理
+                    await _reject()(scope, receive, send)
                     return
 
-                # 静态打包资产（JS/CSS/图标/PWA 清单/Service Worker 等）无敏感数据，豁免 token 校验，防止未就绪的浏览器白屏
-                if (
-                    path.startswith("/assets/")
-                    or path.startswith("/icons/")
-                    or path
-                    in (
-                        "/favicon.ico",
-                        "/favicon.svg",
-                        "/apple-touch-icon.png",
-                        "/manifest.webmanifest",
-                        "/manifest.json",
-                        "/sw.js",
+        from learnflow_core.identity import is_loopback_client
+
+        from app.services.desktop_auth import (
+            has_invalid_desktop_admin_credential,
+            is_trusted_desktop_admin,
+        )
+
+        client = scope.get("client")
+        host = str(client[0] if client else "")
+        loopback = is_loopback_client(host)
+
+        if loopback:
+            # 桌面壳发现端点：仅回环可达，交由路由自身校验（desktop-auth 自行验 Header）
+            if _is_desktop_discovery(method, path):
+                await self.app(scope, receive, send)
+                return
+
+            if is_trusted_desktop_admin(scope, loopback=True):
+                state["lf_access_scope"] = "local_admin"
+                state["lf_auth_status"] = "authenticated"
+            else:
+                invalid = has_invalid_desktop_admin_credential(scope, loopback=True)
+                if not invalid:
+                    lan_token, _ = _extract_lan_token(scope, headers)
+                    if lan_token and not _lan_token_is_valid(lan_token):
+                        invalid = True
+                if invalid:
+                    state["lf_access_scope"] = None
+                    state["lf_auth_status"] = "expired"
+                    if method in ("GET", "HEAD") and (
+                        path == "/api/capabilities" or not path.startswith("/api/")
+                    ):
+                        await self.app(scope, receive, send)
+                        return
+                    res = JSONResponse(
+                        status_code=401,
+                        content={"detail": "凭据无效或已失效：请重新授权桌面管理端，或刷新局域网访问令牌。"},
                     )
-                ):
-                    await self.app(scope, receive, send)
+                    await res(scope, receive, send)
                     return
+                state["lf_access_scope"] = "local_browser"
+                state["lf_auth_status"] = "authenticated"
 
-                import secrets
-                import urllib.parse
+            if _requires_desktop_admin(method, path) and state["lf_access_scope"] != "local_admin":
+                await _admin_scope_error_response()(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
+            return
 
-                server_token = get_access_token()
-                token = ""
-                found_in_query = False
+        # ---- 非回环（局域网/远程） ----
+        if _is_desktop_discovery(method, path):
+            res = JSONResponse(status_code=403, content={"detail": "仅允许本机访问"})
+            await res(scope, receive, send)
+            return
 
-                # 1. 优先尝试从 query_string 获取 token
-                query_str = scope.get("query_string", b"").decode("latin-1")
-                for chunk in query_str.split("&"):
-                    if chunk.startswith("token="):
-                        token = urllib.parse.unquote(chunk[6:])
-                        found_in_query = True
-                        break
+        # GET /api/capabilities 可选认证：解析状态后直接交由路由返回占位/能力
+        if method in ("GET", "HEAD") and path == "/api/capabilities":
+            lan_token, _ = _extract_lan_token(scope, headers)
+            if lan_token and _lan_token_is_valid(lan_token):
+                state["lf_access_scope"] = "lan_client"
+                state["lf_auth_status"] = "authenticated"
+            elif lan_token:
+                state["lf_access_scope"] = None
+                state["lf_auth_status"] = "expired"
+            elif has_invalid_desktop_admin_credential(scope, loopback=False):
+                state["lf_access_scope"] = None
+                state["lf_auth_status"] = "expired"
+            else:
+                state["lf_access_scope"] = None
+                state["lf_auth_status"] = "anonymous"
+            await self.app(scope, receive, send)
+            return
 
-                # 2. 尝试从 Header 获取 x-access-token
-                if not token:
-                    for k, v in scope.get("headers", []):
-                        if k.lower() == b"x-access-token":
-                            token = v.decode("latin-1")
-                            break
+        from app.services.system import get_access_token, is_lan_access_enabled
 
-                # 3. 尝试从 Cookie 获取 lf_token
-                if not token:
-                    for k, v in scope.get("headers", []):
-                        if k.lower() == b"cookie":
-                            cookie_header = v.decode("latin-1")
-                            for item in cookie_header.split(";"):
-                                item = item.strip()
-                                if item.startswith("lf_token="):
-                                    token = urllib.parse.unquote(item[9:])
-                                    break
-                            if token:
-                                break
+        is_html_req = not path.startswith("/api/") and any(
+            k.lower() == b"accept" and b"text/html" in v.lower()
+            for k, v in scope.get("headers", [])
+        )
 
-                if not token:
-                    detail_msg = "未提供访问令牌：请用设置页「局域网访问」里带 token 的完整地址打开。"
-                    if is_html_req:
-                        resp = HTMLResponse(
-                            status_code=401,
-                            content=_render_lan_auth_html("未提供访问令牌", detail_msg, show_input=True),
-                        )
-                    else:
-                        resp = JSONResponse(status_code=401, content={"detail": detail_msg})
-                    await resp(scope, receive, send)
-                    return
+        if not is_lan_access_enabled():
+            detail_msg = "局域网访问已在设置中关闭。如需从其他设备访问，请在设置中开启「局域网访问」。"
+            if is_html_req:
+                resp = HTMLResponse(
+                    status_code=403,
+                    content=_render_lan_auth_html("局域网访问未开启", detail_msg, show_input=False),
+                )
+            else:
+                resp = JSONResponse(
+                    status_code=403,
+                    content={"detail": detail_msg},
+                )
+            await resp(scope, receive, send)
+            return
 
-                # compare_digest 仅接受 ASCII 字符串：非 ASCII 令牌（手输污染等）先拦下，避免 TypeError 500
-                if not token or not token.isascii() or not secrets.compare_digest(token, server_token):
-                    detail_msg = "访问令牌错误或已失效：请在电脑端设置页重新复制最新的局域网访问地址。"
-                    if is_html_req:
-                        resp = HTMLResponse(
-                            status_code=401,
-                            content=_render_lan_auth_html("访问令牌错误或已失效", detail_msg, show_input=True),
-                        )
-                    else:
-                        resp = JSONResponse(status_code=401, content={"detail": detail_msg})
-                    await resp(scope, receive, send)
-                    return
+        # 静态打包资产（JS/CSS/图标/PWA 清单/Service Worker 等）无敏感数据，豁免 token 校验，防止未就绪的浏览器白屏
+        if (
+            path.startswith("/assets/")
+            or path.startswith("/icons/")
+            or path
+            in (
+                "/favicon.ico",
+                "/favicon.svg",
+                "/apple-touch-icon.png",
+                "/manifest.webmanifest",
+                "/manifest.json",
+                "/sw.js",
+            )
+        ):
+            await self.app(scope, receive, send)
+            return
 
-                # 若是通过 query_string 带有效 token 访问，自动下发 Set-Cookie 便于后续请求无缝通行
-                if found_in_query and secrets.compare_digest(token, server_token):
-                    async def send_with_cookie(message):
-                        if message["type"] == "http.response.start":
-                            headers = list(message.get("headers", []))
-                            # HttpOnly：前端只从 localStorage/query 取 token 走 x-access-token 头，不读 cookie
-                            cookie_val = f"lf_token={urllib.parse.quote(token)}; Path=/; SameSite=Lax; Max-Age=2592000; HttpOnly"
-                            headers.append((b"set-cookie", cookie_val.encode("latin-1")))
-                            message["headers"] = headers
-                        await send(message)
+        token, found_in_query = _extract_lan_token(scope, headers)
+        server_token = get_access_token()
 
-                    await self.app(scope, receive, send_with_cookie)
-                    return
+        if not token:
+            state["lf_access_scope"] = None
+            state["lf_auth_status"] = "anonymous"
+            detail_msg = "未提供访问令牌：请用设置页「局域网访问」里带 token 的完整地址打开。"
+            if is_html_req:
+                resp = HTMLResponse(
+                    status_code=401,
+                    content=_render_lan_auth_html("未提供访问令牌", detail_msg, show_input=True),
+                )
+            else:
+                resp = JSONResponse(status_code=401, content={"detail": detail_msg})
+            await resp(scope, receive, send)
+            return
+
+        # compare_digest 仅接受 ASCII 字符串：非 ASCII 令牌（手输污染等）先拦下，避免 TypeError 500
+        import secrets
+
+        token_ok = False
+        if token.isascii() and server_token and server_token.isascii():
+            try:
+                token_ok = secrets.compare_digest(token, server_token)
+            except Exception:  # noqa: BLE001
+                token_ok = False
+        if not token_ok:
+            state["lf_access_scope"] = None
+            state["lf_auth_status"] = "expired"
+            detail_msg = "访问令牌错误或已失效：请在电脑端设置页重新复制最新的局域网访问地址。"
+            if is_html_req:
+                resp = HTMLResponse(
+                    status_code=401,
+                    content=_render_lan_auth_html("访问令牌错误或已失效", detail_msg, show_input=True),
+                )
+            else:
+                resp = JSONResponse(status_code=401, content={"detail": detail_msg})
+            await resp(scope, receive, send)
+            return
+
+        state["lf_access_scope"] = "lan_client"
+        state["lf_auth_status"] = "authenticated"
+
+        if _requires_desktop_admin(method, path):
+            await _admin_scope_error_response()(scope, receive, send)
+            return
+
+        # 若是通过 query_string 带有效 token 访问，自动下发 Set-Cookie 便于后续请求无缝通行
+        if found_in_query:
+            import urllib.parse
+
+            async def send_with_cookie(message):
+                if message["type"] == "http.response.start":
+                    headers_out = list(message.get("headers", []))
+                    # HttpOnly：前端只从 localStorage/query 取 token 走 x-access-token 头，不读 cookie
+                    cookie_val = f"lf_token={urllib.parse.quote(token)}; Path=/; SameSite=Lax; Max-Age=2592000; HttpOnly"
+                    headers_out.append((b"set-cookie", cookie_val.encode("latin-1")))
+                    message["headers"] = headers_out
+                await send(message)
+
+            await self.app(scope, receive, send_with_cookie)
+            return
 
         await self.app(scope, receive, send)
 

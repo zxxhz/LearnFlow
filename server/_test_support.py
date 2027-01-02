@@ -1,4 +1,4 @@
-"""服务端测试隔离环境辅助（临时 data 目录 + 独立 admin.db + 租户缓存重置）。"""
+"""服务端测试隔离环境辅助（临时 data 目录 + 独立 admin.db）。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,7 +10,6 @@ from server.admin_auth import admin_rate_limiter, clear_setup_token_cache
 from server.admin_db import admin_db, generate_api_key, hash_api_key, make_key_prefix
 from server.auth import auth_rate_limiter
 from server.config import settings
-from server.tenancy import reset_tenant_cache
 
 
 class IsolatedEnv:
@@ -29,7 +28,6 @@ class IsolatedEnv:
         admin_db.reload_cache()
         admin_db.reset_touch_cache()
         admin_db.init_db_sync()
-        reset_tenant_cache()
         auth_rate_limiter.clear()
         admin_rate_limiter.clear()
         return self
@@ -48,7 +46,6 @@ class IsolatedEnv:
     def stop(self):
         admin_db.reload_cache()
         admin_db.reset_touch_cache()
-        reset_tenant_cache()
         auth_rate_limiter.clear()
         admin_rate_limiter.clear()
         clear_setup_token_cache()

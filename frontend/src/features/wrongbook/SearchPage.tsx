@@ -6,6 +6,7 @@ import { api } from "../../lib/api";
 import type { SearchHit } from "../../lib/types";
 import { Button, EmptyState, Spinner } from "../../components/ui";
 
+
 type HitKind = "all" | "document" | "annotation" | "bank" | "mindmap";
 
 const KIND_META: Record<

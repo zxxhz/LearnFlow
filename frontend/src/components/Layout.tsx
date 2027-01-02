@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, getRelayConfig } from "../lib/api";
+import { api } from "../lib/api";
 import type { UpdateCheckResult } from "../lib/types";
 import { useTheme } from "../lib/theme";
 import { safeSessionStorage, safeStorage } from "../lib/safeStorage";
@@ -11,8 +11,9 @@ import UpdateDialog from "./UpdateDialog";
 import AssistantPanel from "./AssistantPanel";
 import { Toast, ConfirmDialog, isModalOpen, _escStack } from "./ui";
 import type { ToastPayload } from "../lib/toast";
-import { clearOfflineCache } from "../lib/offlineCache";
+import { clearAllUserBrowserStorage } from "../lib/userStorage";
 import RelayStatusBadge from "./RelayStatusBadge";
+import { useCapabilities, useIsCloud } from "../platform/CapabilitiesContext";
 
 const NAV_ITEMS = [
   { to: "/", label: "首页", icon: "🏠" },
@@ -25,12 +26,25 @@ const NAV_ITEMS = [
   { to: "/settings", label: "设置", icon: "⚙️" },
 ];
 
+const CLOUD_NAV_PATHS = new Set([
+  "/",
+  "/mindmap",
+  "/dashboard",
+  "/wrongbook",
+  "/bank",
+  "/solve",
+  "/search",
+  "/settings",
+]);
+
 function NavLinks({ onNavigate, onOpenAssistant }: { onNavigate?: () => void; onOpenAssistant?: () => void }) {
   const { pathname } = useLocation();
+  const isCloud = useIsCloud();
+  const items = isCloud ? NAV_ITEMS.filter((item) => CLOUD_NAV_PATHS.has(item.to)) : NAV_ITEMS;
 
   return (
     <nav className="flex-1 space-y-1 px-3">
-      {/* 全局 AI 助教入口（非路由按钮，Ctrl+J 同效） */}
+      {/* 全局 AI 助教入口（非路由按钮，Ctrl+J 同效；本地与云端均开放） */}
       {onOpenAssistant && (
         <button
           type="button"
@@ -46,7 +60,7 @@ function NavLinks({ onNavigate, onOpenAssistant }: { onNavigate?: () => void; on
           <kbd className="rounded bg-white/80 px-1 text-[10px] text-gray-500 dark:bg-gray-800 dark:text-gray-300">Ctrl J</kbd>
         </button>
       )}
-      {NAV_ITEMS.map((item) => {
+      {items.map((item) => {
         // 首页统辖课程树（课程详情 / 章节阅读 / 新建课程 / 导入课程）均视为首页处于激活态
         const isActive =
           item.to === "/"
@@ -80,6 +94,7 @@ function NavLinks({ onNavigate, onOpenAssistant }: { onNavigate?: () => void; on
 function NavActions({ onNavigate }: { onNavigate?: () => void }) {
   const navigate = useNavigate();
   const { pathname } = useLocation();
+  const isCloud = useIsCloud();
   // 首页右上角已提供「导入课程 / 拍照解题 / 新建课程」，避免侧栏重复展示
   if (pathname === "/") return null;
   return (
@@ -91,8 +106,19 @@ function NavActions({ onNavigate }: { onNavigate?: () => void }) {
         }}
         className="w-full rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-700"
       >
-        ＋ 新建课程
+        {isCloud ? "＋ AI 建课" : "＋ 新建课程"}
       </button>
+      {isCloud && (
+        <button
+          onClick={() => {
+            navigate("/courses/new?mode=manual");
+            onNavigate?.();
+          }}
+          className="w-full rounded-lg border border-gray-300 dark:border-gray-600 px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800/50"
+        >
+          ✍️ 手动建课
+        </button>
+      )}
       <button
         onClick={() => {
           navigate("/import");
@@ -111,17 +137,16 @@ function MobileNavDrawer({
   open,
   onClose,
   onOpenAssistant,
-  isRelayServer,
   currentUserLabel,
   onSwitchKey,
 }: {
   open: boolean;
   onClose: () => void;
   onOpenAssistant: () => void;
-  isRelayServer: boolean;
   currentUserLabel: string;
   onSwitchKey: () => void;
 }) {
+  const isCloud = useIsCloud();
   const [render, setRender] = useState(open);
   const [shown, setShown] = useState(false);
   const drawerRef = useRef<HTMLElement | null>(null);
@@ -185,8 +210,8 @@ function MobileNavDrawer({
         <NavLinks onNavigate={onClose} onOpenAssistant={onOpenAssistant} />
         <NavActions onNavigate={onClose} />
         <div className="p-3 border-t border-gray-100 dark:border-gray-800 space-y-2">
-          <RelayStatusBadge />
-          {isRelayServer && (
+          {!isCloud && <RelayStatusBadge />}
+          {isCloud && (
             <>
               {currentUserLabel && (
                 <div className="truncate px-1 text-xs text-gray-500 dark:text-gray-400" title={currentUserLabel}>
@@ -198,7 +223,7 @@ function MobileNavDrawer({
                 onClick={onSwitchKey}
                 className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
               >
-                切换密钥 / 退出
+                退出登录
               </button>
             </>
           )}
@@ -210,6 +235,8 @@ function MobileNavDrawer({
 
 export default function Layout() {
   const { pathname } = useLocation();
+  const isCloud = useIsCloud();
+  const capabilities = useCapabilities();
   const isReader = pathname.startsWith("/read/");
   const isMindMapCanvas = pathname.startsWith("/mindmap/") && pathname !== "/mindmap";
   const isImmersive = isReader || isMindMapCanvas;
@@ -286,22 +313,7 @@ export default function Layout() {
   const { theme, toggle: toggleTheme } = useTheme();
   const [dialogUpdate, setDialogUpdate] = useState<UpdateCheckResult | null>(null);
 
-  // 获取中转配置以区分云端 Web 服务端 vs 本地桌面客户端
-  const { data: relayConfig } = useQuery({
-    queryKey: ["relay-config"],
-    queryFn: getRelayConfig,
-    staleTime: 60_000,
-    retry: 1,
-  });
-
-  const isRelayServer = Boolean(
-    relayConfig?.is_relay_server || relayConfig?.service === "LearnFlow-Relay-Server"
-  );
-  const currentUserLabel = relayConfig?.current_user?.name
-    ? relayConfig.current_user.key_prefix
-      ? `${relayConfig.current_user.name} (${relayConfig.current_user.key_prefix})`
-      : relayConfig.current_user.name
-    : "";
+  const currentUserLabel = isCloud ? capabilities?.user?.name || "" : "";
 
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(
@@ -327,10 +339,11 @@ export default function Layout() {
     }
     try {
       localStorage.removeItem("lf_access_token");
+      localStorage.removeItem("learnflow-cloud-cache-scope");
     } catch {
       /* ignore */
     }
-    await clearOfflineCache();
+    await clearAllUserBrowserStorage();
     window.location.reload();
   };
 
@@ -346,14 +359,14 @@ export default function Layout() {
     retry: false,
     staleTime: Infinity,
     refetchOnWindowFocus: false,
-    enabled: !isRelayServer,
+    enabled: capabilities?.access_scope === "local_admin",
   });
 
   useEffect(() => {
-    if (!isRelayServer && update?.has_update && update.latest && safeSessionStorage.get("update-dismissed") !== update.latest) {
+    if (!isCloud && update?.has_update && update.latest && safeSessionStorage.get("update-dismissed") !== update.latest) {
       setDialogUpdate(update);
     }
-  }, [isRelayServer, update]);
+  }, [isCloud, update]);
 
   // 设置页「检查更新」发现新版本 → 强制弹窗（无视本会话已忽略）
   useEffect(() => {
@@ -445,7 +458,7 @@ export default function Layout() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assistantOpen, isImmersive]);
+  }, [assistantOpen, isImmersive, isCloud]);
 
   // 桌面壳模式下全局拦截 target="_blank" 外部链接，唤起系统默认浏览器
   useEffect(() => {
@@ -511,10 +524,12 @@ export default function Layout() {
                   <span className="truncate">{theme === "dark" ? "浅色" : "深色"}</span>
                 </button>
               </div>
-              <div className="px-1">
-                <RelayStatusBadge />
-              </div>
-              {isRelayServer && (
+              {!isCloud && (
+                <div className="px-1">
+                  <RelayStatusBadge />
+                </div>
+              )}
+              {isCloud && (
                 <>
                   {currentUserLabel && (
                     <div className="truncate px-1 text-xs text-gray-500 dark:text-gray-400" title={currentUserLabel}>
@@ -526,7 +541,7 @@ export default function Layout() {
                     onClick={handleSwitchKey}
                     className="w-full rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
                   >
-                    切换密钥 / 退出
+                    退出登录
                   </button>
                 </>
               )}
@@ -541,7 +556,6 @@ export default function Layout() {
           open={navOpen}
           onClose={() => setNavOpen(false)}
           onOpenAssistant={openGlobalAssistant}
-          isRelayServer={isRelayServer}
           currentUserLabel={currentUserLabel}
           onSwitchKey={handleSwitchKey}
         />
@@ -586,7 +600,7 @@ export default function Layout() {
             <span className="text-base font-bold text-brand-600 dark:text-brand-400">LearnFlow</span>
 
             <div className="ml-auto flex items-center gap-2">
-              <RelayStatusBadge />
+              {!isCloud && <RelayStatusBadge />}
               <button
                 onClick={toggleTheme}
                 className="rounded-md p-1.5 text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800"
@@ -622,8 +636,8 @@ export default function Layout() {
           void performLogout();
         }}
       />
-      {!isRelayServer && <UpdateDialog update={dialogUpdate} onClose={closeUpdateDialog} />}
-      {/* 全局 AI 助教抽屉（Ctrl+J / 侧栏入口）：global 会话 */}
+      {!isCloud && <UpdateDialog update={dialogUpdate} onClose={closeUpdateDialog} />}
+      {/* 全局 AI 助教抽屉（Ctrl+J / 侧栏入口）：global 会话；云端暂未开放模型能力 */}
       {(assistantOpen || assistantClosing) && (
         <AssistantPanel
           open={assistantOpen}

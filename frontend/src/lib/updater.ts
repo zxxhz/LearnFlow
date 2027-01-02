@@ -1,11 +1,15 @@
-// 应用内自动更新：tauri-plugin-updater 封装（PRD 实现备注 19）。
-// 桌面壳内（__TAURI_INTERNALS__ 存在）走插件检查/下载/静默安装；浏览器与局域网模式返回 null，
-// 调用方回退「查看发布页」链接。latest.json 随 GitHub Release 发布（见 README 发布流程）。
+// 应用内自动更新：桌面壳桥接由 @platform-bridge 按构建目标提供；
+// 云端 Web 构建解析到无桌面依赖的 browser 实现，桌面壳外（浏览器/局域网）返回 null。
+import {
+  isDesktopShell,
+  relaunchApp as platformRelaunchApp,
+  tauriSelfUpdate as platformTauriSelfUpdate,
+} from "@platform-bridge";
 import { api } from "./api";
 import { notify } from "./notify";
 
 export function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return isDesktopShell();
 }
 
 let lastOpenUrl = "";
@@ -45,28 +49,11 @@ export async function tauriSelfUpdate(
   onProgress?: (downloaded: number, total: number | null) => void
 ): Promise<{ version: string } | null> {
   if (!isTauri()) return null;
-  const { check } = await import("@tauri-apps/plugin-updater");
-  const update = await check();
-  if (!update) return null;
-  let downloaded = 0;
-  let total: number | null = null;
-  await update.downloadAndInstall((event) => {
-    if (event.event === "Started") {
-      total = event.data.contentLength ?? null;
-      onProgress?.(0, total);
-    } else if (event.event === "Progress") {
-      downloaded += event.data.chunkLength;
-      onProgress?.(downloaded, total);
-    } else if (event.event === "Finished") {
-      onProgress?.(total ?? downloaded, total);
-    }
-  });
-  return { version: update.version };
+  return platformTauriSelfUpdate(onProgress);
 }
 
 export async function relaunchApp(): Promise<void> {
-  const { relaunch } = await import("@tauri-apps/plugin-process");
-  await relaunch();
+  await platformRelaunchApp();
 }
 
 export interface MirrorUpdateProgress {

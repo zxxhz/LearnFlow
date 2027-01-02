@@ -27,6 +27,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from server.admin_db import admin_db
 from server.config import settings
 from server.tenancy import get_current_user_id, reset_current_auth, set_current_auth
+from server.tenant_activity import tenant_activity
 
 # 免除 API key 鉴权的公开路径前缀（公开首页、管理后台壳/接口自行鉴权、SPA 静态资源）
 PUBLIC_EXACT = {
@@ -40,6 +41,8 @@ PUBLIC_EXACT = {
     "/app",
     "/api/relay/health",
     "/api/relay/system/version",
+    "/api/relay/pairing/claim",
+    "/api/relay/device/me",
     "/admin",
     "/admin/",
 }
@@ -467,49 +470,184 @@ def render_token_entry_html(title: str = "访问验证 · LearnFlow", error_msg:
 </html>"""
 
 
-def extract_token_from_scope(scope: dict) -> tuple[str, str]:
-    """从 ASGI scope 提取 token。
-    返回 (token, source)，source 为 'header', 'query', 'cookie' 或 ''。
-    """
-    headers = {k.lower(): v for k, v in scope.get("headers", [])}
+USER_SESSION_COOKIE = "lf_user_session"
+LEGACY_USER_COOKIES = ("lf_server_token", "lf_token")
+USER_SESSION_TTL_SECONDS = 2592000
+CSRF_REJECTED_BODY = {"code": "CSRF_REJECTED", "detail": "跨站请求已被拒绝"}
 
-    # a. Header: x-server-token 或 x-access-token
+
+def extract_header_api_key(scope: dict) -> str:
+    """仅从 Header（x-server-token / x-access-token）提取原始 API key。"""
+    headers = {k.lower(): v for k, v in scope.get("headers", [])}
     for h_name in (b"x-server-token", b"x-access-token"):
         if h_name in headers:
             try:
                 t = headers[h_name].decode("latin-1").strip()
                 if t:
-                    return t, "header"
+                    return t
             except Exception:
                 pass
+    return ""
 
-    # b. Query 参数: ?token=...
-    query_string = scope.get("query_string", b"").decode("latin-1")
-    if query_string:
-        for chunk in query_string.split("&"):
-            if chunk.startswith("token="):
-                try:
-                    val = urllib.parse.unquote(chunk[6:]).strip()
-                    if val:
-                        return val, "query"
-                except Exception:
-                    pass
 
-    # c. Cookie: lf_server_token=... 或 lf_token=...
-    cookie_header = headers.get(b"cookie", b"").decode("latin-1")
-    if cookie_header:
-        for item in cookie_header.split(";"):
-            item = item.strip()
-            for prefix in ("lf_server_token=", "lf_token="):
-                if item.startswith(prefix):
-                    try:
-                        val = urllib.parse.unquote(item[len(prefix):]).strip()
-                        if val:
-                            return val, "cookie"
-                    except Exception:
-                        pass
-
+def extract_token_from_scope(scope: dict) -> tuple[str, str]:
+    """兼容旧调用：凭据通道分离后仅接受 Header API key，返回 (token, 'header'|'')。"""
+    token = extract_header_api_key(scope)
+    if token:
+        return token, "header"
     return "", ""
+
+
+def _scope_cookie_map(scope: dict) -> dict[str, str]:
+    headers = {k.lower(): v for k, v in scope.get("headers", [])}
+    raw = headers.get(b"cookie", b"").decode("latin-1")
+    out: dict[str, str] = {}
+    if not raw:
+        return out
+    for item in raw.split(";"):
+        if "=" not in item:
+            continue
+        name, val = item.split("=", 1)
+        key = name.strip()
+        if key and key not in out:
+            out[key] = urllib.parse.unquote(val.strip())
+    return out
+
+
+def _has_legacy_query_token(scope: dict) -> bool:
+    query_string = scope.get("query_string", b"").decode("latin-1")
+    if not query_string:
+        return False
+    for chunk in query_string.split("&"):
+        if chunk.startswith("token="):
+            return True
+    return False
+
+
+def resolve_request_auth(scope: dict, client_ip: str) -> tuple[Optional[dict], bool]:
+    """按通道分离规则解析请求凭据。
+
+    返回 (auth_context, submitted_invalid_credential)。
+    1. Header API key -> auth_via='api_key'
+    2. Cookie lf_user_session -> auth_via='session_cookie'
+    旧版 Cookie（lf_server_token/lf_token）与 ?token= 不再作为有效凭据，
+    仅用于判定「已提交失效凭据」。
+    """
+    header_key = extract_header_api_key(scope)
+    if header_key:
+        user = admin_db.get_api_user_by_key(header_key)
+        if user and user.get("enabled") and not user.get("deleting", False):
+            try:
+                session_gen = int(user.get("session_gen", 1))
+            except (TypeError, ValueError):
+                session_gen = 1
+            return {
+                "user_id": str(user["id"]),
+                "user_name": str(user.get("name", "")),
+                "session_gen": session_gen,
+                "auth_via": "api_key",
+                "ip": client_ip,
+            }, False
+        return None, True
+
+    cookies = _scope_cookie_map(scope)
+    if USER_SESSION_COOKIE in cookies:
+        sess = admin_db.get_active_user_session(cookies.get(USER_SESSION_COOKIE, ""))
+        if sess:
+            return {
+                "user_id": str(sess["user_id"]),
+                "user_name": str(sess.get("user_name") or ""),
+                "session_gen": int(sess.get("session_gen") or 0),
+                "auth_via": "session_cookie",
+                "ip": client_ip,
+            }, False
+        return None, True
+
+    if any(name in cookies for name in LEGACY_USER_COOKIES):
+        return None, True
+    if _has_legacy_query_token(scope):
+        return None, True
+    return None, False
+
+
+def _effective_request_origin(scope: dict) -> Optional[tuple[str, str, int]]:
+    """请求有效 (scheme, host, port)：scheme 复用统一可信代理 HTTPS 判断。"""
+    try:
+        from server.proxy_trust import is_https_from_scope
+
+        https = is_https_from_scope(scope)
+        scheme = "https" if https else (str(scope.get("scheme") or "http").lower())
+    except Exception:
+        scheme = "https" if str(scope.get("scheme") or "").lower() == "https" else "http"
+    if scheme not in ("http", "https"):
+        scheme = "http"
+    headers = {k.lower(): v for k, v in scope.get("headers", [])}
+    host_header = headers.get(b"host", b"").decode("latin-1").strip()
+    if not host_header:
+        server = scope.get("server")
+        if isinstance(server, (list, tuple)) and len(server) >= 2:
+            host_header = f"{server[0]}:{server[1]}"
+    if not host_header:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(f"//{host_header}")
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return scheme, host, int(port)
+
+
+def _parse_origin_tuple(value: str) -> Optional[tuple[str, str, int]]:
+    raw = (value or "").strip()
+    if not raw or raw.lower() == "null":
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except Exception:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return scheme, host, int(port)
+
+
+def csrf_same_origin_ok(scope: dict) -> bool:
+    """session_cookie 非安全方法 / 登出的同源 CSRF 校验。"""
+    headers = {k.lower(): v for k, v in scope.get("headers", [])}
+    if b"sec-fetch-site" in headers:
+        try:
+            site = headers[b"sec-fetch-site"].decode("latin-1").strip().lower()
+        except Exception:
+            site = ""
+        if site not in ("same-origin", "none"):
+            return False
+    origin = headers.get(b"origin", b"").decode("latin-1").strip()
+    referer = headers.get(b"referer", b"").decode("latin-1").strip()
+    source = origin or referer
+    if not source:
+        return False
+    req_origin = _effective_request_origin(scope)
+    src_origin = _parse_origin_tuple(source)
+    if not req_origin or not src_origin:
+        return False
+    return req_origin == src_origin
+
+
+def csrf_rejected_response() -> JSONResponse:
+    return JSONResponse(status_code=403, content=dict(CSRF_REJECTED_BODY))
 
 
 class FailureRateLimiter:
@@ -562,10 +700,9 @@ auth_rate_limiter = FailureRateLimiter()
 
 
 def extract_client_ip(scope: Scope) -> str:
-    client = scope.get("client")
-    if isinstance(client, (tuple, list)) and client:
-        return str(client[0] or "unknown")
-    return "unknown"
+    from server.proxy_trust import client_ip_from_scope
+
+    return client_ip_from_scope(scope)
 
 
 def _is_public_path(path: str) -> bool:
@@ -606,17 +743,28 @@ class RelayAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        token, source = extract_token_from_scope(scope)
-        user = admin_db.get_api_user_by_key(token) if token else None
         client_ip = extract_client_ip(scope)
+        auth_ctx, submitted_invalid = resolve_request_auth(scope, client_ip)
 
         is_html_req = not path.startswith("/api/") and any(
             k.lower() == b"accept" and b"text/html" in v.lower()
             for k, v in scope.get("headers", [])
         )
 
-        if not user or not user.get("enabled"):
-            error_reason = "访问密钥错误或已失效" if token else "请提供访问密钥"
+        # 能力查询复用普通凭据解析，只有此 GET 允许未认证访问。
+        if method == "GET" and path == "/api/capabilities":
+            state = scope.setdefault("state", {})
+            state["lf_capabilities_auth"] = (
+                "authenticated"
+                if auth_ctx
+                else ("expired" if submitted_invalid else "anonymous")
+            )
+            if not auth_ctx:
+                await self.app(scope, receive, send)
+                return
+
+        if not auth_ctx:
+            error_reason = "访问密钥错误或已失效" if submitted_invalid else "请提供访问密钥"
             if is_html_req:
                 resp = HTMLResponse(
                     status_code=401,
@@ -641,29 +789,20 @@ class RelayAuthMiddleware:
             await resp(scope, receive, send)
             return
 
-        user_id = str(user["id"])
-        admin_db.touch_api_user_last_used(user_id, ip=client_ip)
-        ctx_token = set_current_auth(
-            {"user_id": user_id, "user_name": user.get("name", ""), "ip": client_ip}
-        )
-        try:
-            # 若通过 Query 携带有效 key 访问页面，自动植入 Cookie 便于后续资源/API 通行
-            if source == "query" and is_html_req:
-                async def send_with_cookie(message):
-                    if message["type"] == "http.response.start":
-                        headers = list(message.get("headers", []))
-                        cookie_val = (
-                            f"lf_server_token={urllib.parse.quote(token)}; Path=/; "
-                            "SameSite=Lax; Max-Age=2592000; HttpOnly"
-                        )
-                        headers.append((b"set-cookie", cookie_val.encode("latin-1")))
-                        message["headers"] = headers
-                    await send(message)
+        if auth_ctx.get("auth_via") == "session_cookie" and method not in ("GET", "HEAD", "OPTIONS"):
+            if not csrf_same_origin_ok(scope):
+                resp = csrf_rejected_response()
+                await resp(scope, receive, send)
+                return
 
-                await self.app(scope, receive, send_with_cookie)
-            else:
-                await self.app(scope, receive, send)
+        user_id = str(auth_ctx["user_id"])
+        admin_db.touch_api_user_last_used(user_id, ip=client_ip)
+        ctx_token = set_current_auth(auth_ctx)
+        tenant_activity.enter(user_id)
+        try:
+            await self.app(scope, receive, send)
         finally:
+            tenant_activity.leave(user_id)
             reset_current_auth(ctx_token)
 
 

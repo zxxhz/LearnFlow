@@ -152,6 +152,8 @@ export interface MindmapLocalFallback {
   settings?: MindMapDetail["settings"];
   /** 本地有尚未确认保存成功的修改：云端旧树不得覆盖，重开时优先本地待存快照 */
   pending?: boolean;
+  /** 本地草稿所基于的云端版本：重开时若云端版本已前进，继续提示版本冲突而非静默覆盖 */
+  baseVersion?: number;
 }
 
 const localFallbacks = new Map<string, MindmapLocalFallback>();
@@ -167,6 +169,9 @@ function readPersistedSnapshot(mapId: string): MindmapLocalFallback | null {
     if (isRecord(parsed.root)) snapshot.root = normalizeNode(parsed.root, "中心主题") || undefined;
     if (isRecord(parsed.settings)) snapshot.settings = parsed.settings as MindMapDetail["settings"];
     if (parsed.pending === true) snapshot.pending = true;
+    if (typeof parsed.baseVersion === "number" && Number.isFinite(parsed.baseVersion)) {
+      snapshot.baseVersion = parsed.baseVersion;
+    }
     return snapshot.root || snapshot.settings || snapshot.pending ? snapshot : null;
   } catch {
     return null;
@@ -194,6 +199,7 @@ export function rememberMindmapLocalSnapshot(
   if (snapshot.root) next.root = snapshot.root;
   if (snapshot.settings !== undefined) next.settings = snapshot.settings;
   if (snapshot.pending !== undefined) next.pending = snapshot.pending;
+  if (snapshot.baseVersion !== undefined) next.baseVersion = snapshot.baseVersion;
   localFallbacks.set(mapId, next);
   writePersistedSnapshot(mapId, next);
 }
@@ -302,6 +308,7 @@ export function resolveMindmapDetail(
     settings: extractSettings(detail, fallbackObj.settings),
     source: detail.source as MindMapDetail["source"],
     course_id: (detail.course_id as string | null | undefined) ?? null,
+    version: typeof detail.version === "number" ? (detail.version as number) : undefined,
     created_at: String(detail.created_at ?? ""),
     updated_at: String(detail.updated_at ?? ""),
   };

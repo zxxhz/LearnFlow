@@ -132,8 +132,8 @@
 - **三种 AI 算力执行模式**：
   - 🔄 **智能自动模式 (`auto`，推荐)**：本地电脑在线优先调用本地算力与本地模型；电脑关机或离线时，**自动平滑降级由 VPS 云端大模型直出接管**，学习体验永不中断；
   - ☁️ **云端服务端模式 (`cloud`)**：强制由服务端大模型生成，外出手机、平板学习无需电脑开机；
-  - 💻 **本地节点模式 (`local`)**：强制通过隧道穿透至本地电脑运行，调用本地显卡算力与代码沙箱，保护代码数据隐私。
-- **云端数据持久化与双向合并同步**：课程、Markdown 讲义正文、题库题目、做题记录与思维导图一键同步至云端 SQLite；在外手机刷题做出的新记录，回家打开桌面端秒级双向合并。
+  - 💻 **本地节点模式 (`local`)**：强制通过反向隧道调用已配对并授权的桌面节点模型推理（网页代码运行暂未开放，详见 [配对与推理契约](docs/LearnFlow-Web批次5-配对与推理契约.md)）。
+- **云端数据持久化与双向合并同步**：课程、Markdown 讲义正文、题库题目、做题记录、批注与学习者画像等 18 个域双向合并同步至云端每账号独立 SQLite（思维导图、模型密钥与附件等暂未纳入同步，详见 [配对与推理契约](docs/LearnFlow-Web批次5-配对与推理契约.md)）；在外手机刷题做出的新记录，回家打开桌面端可双向合并。
 - **手机/平板纯 Web 独立访问**：外出时直接通过浏览器访问云端 VPS 地址，享受和桌面端一致的完整学习与做题体验。
 
 ---
@@ -146,53 +146,21 @@
 - 运行 C++ 代码块需要编译器：本机已有 g++/clang++ 会直接使用；若没有，可在设置页「代码运行环境」一键下载便携版 MinGW-w64。
 
 ### 方式二：自建云端中转与 Docker 一键部署（支持手机平板纯 Web 学习）
-通过 GitHub Packages 官方预编译镜像，在 VPS 上一秒启动包含**完整前端 Web SPA 界面 + FastAPI 中转后端**的一体化容器：
+通过 GitHub Packages 官方预编译双镜像（`learnflow-web` + `learnflow-server`），在 VPS 上启动包含**静态公开首页、`/app/` Web SPA 与 FastAPI 中转后端**的独立部署：
 
-#### 1. 创建配置文件 `docker-compose.yml`
-```yaml
-version: "3.8"
+#### 1. 使用双镜像 Compose 与固定 digest 发布清单
+仓库提供 `server/docker-compose.yml`（`learnflow-web` + `learnflow-server` 双业务镜像，Web 为唯一对外入口，Server 独占数据卷），不再使用旧的一体化容器与全局 Watchtower 更新入口。
 
-services:
-  # 1. 业务容器：对外暴露 Web 界面，不挂载宿主机 docker.sock，安全隔离
-  learnflow-relay:
-    image: ghcr.io/zxxhz/learnflow-server:latest
-    container_name: learnflow-relay
-    restart: unless-stopped
-    pull_policy: always # 核心：启动/重启时自动拉取最新前后端一体化镜像
-    ports:
-      - "${SERVER_PORT:-8421}:${SERVER_PORT:-8421}"
-    environment:
-      - SERVER_PORT=${SERVER_PORT:-8421}
-      # 可选：固定首次初始化码；不设置则首次启动在内存中自动生成并只输出到启动日志（不落盘）
-      # - ADMIN_SETUP_TOKEN=your_one_time_setup_token
-      # 管理后台 /admin（密码 + 2FA），普通用户使用后台创建的 API Key 访问 /app/ 与 API
-      - WATCHTOWER_URL=http://watchtower:8080/v1/update
-    volumes:
-      - ./data:/app/data                          # 持久化存储 SQLite 数据库与讲义缓存
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+```bash
+# 按发布清单全新安装（镜像固定 image@sha256:<digest>，逐步校验健康与版本）
+python scripts/deploy_components.py install --manifest updates/version.json
 
-  # 2. 运维容器：由独立的 Watchtower 持有 docker.sock，仅内网响应热更新触发
-  watchtower:
-    image: containrrr/watchtower:latest
-    container_name: learnflow-watchtower
-    restart: unless-stopped
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    environment:
-      - DOCKER_API_VERSION=1.44         # 解决高版本 Docker Daemon 报 client version 1.25 is too old
-      - WATCHTOWER_CLEANUP=true
-      - WATCHTOWER_LABEL_ENABLE=true
-      - WATCHTOWER_HTTP_API_UPDATE=true
-      - WATCHTOWER_HTTP_API_TOKEN=learnflow_update_secret
-      - WATCHTOWER_POLL_INTERVAL=86400
+# 本地源码联调
+docker compose -f server/docker-compose.yml up -d --build --wait
 ```
 
 #### 2. 启动服务
-```bash
-docker compose up -d
-```
-启动后直接用手机/平板或电脑浏览器打开 `http://<你的VPS_IP>:8421` 即可体验纯 Web 学习！
+启动后直接用手机/平板或电脑浏览器打开 `http://<你的VPS_IP>:8421` 即可体验纯 Web 学习！公开首页备案信息由 Web 容器的 `SITE_*` 环境变量配置。完整部署、独立发布（`server-v*` / `web-v*`）、单组件/联动更新与回滚见 [批次 6 文档](docs/LearnFlow-Web批次6-独立发布更新与回滚.md)。
 
 ### 方式三：从源码运行
 依赖环境：Python 3.11+（使用 [uv](https://docs.astral.sh/uv/) 管理）与 Node.js 18+（构建前端）：
@@ -214,7 +182,7 @@ cd backend && uv run python -m app.main
 打开客户端「设置」页配置大语言模型：
 - **标准协议**：兼容所有 OpenAI 规范 API（Base URL、API Key 与模型名称，支持一键点击「测试连接」）；
 - **常用预设**：内置智谱 GLM、DeepSeek、OpenAI、Moonshot、Ollama、Gemini 等一键配置预设；
-- **场景分工**：支持为「通用生成」、「对话问答」与「后台轻任务」单独指定不同模型；
+- **场景分工**：支持为「通用生成」、「对话问答」、「后台轻任务」与「视觉模型」（拍照解题、扫描 PDF 与图片转写，留空自动回退）单独指定不同模型；
 - **云端大模型在线修改**：支持在 Web 端与桌面端设置页直接修改远端 VPS 的大模型 API，并持久化保存至服务端。
 
 ---
@@ -229,8 +197,9 @@ cd backend && uv run python -m app.main
 
 ## 版本更新与在线管理
 
-- **桌面端自动更新**：客户端启动时自动静默检测 GitHub Releases，发现新版弹出更新提示，支持通过国内加速镜像极速下载与断点续更；
-- **VPS 云端在线一键更新**：在设置页「云端服务端在线更新」卡片中，可一键检查新版并点击「🚀 立即在线更新服务端」，服务端自动在后台拉取最新 Docker 镜像并平滑重启，15 秒倒计时后网页自动刷新。
+- **桌面端自动更新**：客户端启动时自动静默检测 GitHub Releases，发现新版弹出更新提示，支持通过国内加速镜像极速下载与断点续更；桌面 `v*` 发布与 Server/Web 独立发布解耦。
+- **云端 Server / Web 独立发布与只读检查更新**：Server 使用 `server-v*`、Web 使用 `web-v*` 独立 tag（或手动联合触发）构建 GHCR 镜像，成功后写入固定镜像 digest、版本、兼容 API、更新顺序与说明的组件清单（`server-updates/version.json`、`web-updates/version.json`、`updates/version.json`）。管理后台与设置页只读检查更新和发布说明；旧全局 Watchtower / Docker Socket / 自定义命令在线一键更新已停用。
+- **部署侧按清单更新与回滚**：使用 `python scripts/deploy_components.py update|rollback --manifest <清单>` 执行兼容性检查、仅目标组件 `--no-deps` 更新、每步健康与版本校验、失败即停；仅更新 Web 不会重启 Server。详见 [docs/LearnFlow-Web批次6-独立发布更新与回滚.md](docs/LearnFlow-Web批次6-独立发布更新与回滚.md)。
 
 ---
 
@@ -239,7 +208,7 @@ cd backend && uv run python -m app.main
 应用数据完全存储于本地，开箱自包含：
 - **源码模式**：所有数据存放于 `backend/data/` 目录；
 - **打包安装版**：数据存放于系统应用数据目录（Windows 下为 `%APPDATA%\com.learnflow.desktop\`）；
-- **云端服务端模式**：数据持久化存放于挂载的 `./data/` 卷中（SQLite WAL 格式，讲义存放在 `data/courses/` Markdown 文件）；
+- **云端服务端模式**：数据持久化存放于 `learnflow-server` 独占卷（`learnflow-data` / `DATA_DIR`）下，包含 `admin.db` 与每账号独立的 `users/<user_id>/learnflow.db` 及受管 `files/` 目录；
 - 设置页「数据与安全」提供一键 zip 备份与恢复（备份含题库与配置，恢复前自动校验压缩包完整性），也可直接复制数据目录完成迁移。
 
 ---
@@ -261,7 +230,7 @@ cd backend && uv run python -m app.main
 
 - **后端**：Python 3.11+ / FastAPI / SQLAlchemy 2.0 (Async) / SQLite (WAL) / SymPy (代数化简与等价判题) / Matplotlib (矢量 SVG 绘图) / pypdfium2 (PDF 处理) / PyInstaller
 - **前端**：React 18 / TypeScript / Vite / TailwindCSS / Lucide Icons
-- **云端中转与容器**：Docker (Multi-stage Build) / Docker Compose / GitHub Packages (GHCR) / GitHub Actions / Docker Engine API (Socket 直连热更新) / WebSocket 反向长连接隧道
+- **云端中转与容器**：Docker (Multi-stage Build) / Docker Compose / GitHub Packages (GHCR) / GitHub Actions / 组件清单固定 Digest 部署与回滚 / WebSocket 反向长连接隧道
 - **解析与排版**：markdown-it / KaTeX / Shiki 代码高亮 / diff-match-patch (划线模糊容错重锚定)
 - **桌面与移动端**：Tauri v2 (Rust) / NSIS / PWA (Service Worker + Web App Manifest)
 - **AI 架构**：OpenAI 兼容协议客户端 / Server-Sent Events (SSE) 毫秒级打字机流式输出 / Agent Tool Calling 闭环 / 双算力平滑调度引擎

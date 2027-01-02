@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../../lib/api";
 import type { LearnerProfile, LearnerMisconception } from "../../lib/types";
+import { useIsCloud } from "../../platform/CapabilitiesContext";
 
 const SCOPE_META: Record<string, { label: string; cls: string }> = {
   coding: { label: "💻 编程", cls: "bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-400 border-sky-200/60 dark:border-sky-800/60" },
@@ -14,6 +15,7 @@ const scopeMeta = (scope?: string | null) => SCOPE_META[scope || "general"] || S
 
 export const LearnerProfileSection: React.FC = () => {
   const navigate = useNavigate();
+  const isCloud = useIsCloud();
   const [profile, setProfile] = useState<LearnerProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -117,11 +119,13 @@ export const LearnerProfileSection: React.FC = () => {
               学习者画像与认知档案
             </h2>
             <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-brand-50 text-brand-600 dark:bg-brand-950/60 dark:text-brand-400 border border-brand-200/60 dark:border-brand-800/60">
-              AI 动态演进
+              {isCloud ? "学习画像" : "AI 动态演进"}
             </span>
           </div>
           <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-            系统会在你阅读划线提问、伴学助教对话、题库错题答疑时无感提炼认知特征与薄弱盲区；并在生成讲义与答疑时因材施教。你可以随时查看并修正。
+            {isCloud
+              ? "云端会依据你的练习与题库作答自动关闭已掌握的认知盲区；你可以随时查看并修正背景与偏好。"
+              : "系统会在你阅读划线提问、伴学助教对话、题库错题答疑时无感提炼认知特征与薄弱盲区；并在生成讲义与答疑时因材施教。你可以随时查看并修正。"}
           </p>
         </div>
 

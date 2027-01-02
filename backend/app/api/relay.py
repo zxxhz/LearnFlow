@@ -8,8 +8,10 @@ import logging
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
+
+from learnflow_core.relay_protocol import NODE_PROTOCOLS, SYNC_PROTOCOLS
 
 from app.services.relay.client import relay_client, test_relay_connection
 from app.services.relay.config import (
@@ -19,10 +21,18 @@ from app.services.relay.config import (
     save_relay_config,
     update_relay_config,
 )
-from app.services.relay.sync import (
-    execute_bi_directional_sync,
-    pull_cloud_data_to_local,
-    push_local_data_to_server,
+from app.services.relay.device import device_identity_public
+from app.services.relay.pairing import (
+    PairingError,
+    claim_pairing,
+    refresh_pairing_state,
+    unpair_local,
+)
+from app.services.relay.sync_engine import (
+    SyncError,
+    list_local_conflicts,
+    resolve_local_conflict,
+    sync_now,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,6 +63,49 @@ class TestConnectionRequest(BaseModel):
     server_url: str | None = Field(default=None, description="测试的目标服务器地址，为空则使用已保存配置")
     server_token: str | None = Field(default=None, description="鉴权 Token")
     token: str | None = Field(default=None, description="别名：鉴权 Token")
+
+
+class PairingClaimRequest(BaseModel):
+    """本机管理员提交账号签发的一次性配对码完成首次配对。"""
+
+    pairing_code: str = Field(min_length=8, max_length=256)
+    server_url: str | None = Field(default=None, description="可选覆盖云端服务器地址")
+    device_name: str | None = Field(default=None, max_length=120)
+
+
+class SyncResolveRequest(BaseModel):
+    choice: str = Field(pattern="^(local|remote|merged)$")
+    payload: dict[str, Any] | None = None
+
+
+async def _run_sync(
+    mode: str,
+    request: Request | None = None,
+    *,
+    confirm_account_change: bool = False,
+) -> dict[str, Any]:
+    op_id = None
+    if request is not None:
+        op_id = (
+            request.headers.get("idempotency-key")
+            or request.headers.get("x-request-id")
+            or ""
+        ).strip() or None
+    try:
+        return await sync_now(
+            mode=mode,
+            operation_id=op_id,
+            confirm_account_change=bool(confirm_account_change),
+        )
+    except SyncError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "code": exc.code,
+                "message": exc.message,
+                "retryable": exc.retryable,
+            },
+        ) from exc
 
 
 def _validate_relay_url(url: str) -> str:
@@ -123,71 +176,98 @@ async def get_status() -> dict[str, Any]:
     return relay_client.get_status_dict()
 
 
-@router.get("/ai-mode")
-async def get_ai_mode() -> dict[str, Any]:
-    """获取本地配置的 AI 执行偏好模式。"""
-    cfg = get_relay_config()
+@router.get("/pairing/status")
+async def get_pairing_status() -> dict[str, Any]:
+    """本机设备身份与配对/授权状态（仅本机管理员可读）。"""
     return {
         "ok": True,
-        "ai_mode": cfg.ai_mode,
-        "actual_ai_mode": cfg.ai_mode,
-        "effective_ai_mode": cfg.ai_mode,
-        "server_url": cfg.server_url,
+        "device_identity": device_identity_public(),
+        "supported_protocols": {"node": list(NODE_PROTOCOLS), "sync": list(SYNC_PROTOCOLS)},
+        "status": relay_client.get_status_dict(),
     }
 
 
-@router.put("/ai-mode")
-@router.post("/ai-mode")
-async def set_ai_mode(body: AIModeRequest) -> dict[str, Any]:
-    """设置本地配置的 AI 执行偏好模式 (auto | local | cloud)。"""
-    mode = body.ai_mode.strip().lower()
-    if mode not in ("auto", "local", "cloud"):
-        return {
-            "ok": False,
-            "success": False,
-            "message": "AI 模式仅支持 auto (智能回退)、local (本地节点) 或 cloud (云端服务)",
-        }
-    new_cfg = update_relay_config(ai_mode=mode)
-    logger.info("AI 执行模式已更新为: %s", mode)
-    return {
-        "ok": True,
-        "success": True,
-        "ai_mode": new_cfg.ai_mode,
-        "actual_ai_mode": new_cfg.ai_mode,
-        "effective_ai_mode": new_cfg.ai_mode,
-        "message": f"AI 执行模式已切换为 {mode}",
-    }
+@router.post("/pairing/claim")
+async def claim_device_pairing(body: PairingClaimRequest) -> dict[str, Any]:
+    """使用账号配对码完成首次配对；同步/推理授权由账号侧分别显式开启（默认关闭）。"""
+    try:
+        result = await claim_pairing(
+            body.pairing_code,
+            server_url=body.server_url,
+            device_name=body.device_name,
+        )
+    except PairingError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    await relay_client.restart()
+    status = relay_client.get_status_dict()
+    return {**status, "ok": True, "pairing": result}
+
+
+@router.post("/pairing/refresh")
+async def refresh_device_pairing() -> dict[str, Any]:
+    """用固定设备凭据刷新云端当前代次与授权状态。"""
+    result = await refresh_pairing_state()
+    if result.get("ok"):
+        await relay_client.restart()
+    elif result.get("paired") is False:
+        await relay_client.stop()
+    return {**relay_client.get_status_dict(), "refresh": result}
+
+
+@router.post("/pairing/unpair")
+async def unpair_device() -> dict[str, Any]:
+    """清除本机配对关系（固定设备身份保留，云端撤销需在账号侧执行）。"""
+    result = unpair_local()
+    await relay_client.restart()
+    return {**relay_client.get_status_dict(), "unpair": result}
 
 
 @router.post("/sync/pull")
-async def sync_pull() -> dict[str, Any]:
-    """从云端服务器单向拉取数据并合并到本地。"""
-    cfg = get_relay_config()
-    return await pull_cloud_data_to_local(
-        server_url=cfg.server_url,
-        server_token=cfg.server_token,
-    )
-
-
 @router.post("/sync/push")
-async def sync_push() -> dict[str, Any]:
-    """单向将本地数据推送至云端中转服务器。"""
-    cfg = get_relay_config()
-    return await push_local_data_to_server(
-        server_url=cfg.server_url,
-        server_token=cfg.server_token,
-    )
+async def unsupported_direction() -> None:
+    """旧方向接口不能默默执行双向同步。"""
+    raise HTTPException(status_code=400, detail={
+        "code": "SYNC_DIRECTION_UNSUPPORTED", "message": "仅支持双向同步，未传输数据",
+    })
 
 
 @router.post("/sync/both")
 @router.post("/sync/now")
-async def sync_both() -> dict[str, Any]:
-    """执行双向数据同步（先拉取云端合并，再将本地最新数据推向云端）。"""
-    cfg = get_relay_config()
-    return await execute_bi_directional_sync(
-        server_url=cfg.server_url,
-        server_token=cfg.server_token,
-    )
+async def sync_both(request: Request, confirm_account_change: bool = False) -> dict[str, Any]:
+    """新双向同步协议：三方基准合并，冲突保留两份，重复幂等。"""
+    return await _run_sync("both", request, confirm_account_change=confirm_account_change)
+
+
+@router.get("/sync/conflicts")
+async def get_sync_conflicts(include_resolved: bool = False) -> dict[str, Any]:
+    from app.core.db import async_session_factory
+
+    async with async_session_factory() as db:
+        try:
+            conflicts = await list_local_conflicts(db, include_resolved=include_resolved)
+        except SyncError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message, "retryable": exc.retryable},
+            ) from exc
+    return {"ok": True, "conflicts": conflicts}
+
+
+@router.post("/sync/conflicts/{conflict_id}/resolve")
+async def resolve_sync_conflict(conflict_id: str, body: SyncResolveRequest) -> dict[str, Any]:
+    try:
+        result = await resolve_local_conflict(
+            conflict_id, choice=body.choice, merged_payload=body.payload
+        )
+    except SyncError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return {"ok": True, "conflict": result}
 
 
 @router.post("/test-connection")
@@ -242,14 +322,11 @@ async def proxy_relay_system_version() -> dict[str, Any]:
         }
 
     target = cfg.server_url.rstrip("/") + "/api/relay/system/version"
-    headers = {}
-    if cfg.server_token:
-        headers["x-server-token"] = cfg.server_token
 
     import httpx
     try:
         async with httpx.AsyncClient(timeout=6.0, trust_env=False) as client:
-            resp = await client.get(target, headers=headers)
+            resp = await client.get(target)
             if resp.status_code == 200:
                 return resp.json()
             return {
@@ -271,141 +348,5 @@ async def proxy_relay_system_version() -> dict[str, Any]:
             "update_driver": "manual",
             "check_error": f"连接云端服务端失败: {e}",
         }
-
-
-@router.post("/system/update")
-async def proxy_relay_system_update() -> dict[str, Any]:
-    """本地客户端透传向云端服务端触发在线更新。"""
-    cfg = get_relay_config()
-    if not cfg.enabled or not cfg.server_url:
-        return {
-            "status": "error",
-            "message": "请先在本地配置并启用云端中转服务器",
-            "driver": "manual",
-            "estimated_seconds": 0,
-        }
-
-    target = cfg.server_url.rstrip("/") + "/api/relay/system/update"
-    headers = {}
-    if cfg.server_token:
-        headers["x-server-token"] = cfg.server_token
-
-    import httpx
-    try:
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-            resp = await client.post(target, headers=headers)
-            if resp.status_code == 200:
-                return resp.json()
-            return {
-                "status": "error",
-                "message": f"云端更新接口响应错误 ({resp.status_code})",
-                "driver": "manual",
-                "estimated_seconds": 0,
-            }
-    except Exception as e:
-        return {
-            "status": "error",
-            "message": f"透传触发云端更新失败: {e}",
-            "driver": "manual",
-            "estimated_seconds": 0,
-        }
-
-
-def _extract_cloud_error(resp: Any) -> str:
-    """从云端非 200 响应中提取可读错误信息。"""
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            for key in ("detail", "message"):
-                val = data.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()[:200]
-    except Exception:
-        pass
-    text = (getattr(resp, "text", "") or "").strip()
-    return text[:160]
-
-
-@router.get("/server-llm")
-async def proxy_get_server_llm() -> dict[str, Any]:
-    """本地客户端透传获取 VPS 云端服务端的大模型配置。"""
-    cfg = get_relay_config()
-    if not cfg.enabled or not cfg.server_url:
-        return {
-            "ok": False,
-            "message": "中转服务未启用或未配置地址",
-            "ai_mode": "auto",
-            "server_llm_configured": False,
-            "server_llm_model": "",
-            "server_llm_base_url": "",
-            "server_llm_api_key_masked": "",
-        }
-
-    target = cfg.server_url.rstrip("/") + "/api/relay/ai-mode"
-    headers = {}
-    if cfg.server_token:
-        headers["x-server-token"] = cfg.server_token
-
-    import httpx
-    try:
-        async with httpx.AsyncClient(timeout=6.0, trust_env=False) as client:
-            resp = await client.get(target, headers=headers)
-            if resp.status_code == 200:
-                return {"ok": True, **resp.json()}
-            err = _extract_cloud_error(resp)
-            suffix = f": {err}" if err else ""
-            return {"ok": False, "message": f"云端服务返回 HTTP {resp.status_code}{suffix}"}
-    except Exception as e:
-        return {"ok": False, "message": f"获取云端大模型配置失败: {e}"}
-
-
-@router.post("/server-llm")
-async def proxy_update_server_llm(body: dict[str, Any]) -> dict[str, Any]:
-    """本地客户端透传更新 VPS 云端服务端的大模型配置（并持久化）。"""
-    cfg = get_relay_config()
-    if not cfg.enabled or not cfg.server_url:
-        return {"ok": False, "message": "中转服务未启用或未配置地址"}
-
-    target = cfg.server_url.rstrip("/") + "/api/relay/ai-mode"
-    headers = {}
-    if cfg.server_token:
-        headers["x-server-token"] = cfg.server_token
-
-    import httpx
-    try:
-        async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
-            resp = await client.post(target, headers=headers, json=body)
-            if resp.status_code == 200:
-                return resp.json()
-            err = _extract_cloud_error(resp)
-            suffix = f": {err}" if err else ""
-            return {"ok": False, "message": f"云端更新失败 HTTP {resp.status_code}{suffix}"}
-    except Exception as e:
-        return {"ok": False, "message": f"连接云端服务端失败: {e}"}
-
-
-@router.post("/server-llm/test")
-async def proxy_test_server_llm(body: dict[str, Any]) -> dict[str, Any]:
-    """本地客户端透传在线测试 VPS 云端服务端的大模型连通性。"""
-    cfg = get_relay_config()
-    if not cfg.enabled or not cfg.server_url:
-        return {"ok": False, "message": "中转服务未启用或未配置地址"}
-
-    target = cfg.server_url.rstrip("/") + "/api/relay/ai-mode/test"
-    headers = {}
-    if cfg.server_token:
-        headers["x-server-token"] = cfg.server_token
-
-    import httpx
-    try:
-        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
-            resp = await client.post(target, headers=headers, json=body)
-            if resp.status_code == 200:
-                return resp.json()
-            err = _extract_cloud_error(resp)
-            suffix = f": {err}" if err else ""
-            return {"ok": False, "message": f"测试失败 HTTP {resp.status_code}{suffix}"}
-    except Exception as e:
-        return {"ok": False, "message": f"连接云端服务端失败: {e}"}
 
 

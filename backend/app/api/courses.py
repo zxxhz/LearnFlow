@@ -1,18 +1,40 @@
 import asyncio
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
 from app.core.sse import SSE_HEADERS
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
-from app.models import Annotation, BankCourse, Course, Document, MindMap
+from app.models import (
+    Annotation,
+    BankCourse,
+    Course,
+    Document,
+    Exercise,
+    ExerciseAttempt,
+    KnowledgePoint,
+    MindMap,
+    Quiz,
+    RevisitEvent,
+    RevisitPlan,
+)
 from app.models.base import utcnow_iso
+from app.schemas.document import DocumentOut
 from app.services.bank import _record_tombstones
+from app.services.course_writes import (
+    add_document_to_course,
+    canonical_digest,
+    cleanup_course_dir,
+    cleanup_doc_dir,
+    create_course_with_chapters,
+    execute_idempotent_write,
+    request_id_from,
+)
 from app.schemas.common import OutlineItem
 from app.schemas.course import (
     ChapterProgress,
@@ -31,6 +53,48 @@ from app.services.llm import create_adapter_from_settings
 from app.services.prompt import render_prompt
 
 router = APIRouter(prefix="/courses", tags=["courses"])
+
+
+class ManualChapterIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    markdown: str = ""
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("章节标题不能为空")
+        return v
+
+
+class ManualCourseIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    topic: str | None = Field(default=None, max_length=200)
+    level: str | None = Field(default=None, max_length=100)
+    scope: str | None = None
+    chapters: list[ManualChapterIn] = Field(min_length=1, max_length=200)
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("课程标题不能为空")
+        return v
+
+
+class AddDocumentIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    markdown: str = ""
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("章节标题不能为空")
+        return v
 
 
 async def _get_course(db: AsyncSession, course_id: str) -> Course:
@@ -53,6 +117,101 @@ def _progress_list(docs: list[Document]) -> list[ChapterProgress]:
         )
         for d in sorted(docs, key=lambda x: x.chapter_index)
     ]
+
+
+@router.post("/manual")
+async def create_manual_course(
+    body: ManualCourseIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """无模型手工建课：提交 title + 有序 chapters，与云端 /courses/manual 契约一致。"""
+    request_id = request_id_from(request)
+    digest = canonical_digest(
+        {
+            "title": body.title,
+            "topic": body.topic,
+            "level": body.level,
+            "scope": body.scope,
+            "chapters": [
+                {"title": c.title, "markdown": c.markdown} for c in body.chapters
+            ],
+        }
+    )
+
+    async def action(session: AsyncSession):
+        title = body.title.strip()
+        topic = (body.topic or "").strip() or title
+        chapters = [(c.title, c.markdown) for c in body.chapters]
+        course, docs = await create_course_with_chapters(
+            session,
+            title=title,
+            topic=topic,
+            level=body.level,
+            scope=body.scope,
+            chapters=chapters,
+            source="generated",
+        )
+        detail = CourseDetailOut.model_validate(course)
+        detail.documents = [
+            ChapterProgress(
+                document_id=d.id,
+                chapter_index=d.chapter_index,
+                title=d.title,
+                status=d.status,
+                version=d.version,
+                error=d.error,
+                source=d.source,
+            )
+            for d in sorted(docs, key=lambda x: x.chapter_index)
+        ]
+        return (
+            detail.model_dump(mode="json"),
+            200,
+            lambda: cleanup_course_dir(course.id),
+        )
+
+    return await execute_idempotent_write(
+        db,
+        operation="courses.manual.create",
+        request_id=request_id,
+        input_digest=digest,
+        action=action,
+    )
+
+
+@router.post("/{course_id}/documents", response_model=DocumentOut)
+async def add_course_document(
+    course_id: str,
+    body: AddDocumentIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """有序增章：追加到末尾章节并重建索引（与云端 /courses/{id}/documents 一致）。"""
+    request_id = request_id_from(request)
+    digest = canonical_digest(
+        {"course_id": course_id, "title": body.title, "markdown": body.markdown}
+    )
+
+    async def action(session: AsyncSession):
+        course = await _get_course(session, course_id)
+        doc = await add_document_to_course(
+            session,
+            course,
+            title=body.title.strip(),
+            markdown=body.markdown,
+            source="generated",
+        )
+        payload = DocumentOut.model_validate(doc).model_dump(mode="json")
+        return payload, 200, lambda: cleanup_doc_dir(course.id, doc.id)
+
+    return await execute_idempotent_write(
+        db,
+        operation="documents.add",
+        request_id=request_id,
+        input_digest=digest,
+        action=action,
+    )
 
 
 @router.post("")
@@ -267,9 +426,88 @@ async def delete_course(course_id: str, db: AsyncSession = Depends(get_db)):
         if c_doc_ids
         else []
     )
+    c_kp_ids = (
+        list(
+            (
+                await db.scalars(
+                    select(KnowledgePoint.id).where(
+                        KnowledgePoint.document_id.in_(c_doc_ids)
+                    )
+                )
+            ).all()
+        )
+        if c_doc_ids
+        else []
+    )
+    c_ex_ids = (
+        list(
+            (
+                await db.scalars(
+                    select(Exercise.id).where(
+                        (Exercise.document_id.in_(c_doc_ids))
+                        | (Exercise.knowledge_point_id.in_(c_kp_ids) if c_kp_ids else False)
+                    )
+                )
+            ).all()
+        )
+        if c_doc_ids
+        else []
+    )
+    c_att_ids = (
+        list(
+            (
+                await db.scalars(
+                    select(ExerciseAttempt.id).where(
+                        ExerciseAttempt.exercise_id.in_(c_ex_ids)
+                    )
+                )
+            ).all()
+        )
+        if c_ex_ids
+        else []
+    )
+    c_plan_ids = (
+        list(
+            (
+                await db.scalars(
+                    select(RevisitPlan.id).where(RevisitPlan.exercise_id.in_(c_ex_ids))
+                )
+            ).all()
+        )
+        if c_ex_ids
+        else []
+    )
+    c_event_ids = (
+        list(
+            (
+                await db.scalars(
+                    select(RevisitEvent.id).where(RevisitEvent.exercise_id.in_(c_ex_ids))
+                )
+            ).all()
+        )
+        if c_ex_ids
+        else []
+    )
+    c_quiz_ids = (
+        list(
+            (
+                await db.scalars(
+                    select(Quiz.id).where(Quiz.document_id.in_(c_doc_ids))
+                )
+            ).all()
+        )
+        if c_doc_ids
+        else []
+    )
     await _record_tombstones(db, "course", [course_id])
     await _record_tombstones(db, "document", c_doc_ids)
     await _record_tombstones(db, "annotation", c_ann_ids)
+    await _record_tombstones(db, "knowledge_point", c_kp_ids)
+    await _record_tombstones(db, "exercise", c_ex_ids)
+    await _record_tombstones(db, "exercise_attempt", c_att_ids)
+    await _record_tombstones(db, "revisit_plan", c_plan_ids)
+    await _record_tombstones(db, "revisit_event", c_event_ids)
+    await _record_tombstones(db, "quiz", c_quiz_ids)
     await pipeline.purge_course_data(db, course)
     # 课程删除后解除导图的课程关联（避免列表页残留「🎓 来自课程」的悬空标记）
     await db.execute(

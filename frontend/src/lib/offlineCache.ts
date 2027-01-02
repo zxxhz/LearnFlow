@@ -14,10 +14,22 @@ interface CacheEntry<T = unknown> {
 }
 
 let activeScope = "default";
+let generation = 0;
+
+export function cacheGeneration(): number {
+  return generation;
+}
+
+export function invalidateCacheRequests(): void {
+  generation++;
+}
 
 export function setOfflineCacheScope(scope: string | null | undefined): void {
   const next = (scope || "").trim();
-  if (next) activeScope = next;
+  if (next && next !== activeScope) {
+    invalidateCacheRequests();
+    activeScope = next;
+  }
 }
 
 function scopedKey(key: string): string {
@@ -48,8 +60,10 @@ function openDb(): Promise<IDBDatabase | null> {
 }
 
 export async function getCachedJson<T>(key: string): Promise<T | null> {
+  const started = generation;
   const db = await openDb();
   if (!db) return null;
+  if (started !== generation) { db.close(); return null; }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, "readonly");
@@ -57,7 +71,7 @@ export async function getCachedJson<T>(key: string): Promise<T | null> {
       const req = store.get(scopedKey(key));
       req.onsuccess = () => {
         const entry = req.result as CacheEntry<T> | undefined;
-        resolve(entry ? entry.data : null);
+        resolve(started === generation && entry ? entry.data : null);
       };
       req.onerror = () => resolve(null);
       tx.oncomplete = () => db.close();
@@ -74,8 +88,10 @@ export async function setCachedJson<T>(
   data: T,
   maxEntries: number = DEFAULT_MAX_ENTRIES
 ): Promise<void> {
+  const started = generation;
   const db = await openDb();
   if (!db) return;
+  if (started !== generation) { db.close(); return; }
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, "readwrite");
@@ -116,6 +132,7 @@ export async function setCachedJson<T>(
 }
 
 export async function clearOfflineCache(): Promise<void> {
+  invalidateCacheRequests();
   const db = await openDb();
   if (!db) return;
   await new Promise<void>((resolve) => {

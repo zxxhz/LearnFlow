@@ -29,6 +29,11 @@ mod win_job {
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
+    /// 允许更新安装程序通过 CREATE_BREAKAWAY_FROM_JOB 脱离 Job Object，
+    /// 普通后端子进程仍受 KILL_ON_JOB_CLOSE 约束，随桌面壳退出一并回收。
+    pub(crate) const BACKEND_JOB_LIMIT_FLAGS: u32 =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 
     #[repr(C)]
     struct JobObjectBasicLimitInformation {
@@ -86,7 +91,7 @@ mod win_job {
             }
             let handle = JobHandle(job);
             let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.basic_limit_information.limit_flags = BACKEND_JOB_LIMIT_FLAGS;
             let ok = SetInformationJobObject(
                 handle.0,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
@@ -114,6 +119,62 @@ struct BackendProcess {
 }
 
 struct Backend(Mutex<Option<BackendProcess>>);
+
+struct DesktopAdminToken(String);
+
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+#[cfg(windows)]
+mod rand_bytes {
+    use std::ffi::c_void;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            hAlgorithm: *mut c_void,
+            pbBuffer: *mut u8,
+            cbBuffer: u32,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    pub fn fill(buf: &mut [u8]) {
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                super::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            panic!("BCryptGenRandom 生成桌面管理令牌失败: {status}");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod rand_bytes {
+    pub fn fill(buf: &mut [u8]) {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("打开 /dev/urandom 失败，无法生成桌面管理令牌");
+        f.read_exact(buf)
+            .expect("读取 /dev/urandom 失败，无法生成桌面管理令牌");
+    }
+}
+
+/// 生成 32 字节加密随机数的 64 位小写 hex 桌面管理令牌（失败直接 panic，绝不回落弱随机）。
+fn generate_desktop_admin_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand_bytes::fill(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tauri::command]
+fn get_desktop_admin_token(state: tauri::State<DesktopAdminToken>) -> String {
+    state.0.clone()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum WatchdogDecision {
@@ -165,15 +226,15 @@ fn backend_dir() -> PathBuf {
 }
 
 fn backend_ready(port: u16) -> bool {
-    // TCP 可连只说明端口被占用；必须验证是 LearnFlow 后端：HTTP /api/system/access-info 返回 200
-    // 且响应体是含 "port" 或 "lan_mode" 字段的 JSON——防止同端口的无关 SPA/静态服务
-    // 用 200 空页把壳骗进别人的页面。回环来源免令牌（_AccessGuard）。
+    // TCP 可连只说明端口被占用；必须验证是 LearnFlow 后端：HTTP /api/system/probe 返回 200
+    // 且响应 JSON 同时满足 app=learnflow、ready=true——防止同端口的无关 SPA/静态服务
+    // 或伪装服务用 200 骗过就绪探测。回环来源免令牌（_AccessGuard）。
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
         return false;
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-    if s.write_all(b"GET /api/system/access-info HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    if s.write_all(b"GET /api/system/probe HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .is_err()
     {
         return false;
@@ -204,11 +265,8 @@ fn backend_ready(port: u16) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
         return false;
     };
-    // B1（v0.5.10 体检）：身份断言加强——除 port/lan_mode 外必须命中 /access-info
-    // 的固定应用标识 learnflow，防同端口抢占者返回任意 JSON 骗过就绪探测后
-    // 借壳 IPC 能力（notification/updater/process）实施钓鱼
     v.get("app").and_then(|x| x.as_str()) == Some("learnflow")
-        && (v.get("port").is_some() || v.get("lan_mode").is_some())
+        && v.get("ready").and_then(|x| x.as_bool()) == Some(true)
 }
 
 fn packaged_backend_exe(app: &AppHandle) -> Option<PathBuf> {
@@ -246,7 +304,7 @@ fn open_backend_log(app_data: &PathBuf) -> Option<std::fs::File> {
         .ok()
 }
 
-fn spawn_backend(app: &AppHandle, port: u16) -> Option<BackendProcess> {
+fn spawn_backend(app: &AppHandle, port: u16, admin_token: &str) -> Option<BackendProcess> {
     // 打包版拉起 PyInstaller 后端（exe 同目录为只读安装区，数据走系统应用数据目录）；
     // LEARNFLOW_BACKEND_EXE 可在开发期显式指定打包后端联调。
     let backend: Option<PathBuf> = if let Ok(p) = std::env::var("LEARNFLOW_BACKEND_EXE") {
@@ -293,7 +351,8 @@ fn spawn_backend(app: &AppHandle, port: u16) -> Option<BackendProcess> {
         }
     };
     cmd.env("APP_OPEN_BROWSER", "0")
-        .env("APP_PORT", port.to_string());
+        .env("APP_PORT", port.to_string())
+        .env("LEARNFLOW_DESKTOP_ADMIN_TOKEN", admin_token);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -318,19 +377,25 @@ fn spawn_backend(app: &AppHandle, port: u16) -> Option<BackendProcess> {
 
 fn terminate_backend_process(mut proc_wrap: BackendProcess) {
     let already_exited = matches!(proc_wrap.child.try_wait(), Ok(Some(_)));
-    if !already_exited {
-        #[cfg(windows)]
-        {
+    #[cfg(windows)]
+    {
+        if let Some(job) = proc_wrap._job.take() {
+            // 关闭 Job 句柄由内核原子终止 learnflow-backend.exe 及其未脱离的子进程；
+            // 绝不再额外执行 taskkill /F /T /PID，防止按 PPID 误杀已通过
+            // CREATE_BREAKAWAY_FROM_JOB 脱离的更新安装程序。
+            drop(job);
+        } else if !already_exited {
+            // Job 创建失败时的降级路径：回退按 PID 终止进程树
             use std::os::windows::process::CommandExt;
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &proc_wrap.child.id().to_string()])
                 .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                 .spawn();
         }
-        #[cfg(not(windows))]
-        {
-            let _ = proc_wrap.child.kill();
-        }
+    }
+    #[cfg(not(windows))]
+    if !already_exited {
+        let _ = proc_wrap.child.kill();
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -349,6 +414,7 @@ fn terminate_backend_process(mut proc_wrap: BackendProcess) {
 
 fn main() {
     let port = port();
+    let desktop_admin_token = generate_desktop_admin_token();
 
     tauri::Builder::default()
         // 单实例（须最先注册）：二次启动立即退出并唤起主实例窗口——后端只应有一个
@@ -366,8 +432,11 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(Backend(Mutex::new(None)))
+        .manage(DesktopAdminToken(desktop_admin_token.clone()))
+        .invoke_handler(tauri::generate_handler![get_desktop_admin_token])
         .setup(move |app| {
             let handle = app.handle().clone();
+            let admin_token = desktop_admin_token.clone();
 
             // 启动时确保禁用开机自启（不再提供自启功能，清理历史残留注册表）
             let _ = handle.autolaunch().disable();
@@ -409,7 +478,7 @@ fn main() {
             std::thread::spawn(move || {
                 let mut spawned = false;
                 if !backend_ready(port) {
-                    let proc_wrap = spawn_backend(&handle, port);
+                    let proc_wrap = spawn_backend(&handle, port, &admin_token);
                     if let Ok(mut guard) = handle.state::<Backend>().0.lock() {
                         *guard = proc_wrap;
                     }
@@ -465,6 +534,7 @@ fn main() {
                 //   读超时误杀正在工作的后端。
                 const HEALTH_FAIL_THRESHOLD: u32 = 3;
                 let mut consecutive_health_failures: u32 = 0;
+                let watchdog_admin_token = admin_token.clone();
                 std::thread::spawn(move || loop {
                     std::thread::sleep(Duration::from_secs(3));
                     if EXITING.load(Ordering::Acquire) {
@@ -525,7 +595,7 @@ fn main() {
                     if EXITING.load(Ordering::Acquire) {
                         break;
                     }
-                    let new_proc = spawn_backend(&handle, port);
+                    let new_proc = spawn_backend(&handle, port, &watchdog_admin_token);
                     if let Ok(mut guard) = handle.state::<Backend>().0.lock() {
                         *guard = new_proc;
                     }
@@ -542,7 +612,7 @@ fn main() {
                         eprintln!("[learnflow] 后端已恢复");
                         if let Some(win) = handle.get_webview_window("main") {
                             let _ = win.eval(&format!(
-                                "if(!location.href.startsWith('http://127.0.0.1:{port}'))location.replace('http://127.0.0.1:{port}/');"
+                                "if(!location.href.startsWith('http://127.0.0.1:{port}')){{location.replace('http://127.0.0.1:{port}/');}}else{{location.reload();}}"
                             ));
                         }
                     }
@@ -593,5 +663,89 @@ mod tests {
         // 进程真正退出：即使没有连续健康失败也立即重启
         assert_eq!(watchdog_decision(true, false, 1, 3), WatchdogDecision::Restart);
         assert_eq!(watchdog_decision(true, true, 0, 3), WatchdogDecision::Healthy);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backend_job_allows_breakaway_and_terminate_spares_detached_grandchild() {
+        use std::io::Read;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        use super::{terminate_backend_process, win_job, BackendProcess};
+
+        assert_ne!(win_job::BACKEND_JOB_LIMIT_FLAGS & 0x2000, 0);
+        assert_ne!(win_job::BACKEND_JOB_LIMIT_FLAGS & 0x0800, 0);
+
+        // 父测试附着 Job 到子进程（python）；子进程用 CREATE_BREAKAWAY_FROM_JOB 派生孙进程
+        // 并打印孙进程 PID，随后子进程保持存活直到 terminate_backend_process 关闭 Job。
+        let script = r#"
+import subprocess, sys, time
+flags = 0x01000000 | 0x00000008 | 0x00000200
+g = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+    creationflags=flags,
+)
+print(g.pid, flush=True)
+time.sleep(30)
+"#;
+        let mut child = Command::new("python")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn python helper failed");
+
+        let job = win_job::attach_kill_on_close(&child).expect("attach_kill_on_close failed");
+        let mut buf = [0u8; 64];
+        let n = child
+            .stdout
+            .as_mut()
+            .expect("missing stdout")
+            .read(&mut buf)
+            .expect("read grandchild pid failed");
+        let grandchild_pid: u32 = String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse()
+            .expect("parse grandchild pid failed");
+
+        let is_alive = |pid: u32| -> bool {
+            let out = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("tasklist failed");
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.contains(&format!("\"{pid}\""))
+        };
+
+        assert!(is_alive(grandchild_pid), "grandchild should be alive before teardown");
+
+        let child_pid = child.id();
+        terminate_backend_process(BackendProcess {
+            child,
+            _job: Some(job),
+        });
+        std::thread::sleep(Duration::from_millis(300));
+
+        assert!(!is_alive(child_pid), "backend child should be killed by job close");
+        let grandchild_survived = is_alive(grandchild_pid);
+
+        // 清理测试孙进程
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &grandchild_pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .output();
+
+        assert!(
+            grandchild_survived,
+            "detached grandchild launched with CREATE_BREAKAWAY_FROM_JOB must survive job close"
+        );
     }
 }

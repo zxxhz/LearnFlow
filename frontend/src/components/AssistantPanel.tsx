@@ -41,6 +41,8 @@ interface Props {
   onColorChange?: (a: Annotation, c: AnnotationColor) => void;
   onNoteSave?: (a: Annotation, note: string) => void;
   onDeleteAnnotation?: (a: Annotation) => void;
+  /** 仅展示/编辑划线批注，不创建 AI 会话、不请求未开放模型接口（云端模式） */
+  annotationOnly?: boolean;
 }
 
 /** 工具中文名（与后端 registry.TOOL_LABELS 对齐）：状态行与确认卡展示 */
@@ -139,6 +141,7 @@ export default function AssistantPanel({
   onColorChange,
   onNoteSave,
   onDeleteAnnotation,
+  annotationOnly = false,
 }: Props) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -184,16 +187,16 @@ export default function AssistantPanel({
     queryKey: ["assistant-session", sessionKey],
     queryFn: () =>
       api.assistant.session({ context_type: contextType, context_id: contextId }),
-    enabled: !!sessionKey,
+    enabled: !!sessionKey && !annotationOnly,
     staleTime: Infinity,
     gcTime: 0,
   });
-  const convId = session.data?.conversation_id ?? null;
+  const convId = annotationOnly ? null : session.data?.conversation_id ?? null;
 
   const { data: serverMsgs, isLoading } = useQuery({
     queryKey: ["assistant-conv", convId],
     queryFn: () => api.assistant.messages(convId as string),
-    enabled: !!convId,
+    enabled: !!convId && !annotationOnly,
   });
 
   // 切换会话/标注时清空本地流式与乐观状态，并中断上一目标的在途流
@@ -328,11 +331,19 @@ export default function AssistantPanel({
             setLocalMsgs((prev) => prev.map((m) => (m.id === tempId ? { ...m, id: acked } : m)));
           } else if (ev.type === "tool_call" && ev.name) {
             if (ev.needs_confirm) {
-              // 写类/删除类/沙箱等敏感工具：后端已挂起等待授权，弹卡而非状态行
+              // 写类/删除类/沙箱等敏感工具：后端已挂起等待授权，弹卡而非状态行。
+              // 确认必须携带服务端下发的单次调用编号（52 位整数），缺失时中止流避免悬空等待。
+              const seq = Number(ev.confirm_seq);
+              if (!Number.isSafeInteger(seq) || seq <= 0) {
+                setStreamErr("工具确认编号缺失，请重试");
+                sseAbortRef.current?.abort();
+                setIsThinking(false);
+                return;
+              }
               setConfirmError("");
               setPendingConfirm({
                 name: ev.name,
-                seq: ev.confirm_seq ?? 0,
+                seq,
                 label: ev.label || toolLabel(ev.name),
                 summary: ev.summary || "",
                 destructive: ev.destructive === true,
@@ -502,14 +513,16 @@ export default function AssistantPanel({
       {/* 头部：场景标签 + 关闭 */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-gray-100 px-4 py-3 dark:border-gray-800">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="text-base">🤖</span>
-          <span className="drawer-title shrink-0 font-semibold text-gray-900 dark:text-gray-100">AI 助教</span>
+          <span className="text-base">{annotationOnly ? "🖍" : "🤖"}</span>
+          <span className="drawer-title shrink-0 font-semibold text-gray-900 dark:text-gray-100">
+            {annotationOnly ? "标注" : "AI 助教"}
+          </span>
           <span className="min-w-0 truncate rounded-full bg-brand-50 px-2 py-0.5 text-[0.78em] text-brand-700 dark:bg-brand-900/40 dark:text-brand-300">
             {displayContextLabel}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          {convId && displayMsgs.length > 0 && (
+          {!annotationOnly && convId && displayMsgs.length > 0 && (
             <button
               type="button"
               onClick={() => setConfirmClearOpen(true)}
@@ -593,7 +606,8 @@ export default function AssistantPanel({
         </div>
       )}
 
-      {/* 对话区 */}
+      {/* 对话区（云端批注模式不挂载 AI 会话/输入，避免请求未开放接口） */}
+      {!annotationOnly && (
       <div
         ref={scrollContainerRef}
         onScroll={() => {
@@ -794,8 +808,10 @@ export default function AssistantPanel({
         )}
         <div ref={bottomRef} />
       </div>
+      )}
 
       {/* 输入区 */}
+      {!annotationOnly && (
       <div className="shrink-0 border-t border-gray-100 bg-white p-3 dark:border-gray-800 dark:bg-gray-900">
         <Textarea
           rows={2}
@@ -835,7 +851,9 @@ export default function AssistantPanel({
           )}
         </div>
       </div>
+      )}
 
+      {!annotationOnly && (
       <ConfirmDialog
         open={confirmClearOpen}
         title="清空对话记录"
@@ -846,6 +864,7 @@ export default function AssistantPanel({
           void clearSession();
         }}
       />
+      )}
 
       <ConfirmDialog
         open={confirmDel}

@@ -10,7 +10,6 @@
     users: [],
     userQuery: "",
     userFilter: "all",
-    siteSettings: null,
     recoveryCodesRemaining: null,
     auditFilter: "",
     updateProbeTimer: null,
@@ -74,7 +73,7 @@
     if (!raw) return { view: "overview", filter: "all" };
     var parts = raw.split("?");
     var view = parts[0] || "overview";
-    var valid = { overview: 1, users: 1, site: 1, admin: 1, system: 1 };
+    var valid = { overview: 1, users: 1, admin: 1, system: 1 };
     if (!valid[view]) view = "overview";
     var filter = "all";
     if (parts[1]) {
@@ -498,19 +497,6 @@
     return '<div class="table-wrap" aria-busy="true"><table><thead><tr><th>用户</th><th>Key 前缀</th><th>状态</th><th>最后使用</th><th>创建时间</th><th>节点</th><th>存储</th><th>操作</th></tr></thead><tbody>' + row + row + row + "</tbody></table></div>";
   }
 
-  function skeletonSite() {
-    return (
-      '<div class="card" aria-busy="true">' +
-      '<div class="skeleton" style="width:148px;height:16px;"></div>' +
-      '<div class="form-grid mt-4">' +
-      '<div><div class="skeleton" style="width:72px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
-      '<div><div class="skeleton" style="width:80px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
-      '<div><div class="skeleton" style="width:72px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
-      '<div><div class="skeleton" style="width:80px;height:12px;margin-bottom:8px;"></div><div class="skeleton" style="width:100%;height:38px;border-radius:9px;"></div></div>' +
-      "</div></div>"
-    );
-  }
-
   function skeletonSystem() {
     return (
       '<div class="card" aria-busy="true">' +
@@ -810,7 +796,6 @@
   var NAV_ITEMS = [
     { id: "overview", label: "概览", icon: "overview" },
     { id: "users", label: "用户与密钥", icon: "users" },
-    { id: "site", label: "备案设置", icon: "site" },
     { id: "admin", label: "管理员安全", icon: "shield" },
     { id: "system", label: "系统更新", icon: "system" },
   ];
@@ -873,7 +858,6 @@
     }
     var root = document.getElementById("view-root");
     if (state.view === "users") renderUsers(root);
-    else if (state.view === "site") renderSite(root);
     else if (state.view === "admin") renderAdminAccount(root);
     else if (state.view === "system") renderSystem(root);
     else renderOverview(root);
@@ -903,7 +887,6 @@
         "</div>" +
         '<div class="quick-grid">' +
         '<button type="button" class="quick-item" data-go="users" data-filter="all"><span class="quick-icon">' + icon("users") + '</span><span class="quick-text"><span class="quick-title">管理用户与密钥</span><span class="quick-desc">新增用户、启停账号或重新生成密钥</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></button>" +
-        '<button type="button" class="quick-item" data-go="site"><span class="quick-icon">' + icon("site") + '</span><span class="quick-text"><span class="quick-title">公开首页备案信息</span><span class="quick-desc">配置 ICP 与公安备案号及跳转链接</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></button>" +
         '<a class="quick-item" href="/app/" target="_blank" rel="noopener noreferrer"><span class="quick-icon">' + icon("external") + '</span><span class="quick-text"><span class="quick-title">打开用户端 /app/</span><span class="quick-desc">需要有效访问密钥进入</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></a>" +
         '<a class="quick-item" href="/" target="_blank" rel="noopener noreferrer"><span class="quick-icon">' + icon("book") + '</span><span class="quick-text"><span class="quick-title">查看公开首页 /</span><span class="quick-desc">检查悬浮卡片与底部备案展示</span></span><span class="quick-arrow">' + icon("arrowRight") + "</span></a>" +
         "</div>" +
@@ -1225,96 +1208,6 @@
     }
   }
 
-  // ---------------- 备案与首页设置 ----------------
-  function renderSite(root) {
-    root.innerHTML =
-      '<div class="page-head"><div><h1 class="page-title">备案设置</h1></div></div>' +
-      skeletonSite();
-    api("/site-settings").then(function (res) {
-      if (state.view !== "site") return;
-      var s = res.settings || {};
-      var showEntry = String(s.show_app_entry || "0") === "1";
-      root.innerHTML =
-        '<div class="page-head"><div><h1 class="page-title">备案设置</h1></div></div>' +
-        '<div class="card">' +
-        '<p class="card-desc">控制公开首页（<a href="/" target="_blank" rel="noopener noreferrer">/</a>）的底部备案信息与入口链接，留空则不展示对应条目。</p>' +
-        '<div class="form-alert" id="site-alert"></div>' +
-        '<form id="site-form">' +
-        '<div class="form-grid">' +
-        '<div><label for="icp-number">ICP 备案号</label>' +
-        '<input id="icp-number" type="text" maxlength="120" value="' + esc(s.icp_number || "") + '" placeholder="京ICP备12345678号-1"></div>' +
-        '<div><label for="icp-url">ICP 备案链接</label>' +
-        '<input id="icp-url" type="text" maxlength="500" value="' + esc(s.icp_url || "") + '" placeholder="https://beian.miit.gov.cn/"></div>' +
-        '<div><label for="police-number">公安备案号</label>' +
-        '<input id="police-number" type="text" maxlength="120" value="' + esc(s.police_number || "") + '" placeholder="京公网安备11010502000000号"></div>' +
-        '<div><label for="police-url">公安备案链接</label>' +
-        '<input id="police-url" type="text" maxlength="500" value="' + esc(s.police_url || "") + '" placeholder="https://beian.mps.gov.cn/"></div>' +
-        "</div>" +
-        '<div class="mt-4">' +
-        '<label class="checkbox-row"><input type="checkbox" id="show-app-entry"' + (showEntry ? " checked" : "") + '><span>在公开首页悬浮卡片下方显示「进入学习」链接（/app/）</span></label>' +
-        '<div class="hint">默认关闭以保持首页极简；开启后仅指向用户端 /app/，不会暴露管理后台入口。</div>' +
-        "</div>" +
-        '<div class="filing-preview" id="site-preview"></div>' +
-        '<div class="hint mt-3">链接仅支持 http 或 https，保存后立即生效。</div>' +
-        '<div class="right mt-4"><button class="btn" type="submit" id="site-save">保存设置</button></div>' +
-        "</form></div>";
-
-      var updatePreview = function () {
-        var previewEl = document.getElementById("site-preview");
-        if (!previewEl) return;
-        var icpNum = document.getElementById("icp-number").value.trim();
-        var policeNum = document.getElementById("police-number").value.trim();
-        var entryOn = document.getElementById("show-app-entry").checked;
-        var parts = [];
-        if (icpNum) parts.push("<a>" + esc(icpNum) + "</a>");
-        if (policeNum) parts.push("<a>" + esc(policeNum) + "</a>");
-        var entryHtml = entryOn ? '<div><span class="filing-preview-entry">进入学习 →</span></div>' : "";
-        var barHtml = parts.length
-          ? '<div class="filing-preview-bar">' + parts.join('<span class="sep">·</span>') + "</div>"
-          : '<div class="filing-preview-bar muted">底部备案号为空，公开首页底部将留白</div>';
-        previewEl.innerHTML = '<div class="filing-preview-label">公开首页效果预览</div>' + entryHtml + barHtml;
-      };
-      updatePreview();
-      ["icp-number", "police-number"].forEach(function (id) {
-        document.getElementById(id).addEventListener("input", updatePreview);
-      });
-      document.getElementById("show-app-entry").addEventListener("change", updatePreview);
-
-      var form = document.getElementById("site-form");
-      form.addEventListener("submit", async function (ev) {
-        ev.preventDefault();
-        var btn = document.getElementById("site-save");
-        btn.disabled = true;
-        btn.textContent = "保存中…";
-        setAlert(document.getElementById("site-alert"), "");
-        try {
-          var res2 = await api("/site-settings", {
-            method: "PUT",
-            body: {
-              icp_number: document.getElementById("icp-number").value.trim(),
-              icp_url: document.getElementById("icp-url").value.trim(),
-              police_number: document.getElementById("police-number").value.trim(),
-              police_url: document.getElementById("police-url").value.trim(),
-              show_app_entry: document.getElementById("show-app-entry").checked,
-            },
-          });
-          state.siteSettings = res2.settings;
-          setAlert(document.getElementById("site-alert"), res2.message || "设置已保存", "ok");
-        } catch (e) {
-          setAlert(document.getElementById("site-alert"), e.message || "保存失败");
-        } finally {
-          btn.disabled = false;
-          btn.textContent = "保存设置";
-        }
-      });
-    }).catch(function (e) {
-      if (state.view !== "site") return;
-      root.innerHTML =
-        '<div class="page-head"><div><h1 class="page-title">备案设置</h1></div></div>' +
-        '<div class="card"><div class="alert error" role="alert">' + icon("alert") + "<span>" + esc(e.message) + "</span></div></div>";
-    });
-  }
-
   // ---------------- 管理员安全 ----------------
   function summarizeUA(ua) {
     var s = String(ua || "");
@@ -1339,8 +1232,7 @@
     "user.update": "更新用户",
     "user.rotate_key": "重置用户密钥",
     "user.delete": "永久删除用户",
-    "site.settings.update": "更新站点设置",
-    "system.update.triggered": "触发在线更新",
+    "system.update.disabled": "旧更新入口已停用",
   };
 
   function recoveryCountBadgeHtml() {
@@ -1590,97 +1482,69 @@
     });
   }
 
-  // ---------------- 系统更新 ----------------
-  function startUpdateRestartProbe(progressEl, root) {
-    cancelUpdateProbe();
-    var startedAt = Date.now();
-    var maxMs = 180000;
-    var delay = 3000;
-
-    function tick() {
-      if (state.view !== "system") return;
-      var elapsed = Math.round((Date.now() - startedAt) / 1000);
-      if (progressEl) {
-        progressEl.innerHTML =
-          "<strong>服务端正在重启，等待恢复…</strong>" +
-          "<span>已等待 " + elapsed + " 秒，恢复后将自动刷新版本状态。</span>";
-      }
-      fetch("/health", { cache: "no-store" })
-        .then(function (r) {
-          if (r && r.ok && elapsed >= 4) {
-            state.updateProbeTimer = null;
-            renderSystem(root);
-            return;
-          }
-          scheduleNext();
-        })
-        .catch(scheduleNext);
-    }
-
-    function scheduleNext() {
-      if (state.view !== "system") return;
-      if (Date.now() - startedAt >= maxMs) {
-        state.updateProbeTimer = null;
-        if (progressEl) {
-          progressEl.innerHTML =
-            "<strong>暂未探测到服务恢复</strong>" +
-            "<span>请稍后点击右上角「重新检查」或查看服务器容器日志。</span>";
-        }
-        return;
-      }
-      delay = Math.min(delay + 1500, 8000);
-      state.updateProbeTimer = setTimeout(tick, delay);
-    }
-
-    state.updateProbeTimer = setTimeout(tick, delay);
-  }
-
+  // ---------------- 系统版本与发布说明（只读检查；在线一键更新已停用） ----------------
   function renderSystem(root) {
     cancelUpdateProbe();
     root.innerHTML =
       '<div class="page-head"><div><h1 class="page-title">系统更新</h1></div></div>' +
       skeletonSystem();
-    api("/system/version").then(function (v) {
+    fetch("/app/version.json", {cache: "no-store", credentials: "same-origin"})
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; })
+      .then(function (web) {
+        var headers = {};
+        if (web && web.component === "web" && /^\d+\.\d+\.\d+$/.test(web.version)) {
+          headers["X-LearnFlow-Web-Version"] = web.version;
+        }
+        return api("/system/version", {headers: headers});
+      }).then(function (v) {
       if (state.view !== "system") return;
       var notes = v.release_notes || "";
       var curVer = String(v.current_version || "").replace(/^v/, "");
       var latestVer = String(v.latest_version || "").replace(/^v/, "");
-      var updateState = v.has_update
+      var components = v.components || {};
+      var serverInfo = components.server || v;
+      var webInfo = components.web || v.web || {};
+      var updateState = (v.has_update || webInfo.has_update)
         ? '<span class="badge warn">有新版本可用</span>'
         : '<span class="status-inline"><span class="dot ok"></span>已是最新版本</span>';
-      var driverText = v.can_auto_update
-        ? '<span class="status-inline muted">支持在线更新（' + esc(v.update_driver) + "）</span>"
-        : '<span class="status-inline muted">需在服务器手动更新</span>';
-      var manualCmd = "docker compose pull && docker compose up -d";
-      var actionBlock = v.can_auto_update
-        ? '<div class="actions mt-3">' +
-          '<button type="button" class="btn" id="update-btn">触发在线更新</button>' +
-          (v.html_url && v.html_url !== "#"
-            ? '<a class="btn secondary" href="' + esc(v.html_url) + '" target="_blank" rel="noopener noreferrer">' + icon("external") + "<span>查看 Release</span></a>"
-            : "") +
-          "</div>"
-        : '<div class="cmd-box"><code id="manual-update-cmd">' + esc(manualCmd) + "</code>" +
-          '<button type="button" class="btn secondary small" id="copy-manual-cmd">' + icon("copy") + "<span>复制命令</span></button></div>" +
-          (v.html_url && v.html_url !== "#"
-            ? '<div class="actions mt-3"><a class="btn secondary small" href="' + esc(v.html_url) + '" target="_blank" rel="noopener noreferrer">' + icon("external") + "<span>查看 Release</span></a></div>"
-            : "");
+      var driverText = '<span class="status-inline muted">在线一键更新已停用，仅提供检查更新与发布说明</span>';
+      var deployCmd = v.deploy_command || "python scripts/deploy_components.py update --manifest updates/version.json";
+      var orderText = Array.isArray(v.update_order) && v.update_order.length
+        ? v.update_order.join(" → ")
+        : "server → web";
+      var webLatest = String(webInfo.latest_version || "").replace(/^v/, "");
+      var webCurrent = String(webInfo.current_version || "").replace(/^v/, "");
+      var serverBlock = '<div class="stat"><div class="label">Server 当前版本</div><div class="value">v' + esc(curVer) + "</div></div>" +
+        '<div class="stat"><div class="label">Server 清单版本</div><div class="value">v' + esc(latestVer) + "</div></div>" +
+        '<div class="stat"><div class="label">Web 清单版本</div><div class="value">' + (webLatest ? "v" + esc(webLatest) : "未知") + "</div></div>" +
+        '<div class="stat"><div class="label">Web 当前版本</div><div class="value">' + (webCurrent ? "v" + esc(webCurrent) : "未探测到") + "</div></div>";
+      var notesBlocks =
+        (serverInfo.release_notes
+          ? '<div class="mt-4"><div class="hint" style="margin-bottom:4px;">Server 发布说明' + (serverInfo.release_title ? " · " + esc(serverInfo.release_title) : "") + '</div><pre class="release-notes">' + esc(serverInfo.release_notes) + "</pre></div>"
+          : "") +
+        (webInfo.release_notes
+          ? '<div class="mt-4"><div class="hint" style="margin-bottom:4px;">Web 发布说明' + (webInfo.release_title ? " · " + esc(webInfo.release_title) : "") + '</div><pre class="release-notes">' + esc(webInfo.release_notes) + "</pre></div>"
+          : "") +
+        (notes && !serverInfo.release_notes && !webInfo.release_notes
+          ? '<div class="mt-4"><div class="hint" style="margin-bottom:4px;">更新说明' + (v.release_title ? " · " + esc(v.release_title) : "") + '</div><pre class="release-notes">' + esc(notes) + "</pre></div>"
+          : "");
 
       root.innerHTML =
         '<div class="page-head"><div><h1 class="page-title">系统更新</h1></div>' +
         '<button type="button" class="btn secondary small" id="recheck-btn">' + icon("refresh") + "<span>重新检查</span></button></div>" +
         '<div class="card">' +
-        '<div class="form-grid">' +
-        '<div class="stat"><div class="label">当前版本</div><div class="value">v' + esc(curVer) + "</div></div>" +
-        '<div class="stat"><div class="label">最新版本</div><div class="value">v' + esc(latestVer) + "</div></div>" +
-        "</div>" +
+        '<div class="form-grid">' + serverBlock + "</div>" +
         '<div class="status-row mt-3">' + updateState + '<span class="muted">·</span>' + driverText + "</div>" +
         (v.check_error ? '<div class="alert warn mt-3" role="alert">' + icon("warn") + "<span>检查更新失败：" + esc(v.check_error) + "</span></div>" : "") +
-        '<div class="form-alert mt-3" id="update-alert"></div>' +
-        '<div id="update-progress-box"></div>' +
-        actionBlock +
-        (notes
-          ? '<div class="mt-4"><div class="hint" style="margin-bottom:4px;">更新说明' + (v.release_title ? " · " + esc(v.release_title) : "") + '</div><pre class="release-notes">' + esc(notes) + "</pre></div>"
+        '<div class="hint mt-3">' + esc(v.update_instructions || "请由部署侧按发布清单更新：仅更新兼容的单个组件，联动更新按清单顺序逐步校验健康与版本，失败即停。") + "</div>" +
+        '<div class="hint mt-2">清单更新顺序：' + esc(orderText) + (v.current_api_version ? " · 当前 API " + esc(v.current_api_version) : "") + "</div>" +
+        '<div class="cmd-box"><code id="manual-update-cmd">' + esc(deployCmd) + "</code>" +
+        '<button type="button" class="btn secondary small" id="copy-manual-cmd">' + icon("copy") + "<span>复制命令</span></button></div>" +
+        (serverInfo.html_url && serverInfo.html_url !== "#"
+          ? '<div class="actions mt-3"><a class="btn secondary small" href="' + esc(serverInfo.html_url) + '" target="_blank" rel="noopener noreferrer">' + icon("external") + "<span>查看发布清单</span></a></div>"
           : "") +
+        notesBlocks +
         "</div>";
 
       document.getElementById("recheck-btn").addEventListener("click", function () { renderSystem(root); });
@@ -1688,42 +1552,8 @@
       if (copyCmdBtn) {
         var copyCmdHtml = icon("copy") + "<span>复制命令</span>";
         copyCmdBtn.addEventListener("click", async function () {
-          var ok = await copyText(manualCmd);
+          var ok = await copyText(deployCmd);
           if (ok) flashButtonText(this, "已复制", copyCmdHtml);
-        });
-      }
-      var updateBtn = document.getElementById("update-btn");
-      if (updateBtn) {
-        updateBtn.addEventListener("click", async function () {
-          var confirmed = await openConfirmDialog({
-            title: "触发服务端在线更新？",
-            message: "更新过程中服务会短暂重启，期间正在进行的请求可能会中断。",
-            confirmLabel: "开始更新",
-            danger: false,
-          });
-          if (!confirmed) return;
-          var btn = this;
-          btn.disabled = true;
-          btn.textContent = "触发中…";
-          setAlert(document.getElementById("update-alert"), "");
-          try {
-            var res = await api("/system/update", { method: "POST", body: {} });
-            setAlert(
-              document.getElementById("update-alert"),
-              (res.status || "") + "：" + (res.message || "已触发"),
-              res.status === "triggered" ? "ok" : "warn"
-            );
-            if (res.status === "triggered") {
-              var progressBox = document.getElementById("update-progress-box");
-              progressBox.innerHTML = '<div class="update-progress" role="status"><strong>已触发更新，等待容器重启…</strong><span>预计 ' + esc(res.estimated_seconds || 15) + " 秒后开始自动探测服务恢复。</span></div>";
-              startUpdateRestartProbe(progressBox.firstChild, root);
-            }
-          } catch (e) {
-            setAlert(document.getElementById("update-alert"), e.message || "触发失败");
-          } finally {
-            btn.disabled = false;
-            btn.textContent = "触发在线更新";
-          }
         });
       }
     }).catch(function (e) {

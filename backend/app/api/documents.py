@@ -1,11 +1,18 @@
+import hashlib
 import json
+import logging
+import os
+import shutil
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.db import get_db
-from app.models import Annotation, Document, Section
+from app.models import Annotation, Course, Document, DocumentVersion, Section
+from app.models.base import utcnow_iso
 from app.schemas.course import RegenerateRequest
 from app.schemas.document import (
     CompareHighlightItem,
@@ -16,8 +23,14 @@ from app.schemas.document import (
     SectionReviseRequest,
     SectionReviseResponse,
 )
+from app.services.course_writes import (
+    canonical_digest,
+    execute_idempotent_write,
+    request_id_from,
+)
 from app.services.document_guard import ensure_document_mutable
 from app.services.generation import pipeline
+from app.services.generation.indexing import rebuild_sections
 from app.services.generation.highlight import find_candidate_anchors
 from app.services.exercise import summarize_section_practice_impact
 from app.services.revision import (
@@ -27,7 +40,14 @@ from app.services.revision import (
 )
 from app.services.sections_text import load_document_markdown
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/documents", tags=["documents"])
+
+
+class UpdateContentIn(BaseModel):
+    markdown: str
+    base_revision: int = Field(ge=1)
 
 
 async def _get_doc(db: AsyncSession, document_id: str) -> Document:
@@ -61,6 +81,139 @@ async def content(document_id: str, db: AsyncSession = Depends(get_db)):
         document=DocumentOut.model_validate(doc),
         markdown=markdown,
         blocks=blocks,
+    )
+
+
+@router.put("/{document_id}/content", response_model=DocumentContentOut)
+async def update_content(
+    document_id: str,
+    body: UpdateContentIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """按 base_revision 保存正文；版本过旧返回 409，重建索引并重定位批注。"""
+    request_id = request_id_from(request)
+    digest = canonical_digest(
+        {
+            "document_id": document_id,
+            "base_revision": body.base_revision,
+            "markdown": body.markdown,
+        }
+    )
+
+    async def action(session: AsyncSession):
+        doc = await _get_doc(session, document_id)
+        current_version = int(doc.version or 0)
+        if int(body.base_revision) != current_version:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"正文版本冲突：当前版本为 {current_version}，"
+                    "请基于最新版本重新编辑保存（当前编辑稿未被覆盖）"
+                ),
+            )
+        if doc.file_path:
+            current = (settings.data_dir / doc.file_path).resolve()
+            courses_root = settings.courses_dir.resolve()
+            if not current.is_relative_to(courses_root):
+                raise HTTPException(status_code=400, detail="文档正文路径越界，拒绝写入")
+            rel_path = doc.file_path
+        else:
+            doc_dir = settings.courses_dir / doc.course_id / doc.id
+            current = doc_dir / "current.md"
+            rel_path = current.relative_to(settings.data_dir).as_posix()
+        current.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = current.with_name(current.name + ".saving")
+        tmp_path.write_text(body.markdown, encoding="utf-8")
+        new_version = int(body.base_revision) + 1
+        now = utcnow_iso()
+        versions_dir = current.parent / "versions"
+        versions_dir.mkdir(parents=True, exist_ok=True)
+        version_path = versions_dir / f"v{new_version}.md"
+        version_path.write_text(body.markdown, encoding="utf-8")
+        try:
+            cas = await session.execute(
+                update(Document)
+                .where(
+                    Document.id == doc.id,
+                    Document.version == int(body.base_revision),
+                )
+                .values(version=new_version, updated_at=now)
+                .execution_options(synchronize_session="fetch")
+            )
+            if cas.rowcount != 1:
+                tmp_path.unlink(missing_ok=True)
+                version_path.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"正文版本冲突：当前版本为 {current_version}，"
+                        "请基于最新版本重新编辑保存（当前编辑稿未被覆盖）"
+                    ),
+                )
+            doc.version = new_version
+            doc.updated_at = now
+            doc.file_path = rel_path
+            doc.status = "done"
+            doc.error = None
+            await session.merge(
+                DocumentVersion(
+                    document_id=doc.id,
+                    version=new_version,
+                    file_path=version_path.relative_to(settings.data_dir).as_posix(),
+                    content_hash=hashlib.sha256(body.markdown.encode("utf-8")).hexdigest(),
+                    created_at=now,
+                )
+            )
+            sections = await rebuild_sections(session, doc, body.markdown, new_version)
+            course = await session.get(Course, doc.course_id)
+            if course is not None:
+                course.updated_at = now
+            blocks = [
+                SectionOut(
+                    id=s.id,
+                    order_index=s.order_index,
+                    block_type=s.block_type,
+                    heading_path=json.loads(s.heading_path) if s.heading_path else [],
+                )
+                for s in sections
+            ]
+            payload = DocumentContentOut(
+                document=DocumentOut.model_validate(doc),
+                markdown=body.markdown,
+                blocks=blocks,
+            ).model_dump(mode="json")
+        except HTTPException:
+            tmp_path.unlink(missing_ok=True)
+            version_path.unlink(missing_ok=True)
+            raise
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            version_path.unlink(missing_ok=True)
+            raise
+
+        def _rollback_cleanup() -> None:
+            tmp_path.unlink(missing_ok=True)
+
+        def _post_commit() -> None:
+            doc_dir = current.parent
+            try:
+                if current.exists() and new_version >= 2:
+                    versions_dir = doc_dir / "versions"
+                    versions_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(current, versions_dir / f"v{new_version - 1}.md")
+            except Exception:  # noqa: BLE001
+                logger.warning("保存旧版本快照失败：%s", doc.id, exc_info=True)
+            os.replace(tmp_path, current)
+
+        return payload, 200, _rollback_cleanup, _post_commit
+
+    return await execute_idempotent_write(
+        db,
+        operation="documents.content.update",
+        request_id=request_id,
+        input_digest=digest,
+        action=action,
     )
 
 

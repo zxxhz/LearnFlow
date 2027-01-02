@@ -1,6 +1,12 @@
 # -*- coding: utf-8 -*-
-"""九处版本号同步：config.py / pyproject.toml / 两个 package.json / tauri.conf.json /
-Cargo.toml / sw.js CACHE_NAME / Cargo.lock learnflow-desktop / server/config.py。
+"""桌面客户端版本号同步（与 Server / Web 独立组件版本解耦）。
+
+同步七处：backend/app/core/config.py / backend/pyproject.toml / desktop/package.json /
+frontend/package.json / tauri.conf.json / Cargo.toml / Cargo.lock learnflow-desktop。
+
+Server 与 Web 的独立版本源分别由 scripts/sync_component_versions.py 管理：
+server/VERSION（server-v*）与 web/VERSION（web-v*），本脚本不再修改 server/config.py。
+Web 的 Service Worker 缓存名绑定 Web 构建内容摘要（__LF_WEB_BUILD__），不随桌面版本变化。
 
 用法：python scripts/sync_versions.py <version> [--dry]
   --dry  只校验各文件模式命中并打印将替换的内容，不写盘。
@@ -60,22 +66,10 @@ def targets(version: str) -> list[tuple[Path, str, str, str]]:
             "Cargo.toml [package]",
         ),
         (
-            REPO / "frontend/public/sw.js",
-            rf'CACHE_NAME = "learnflow-v{V}"',
-            f'CACHE_NAME = "learnflow-v{version}"',
-            "sw.js CACHE_NAME",
-        ),
-        (
             REPO / "desktop/src-tauri/Cargo.lock",
             rf'(\[\[package\]\]\r?\nname = "learnflow-desktop"\r?\nversion = "){V}(")',
             rf"\g<1>{version}\g<2>",
             "Cargo.lock learnflow-desktop",
-        ),
-        (
-            REPO / "server/config.py",
-            rf'SERVER_VERSION: str = "{V}"',
-            f'SERVER_VERSION: str = "{version}"',
-            "server SERVER_VERSION",
         ),
     ]
 
@@ -143,7 +137,7 @@ def main() -> int:
             return 1
         print(f"  ✅ {label}")
 
-    print(f"✅ 九处版本号已同步为 {version}")
+    print(f"✅ 七处桌面版本号已同步为 {version}（Server / Web 独立版本不受影响）")
     return 0
 
 

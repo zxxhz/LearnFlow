@@ -38,7 +38,7 @@ async def solve_photo(
     data_urls = await _run_photo_decode(compress_to_data_urls, images, MAX_SOLVE_IMAGES)
     hint = (hint or "").strip()[:2_000]
     try:
-        adapter = await create_adapter_from_settings(db, scene="chat")
+        adapter = await create_adapter_from_settings(db, scene="vision", fallback_scene="chat")
     except LLMError:
         # 未配置 LLM → 全局 handler 400 + 中文提示
         raise

@@ -6,7 +6,8 @@ import sys
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
@@ -70,6 +71,15 @@ def _load_llm_json(row: AppSetting) -> dict:
     return decrypt_llm_config(data) if isinstance(data, dict) else dict(DEFAULT_LLM)
 
 
+def _load_preferences(row: AppSetting) -> Preferences:
+    try:
+        raw_prefs = json.loads(row.preferences)
+        return Preferences(**raw_prefs) if isinstance(raw_prefs, dict) else Preferences()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("本地设置 preferences 字段损坏（%s），已回落默认配置", e)
+        return Preferences()
+
+
 def _masked_out(row: AppSetting) -> SettingsOut:
     llm_data = _load_llm_json(row)
     llm = LLMConfig(**{k: v for k, v in llm_data.items() if k in LLMConfig.model_fields})
@@ -79,13 +89,35 @@ def _masked_out(row: AppSetting) -> SettingsOut:
     except Exception as e:  # noqa: BLE001
         logger.warning("本地设置 scenes 字段损坏（%s），已回落默认配置", e)
         scenes = ScenesConfig()
-    try:
-        raw_prefs = json.loads(row.preferences)
-        prefs = Preferences(**raw_prefs) if isinstance(raw_prefs, dict) else Preferences()
-    except Exception as e:  # noqa: BLE001
-        logger.warning("本地设置 preferences 字段损坏（%s），已回落默认配置", e)
-        prefs = Preferences()
+    prefs = _load_preferences(row)
     return SettingsOut.masked(llm, scenes, prefs)
+
+
+def _public_out(row: AppSetting) -> SettingsOut:
+    """非桌面管理端视图：仅返回真实 preferences，llm/scenes 脱敏为空默认配置。"""
+    return SettingsOut(llm=LLMConfig(), scenes=ScenesConfig(), preferences=_load_preferences(row))
+
+
+def _request_access_scope(request: Request) -> str | None:
+    state = request.scope.get("state") or {}
+    return state.get("lf_access_scope")
+
+
+def _settings_admin_denied() -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"code": "ADMIN_SCOPE_REQUIRED", "detail": "仅桌面管理端允许修改此设置"},
+    )
+
+
+def _validation_detail(exc: ValidationError) -> str:
+    msgs = []
+    for err in exc.errors():
+        msg = str(err.get("msg", ""))
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, ") :]
+        msgs.append(msg)
+    return "；".join(msgs) if msgs else "参数错误"
 
 
 def _blank_inherit(old_scene: dict, incoming: dict) -> dict:
@@ -104,16 +136,55 @@ def _blank_inherit(old_scene: dict, incoming: dict) -> dict:
 
 
 @router.get("/settings", response_model=SettingsOut)
-async def get_settings(db: AsyncSession = Depends(get_db)):
-    return _masked_out(await _load_row(db))
+async def get_settings(request: Request, db: AsyncSession = Depends(get_db)):
+    row = await _load_row(db)
+    if _request_access_scope(request) == "local_admin":
+        return _masked_out(row)
+    return _public_out(row)
 
 
 @router.put("/settings", response_model=SettingsOut)
-async def update_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db)):
+async def update_settings(request: Request, db: AsyncSession = Depends(get_db)):
+    scope = _request_access_scope(request)
+    raw_body = await request.body()
+    try:
+        body = json.loads(raw_body) if raw_body else None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="请求体必须是合法的 JSON 对象") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+
+    if scope != "local_admin":
+        # 普通本机浏览器/局域网客户端：仅允许修改 preferences，其余字段整请求拒绝（原子）
+        if not set(body.keys()) <= {"preferences"}:
+            return _settings_admin_denied()
+        if "preferences" in body:
+            prefs_payload = body["preferences"]
+            if not isinstance(prefs_payload, dict):
+                return _settings_admin_denied()
+            if not set(prefs_payload.keys()) <= set(Preferences.model_fields.keys()):
+                return _settings_admin_denied()
+            try:
+                prefs = Preferences.model_validate(prefs_payload)
+            except ValidationError as exc:
+                raise HTTPException(status_code=400, detail=_validation_detail(exc)) from None
+            row = await _load_row(db)
+            row.preferences = json.dumps(prefs.model_dump())
+            row.updated_at = utcnow_iso()
+            await db.commit()
+            return _public_out(row)
+        row = await _load_row(db)
+        return _public_out(row)
+
+    try:
+        update = SettingsUpdate.model_validate(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=_validation_detail(exc)) from None
+
     row = await _load_row(db)
     current = _load_llm_json(row)
-    if body.llm is not None:
-        incoming = body.llm.model_dump()
+    if update.llm is not None:
+        incoming = update.llm.model_dump()
         old_base = (str(current.get("base_url") or "")).rstrip("/")
         new_base = (str(incoming.get("base_url") or "")).rstrip("/")
         new_key = incoming.get("api_key") or ""
@@ -128,15 +199,15 @@ async def update_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_d
             incoming["api_key"] = current.get("api_key", "")
         current.update({k: v for k, v in incoming.items() if v is not None})
         current.pop("temperature", None)  # 兼容：清掉移除温度参数前老库存量的键
-    if body.scenes is not None:
-        scenes_new = body.scenes.model_dump()
+    if update.scenes is not None:
+        scenes_new = update.scenes.model_dump()
         scenes_old = current.get("scenes") or {}
         current["scenes"] = {
             name: _blank_inherit(scenes_old.get(name) or {}, scenes_new.get(name) or {})
-            for name in ("generation", "chat", "task")
+            for name in ("generation", "chat", "task", "vision")
         }
-    if body.preferences is not None:
-        row.preferences = json.dumps(body.preferences.model_dump())
+    if update.preferences is not None:
+        row.preferences = json.dumps(update.preferences.model_dump())
     # 落库前统一加密 api_key（主配置 + 场景槽位）：沙箱同用户可读宿主文件，
     # 明文密钥可被沙箱代码直接提取（v0.5.2 体检 P1 金丝雀实证）
     row.llm = json.dumps(encrypt_llm_config(current))

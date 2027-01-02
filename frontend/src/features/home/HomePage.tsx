@@ -1,10 +1,11 @@
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, getRelayConfig, getRelayStatus } from "../../lib/api";
-import { resolveRelayAiMode } from "../../lib/relayAiMode";
+import { api, exportRelayData } from "../../lib/api";
 import { Badge, Button, EmptyState, Spinner } from "../../components/ui";
 import LlmSetupBanner from "../../components/LlmSetupBanner";
 import { TodayStudyHub } from "./TodayStudyHub";
+import { useIsCloud } from "../../platform/CapabilitiesContext";
+import { showToast } from "../../lib/toast";
 
 const STATUS_BADGE: Record<string, { label: string; color: "gray" | "green" | "blue" | "amber" }> = {
   draft: { label: "草稿", color: "gray" },
@@ -14,35 +15,11 @@ const STATUS_BADGE: Record<string, { label: string; color: "gray" | "green" | "b
 
 export default function HomePage() {
   const navigate = useNavigate();
+  const isCloud = useIsCloud();
   const { data: courses, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["courses"],
     queryFn: api.courses.list,
   });
-  const { data: relayConfig } = useQuery({
-    queryKey: ["relay-config"],
-    queryFn: getRelayConfig,
-    staleTime: 30_000,
-    retry: 1,
-  });
-  const { data: relayStatus } = useQuery({
-    queryKey: ["relay-status"],
-    queryFn: getRelayStatus,
-    enabled: Boolean(relayConfig?.is_relay_server || relayConfig?.service === "LearnFlow-Relay-Server"),
-    staleTime: 15_000,
-    retry: 1,
-  });
-  const isRelayServer = Boolean(
-    relayConfig?.is_relay_server ||
-      relayStatus?.is_relay_server ||
-      relayConfig?.service === "LearnFlow-Relay-Server" ||
-      relayStatus?.service === "LearnFlow-Relay-Server"
-  );
-  const resolvedAi = resolveRelayAiMode({
-    config: relayConfig,
-    status: relayStatus,
-    isRelayServer,
-  });
-  const showCloudSetupBanner = isRelayServer && relayConfig !== undefined && !resolvedAi.available;
 
   const handleCourseClick = (c: { id: string; status: string; first_document_id?: string | null }) => {
     if (c.status === "ready" && c.first_document_id) {
@@ -60,41 +37,53 @@ export default function HomePage() {
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">学 · 问 · 练 · 错题重刷，一个闭环</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <Button variant="ghost" className="text-xs" onClick={() => navigate("/import")} title="上传 Markdown 或拍照导入教材内容">
+          <Button variant="ghost" className="text-xs" onClick={() => navigate("/import")} title="上传 Markdown 导入教材内容">
             📥 导入课程
           </Button>
-          <Button variant="secondary" onClick={() => navigate("/solve")} title="拍一道题，AI 直接给出答案与分步解析">
-            📸 拍照解题
-          </Button>
-          <Button onClick={() => navigate("/courses/new")}>＋ 新建课程</Button>
+          {isCloud ? (
+            <>
+              <Button variant="secondary" onClick={() => navigate("/solve")} title="拍一道题，AI 直接给出答案与分步解析">
+                📸 拍照解题
+              </Button>
+              <Button
+                variant="ghost"
+                className="text-xs"
+                onClick={() => exportRelayData("zip").catch((e) => showToast(`❌ ${(e as Error).message}`))}
+                title="导出当前账号的课程、正文、批注、思维导图与助教消息"
+              >
+                📦 导出账号数据
+              </Button>
+              <Button variant="secondary" onClick={() => navigate("/courses/new?mode=manual")}>✍️ 手动建课</Button>
+              <Button onClick={() => navigate("/courses/new")}>＋ AI 建课</Button>
+            </>
+          ) : (
+            <>
+              <Button variant="secondary" onClick={() => navigate("/solve")} title="拍一道题，AI 直接给出答案与分步解析">
+                📸 拍照解题
+              </Button>
+              <Button variant="secondary" onClick={() => navigate("/courses/new?mode=manual")}>手动建课</Button>
+              <Button onClick={() => navigate("/courses/new")}>＋ AI 建课</Button>
+            </>
+          )}
         </div>
       </div>
 
-      {/* 冷启动 LLM 引导：云端模式显示云端状态条；本地模式未配置时也给出清晰直达引导 */}
-      {showCloudSetupBanner ? (
-        <button
-          type="button"
-          onClick={() => navigate("/settings")}
-          className="mb-5 flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-left text-sm text-amber-900 transition hover:bg-amber-100/80 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200 dark:hover:bg-amber-900/40"
-        >
-          <span className="min-w-0 flex-1">
-            {resolvedAi.unavailableReason || "尚未配置云端大模型 API Key，新建课程与 AI 答疑暂不可用。"}
-          </span>
-          <span className="shrink-0 text-xs font-semibold text-amber-800 dark:text-amber-300">
-            去设置配置 →
-          </span>
-        </button>
+      {/* 冷启动 LLM 引导：云端与本地在未配置模型时均给出设置直达入口；手动建课/文本导入不受影响 */}
+      {isCloud ? (
+        <LlmSetupBanner
+          featureName="AI 建课、AI 助教、思维导图、拍照解题与 PDF/图片转写"
+          note="仍可手动建课、导入 Markdown 或文本层 PDF。"
+          className="mb-5"
+        />
       ) : (
-        !isRelayServer && (
-          <LlmSetupBanner
-            featureName="AI 建课、答疑与拍题"
-            note="仍可先导入本地 Markdown 或刷题库。"
-            className="mb-5"
-          />
-        )
+        <LlmSetupBanner
+          featureName="AI 建课、答疑与拍题"
+          note="仍可先导入本地 Markdown 或刷题库。"
+          className="mb-5"
+        />
       )}
 
-      {/* 首页「今天」学习行动中枢 */}
+      {/* 首页「今天」学习行动中枢（云端批次 1 未开放学习统计/复做接口，不请求） */}
       <TodayStudyHub />
 
       {isLoading ? (
@@ -116,11 +105,27 @@ export default function HomePage() {
         <EmptyState
           icon="📚"
           title="还没有课程"
-          hint="输入你想学的内容（如 C++ 基础、高等数学），AI 会生成大纲和逐章文档"
+          hint={
+            isCloud
+              ? "用主题 AI 生成大纲与章节，或手动建课、导入 Markdown / PDF / 拍照讲义；保存后即可阅读、搜索、批注与导出。"
+              : "输入你想学的内容（如 C++ 基础、高等数学），AI 会生成大纲和逐章文档"
+          }
           action={
-            <Button className="mt-3" onClick={() => navigate("/courses/new")}>
-              创建第一门课程
-            </Button>
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              <Button onClick={() => navigate("/courses/new")}>
+                {isCloud ? "＋ AI 建课" : "创建第一门课程"}
+              </Button>
+              {isCloud && (
+                <>
+                  <Button variant="secondary" onClick={() => navigate("/courses/new?mode=manual")}>
+                    ✍️ 手动建课
+                  </Button>
+                  <Button variant="secondary" onClick={() => navigate("/import")}>
+                    📥 导入讲义
+                  </Button>
+                </>
+              )}
+            </div>
           }
         />
       ) : (

@@ -103,7 +103,7 @@ def test_admin_auth_csrf_and_password():
 
 def test_users_isolation_and_privacy():
     from server.main import app
-    from server.tenancy import record_current_ai_usage, reset_current_auth, set_current_auth
+    from unittest.mock import patch
     from server._test_support import IsolatedEnv
 
     env = IsolatedEnv().start()
@@ -121,32 +121,22 @@ def test_users_isolation_and_privacy():
         ha, hb = {"x-server-token": key_a}, {"x-server-token": key_b}
         c = TestClient(app)
 
-        # A 的私有 LLM 配置与用量对 B 及管理端不可见
-        assert c.post("/api/relay/ai-mode", headers=ha, json={
-            "ai_mode": "cloud",
-            "server_llm_base_url": "https://api.a.example/v1",
-            "server_llm_api_key": "sk-aaa-secret",
-            "server_llm_model": "model-a",
-        }).status_code == 200
-        assert c.get("/api/relay/ai-mode", headers=hb).json()["server_llm_configured"] is False
-
-        tok = set_current_auth({"user_id": u1["id"], "user_name": "用户A", "ip": "test"})
-        try:
-            record_current_ai_usage("scene", "model-a", 100, 50)
-        finally:
-            reset_current_auth(tok)
-        assert c.get("/api/relay/ai-usage?days=7", headers=ha).json()["today"]["calls"] == 1
-        assert c.get("/api/relay/ai-usage?days=7", headers=hb).json()["today"]["calls"] == 0
+        # 模型密钥只进入新租户库，其他账号和管理员看不到。
+        with patch.dict("os.environ", SERVER_SECRET_KEYS="admin-test"):
+            llm = {"base_url": "https://api.a.example/v1", "model": "model-a", "api_key": "sk-aaa-secret"}
+            assert c.put("/api/settings", headers=ha, json={"llm": llm}).status_code == 200
+            assert c.get("/api/settings", headers=hb).json()["llm"]["api_key"] == ""
+        assert c.get("/api/relay/ai-usage", headers=ha).status_code == 503
 
         admin_users_dump = json.dumps(ac.get("/api/admin/users").json(), ensure_ascii=False)
         for forbidden in ("sk-aaa-secret", "model-a", "api.a.example", "ai_usage", "server_llm"):
             assert forbidden not in admin_users_dump
 
-        # 数据隔离
-        assert c.post("/api/relay/sync/push", headers=ha, json={"courses": [{"id": "shared", "title": "A"}]}).status_code == 200
-        assert c.post("/api/relay/sync/push", headers=hb, json={"courses": [{"id": "shared", "title": "B"}]}).status_code == 200
-        assert c.get("/api/courses", headers=ha).json()[0]["title"] == "A"
-        assert c.get("/api/courses", headers=hb).json()[0]["title"] == "B"
+        # 用当前已开放的租户设置验证数据隔离，旧同步不能作为造数入口。
+        for headers, value in ((ha, "a"), (hb, "b")):
+            assert c.put("/api/settings", headers=headers, json={"preferences": {"adhd_mode": value}}).status_code == 200
+        for headers, value in ((ha, "a"), (hb, "b")):
+            assert c.get("/api/settings", headers=headers).json()["preferences"]["adhd_mode"] == value
 
         # 禁用 / 启用 / 轮换
         assert ac.patch(f"/api/admin/users/{u1['id']}", headers={"x-csrf-token": csrf}, json={"enabled": False}).status_code == 200
@@ -181,14 +171,12 @@ def test_homepage_filing_and_routes():
         r0 = ac.get("/")
         assert r0.status_code == 200 and "LearnFlow" in r0.text and '<footer class="filing">' not in r0.text
 
+        # 备案编辑表单与接口已下线（首页配置迁移到 learnflow-web 启动环境变量）
         assert ac.put("/api/admin/site-settings", headers={"x-csrf-token": csrf}, json={
-            "icp_number": "京ICP备1号", "icp_url": "javascript:alert(1)",
-        }).status_code == 400
-        assert ac.put("/api/admin/site-settings", headers={"x-csrf-token": csrf}, json={
-            "icp_number": "<script>x</script>", "icp_url": "https://beian.miit.gov.cn/",
-        }).status_code == 200
-        r1 = ac.get("/")
-        assert "<script>x</script>" not in r1.text and "&lt;script&gt;x&lt;/script&gt;" in r1.text
+            "icp_number": "京ICP备1号",
+        }).status_code != 200
+        admin_js = ac.get("/admin/assets/app.js")
+        assert admin_js.status_code == 200 and "site-settings" not in admin_js.text
 
         assert ac.get("/admin").status_code == 200
         assert ac.get("/app/", headers={"accept": "text/html"}).status_code == 401
@@ -200,7 +188,7 @@ def test_homepage_filing_and_routes():
         assert cv.post("/auth/verify", headers={"x-server-token": "bad"}).status_code == 401
         assert cv.post("/auth/verify", headers={"x-server-token": key}).status_code == 200
         assert "APP_SHELL" in cv.get("/app/", headers={"accept": "text/html"}).text
-        assert cv.post("/auth/logout").status_code == 200
+        assert cv.post("/auth/logout", headers={"Origin": "http://testserver"}).status_code == 200
     finally:
         env.stop()
     print("✅ test_homepage_filing_and_routes passed")
@@ -225,21 +213,10 @@ def test_tunnel_workers_scoped_per_user():
         wa = await tunnel_manager.register(ws_a, {"client_name": "A"}, user_id="user-a")
         wb = await tunnel_manager.register(ws_b, {"client_name": "B"}, user_id="user-b")
         try:
-            chunks = []
-
-            async def dispatch():
-                async for ch in tunnel_manager.dispatch_request("POST", "/api/tutor/chat", body={"m": "hi"}, timeout=5.0, user_id="user-a"):
-                    chunks.append(ch)
-
-            t = asyncio.create_task(dispatch())
-            await asyncio.sleep(0.02)
-            assert ws_a.sent and not ws_b.sent
-            rid = json.loads(ws_a.sent[-1])["request_id"]
-            await tunnel_manager.handle_message(wa, json.dumps({"type": "chunk", "request_id": rid, "data": "A-ok"}))
-            await tunnel_manager.handle_message(wa, json.dumps({"type": "end", "request_id": rid, "status_code": 200}))
-            await t
-            assert b"".join(chunks) == b"A-ok"
-
+            assert not hasattr(tunnel_manager, "dispatch_request")
+            assert not hasattr(tunnel_manager, "dispatch_full")
+            assert tunnel_manager.has_worker_for_user("user-a")
+            assert tunnel_manager.has_worker_for_user("user-b")
             assert await tunnel_manager.disconnect_user("user-a") == 1
             assert ws_a.closed and not ws_b.closed
         finally:
@@ -251,11 +228,10 @@ def test_tunnel_workers_scoped_per_user():
 
 
 def test_admin_sessions_audit_delete_and_storage():
-    import io
-    import zipfile
     from server.admin_auth import totp_code
     from server.main import app
-    from server.tenancy import get_llm_config_for_user, get_tenant_db_path, resolve_scene_llm_config
+    from server.tenant_db import tenant_engine_pool
+    from unittest.mock import patch
     from server._test_support import IsolatedEnv
 
     env = IsolatedEnv().start()
@@ -294,9 +270,8 @@ def test_admin_sessions_audit_delete_and_storage():
 
         # 公开首页入口开关 + Favicon
         assert 'class="app-entry"' not in ac.get("/").text
-        assert ac.put("/api/admin/site-settings", headers={"x-csrf-token": csrf}, json={"show_app_entry": True}).status_code == 200
         home_html = ac.get("/").text
-        assert 'href="/app/"' in home_html and "/admin" not in home_html
+        assert "/admin" not in home_html and 'href="/app/"' not in home_html
         assert ac.get("/favicon.svg").status_code == 200
         assert ac.get("/favicon.ico").status_code == 200
 
@@ -309,29 +284,14 @@ def test_admin_sessions_audit_delete_and_storage():
         me = c.get("/api/relay/me", headers=h).json()
         assert me["ok"] is True and me["user"]["name"] == "导出测试用户"
 
-        assert c.post("/api/relay/sync/push", headers=h, json={
-            "courses": [{"id": "c1", "title": "线性代数"}],
-            "documents": [{"id": "d1", "course_id": "c1", "title": "第一章 矩阵", "chapter_index": 1, "content_md": "# 矩阵\nhello"}],
-        }).status_code == 200
+        assert c.put("/api/settings", headers=h, json={"preferences": {"adhd_mode": "a"}}).status_code == 200
 
-        # 场景模型覆盖（vision / light）
-        assert c.post("/api/relay/server-llm", headers=h, json={
-            "server_llm_base_url": "https://api.main.example/v1",
-            "server_llm_api_key": "sk-main-secret",
-            "server_llm_model": "deepseek-chat",
-            "scenes": {
-                "vision": {"model": "qwen-vl-plus", "base_url": "https://api.vision.example/v1"},
-                "light": {"model": "glm-4-flash"},
-            },
-        }).status_code == 200
-        user_llm = get_llm_config_for_user(user_id)
-        vis_cfg = resolve_scene_llm_config(user_llm, "vision")
-        assert vis_cfg["base_url"] == "https://api.vision.example/v1"
-        assert vis_cfg["api_key"] == "sk-main-secret"
-        assert vis_cfg["model"] == "qwen-vl-plus"
-        light_cfg = resolve_scene_llm_config(user_llm, "light")
-        assert light_cfg["base_url"] == "https://api.main.example/v1"
-        assert light_cfg["model"] == "glm-4-flash"
+        # 已关闭的旧接口不得保存密钥或创建旧库。
+        assert c.post("/api/relay/server-llm", headers=h, json={}).status_code == 503
+        with patch.dict("os.environ", SERVER_SECRET_KEYS="admin-test"):
+            assert c.put("/api/settings", headers=h, json={
+                "llm": {"model": "deepseek-chat", "api_key": "sk-main-secret"},
+            }).status_code == 200
 
         # 管理员列表含 storage_bytes 但绝不含任何私有 LLM 信息
         listed = ac.get("/api/admin/users").json()["users"]
@@ -341,18 +301,25 @@ def test_admin_sessions_audit_delete_and_storage():
         for forbidden in ("sk-main-secret", "deepseek-chat", "qwen-vl-plus", "api.vision.example", "server_llm", "ai_usage"):
             assert forbidden not in row_dump
 
-        # 导出 ZIP
+        # 新库账号导出：ZIP 含 backup.json，JSON/ZIP 均不含模型密钥
+        import io as _io
+        import zipfile as _zipfile
+
         exp = c.get("/api/relay/export?format=zip", headers=h)
-        assert exp.status_code == 200 and exp.headers["content-type"].startswith("application/zip")
-        with zipfile.ZipFile(io.BytesIO(exp.content), "r") as zf:
-            names = zf.namelist()
-            assert "backup.json" in names
-            assert any(n.endswith(".md") and "矩阵" in n for n in names)
+        assert exp.status_code == 200, exp.text
+        with _zipfile.ZipFile(_io.BytesIO(exp.content)) as zf:
+            assert "backup.json" in zf.namelist()
+            backup_blob = zf.read("backup.json").decode("utf-8")
+            assert "sk-main-secret" not in backup_blob
+        exp_json = c.get("/api/relay/export?format=json", headers=h)
+        assert exp_json.status_code == 200, exp_json.text
+        assert "sk-main-secret" not in exp_json.text
+        assert not list(env.tmp_dir.rglob("relay.db"))
 
         # 未禁用不允许删除；禁用后删除并清理租户目录
         assert ac.delete(f"/api/admin/users/{user_id}", headers={"x-csrf-token": csrf}).status_code == 400
         assert ac.patch(f"/api/admin/users/{user_id}", headers={"x-csrf-token": csrf}, json={"enabled": False}).status_code == 200
-        tenant_dir = get_tenant_db_path(user_id).parent
+        tenant_dir = tenant_engine_pool.tenant_dir(user_id)
         assert tenant_dir.exists()
         assert ac.delete(f"/api/admin/users/{user_id}", headers={"x-csrf-token": csrf}).status_code == 200
         assert not tenant_dir.exists()

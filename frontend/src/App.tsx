@@ -70,7 +70,7 @@ function NotFoundRoute() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <AuthGate />
+      <AuthGate>
       <Routes>
         <Route element={<Layout />}>
           <Route
@@ -198,6 +198,7 @@ export default function App() {
           <Route path="*" element={<NotFoundRoute />} />
         </Route>
       </Routes>
+      </AuthGate>
     </ErrorBoundary>
   );
 }

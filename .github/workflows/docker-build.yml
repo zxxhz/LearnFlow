@@ -1,21 +1,119 @@
-name: Build and Publish Relay Server Docker Image
+name: Build and Publish LearnFlow Server/Web Images
 
 on:
   push:
     tags:
-      - 'v*'
+      - 'server-v*'
+      - 'web-v*'
   workflow_dispatch:
+    inputs:
+      components:
+        description: '要联合构建的组件'
+        type: choice
+        options:
+          - both
+          - server
+          - web
+        default: both
+      notes:
+        description: '发布说明（留空使用自动生成的说明）'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  packages: write
 
 env:
   REGISTRY: ghcr.io
+  SERVER_IMAGE: ghcr.io/${{ github.repository_owner }}/learnflow-server
+  WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/learnflow-web
 
 jobs:
-  build-and-push:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      build_server: ${{ steps.detect.outputs.build_server }}
+      build_web: ${{ steps.detect.outputs.build_web }}
+      server_version: ${{ steps.detect.outputs.server_version }}
+      web_version: ${{ steps.detect.outputs.web_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检出 main 分支现有清单（用于在推送 GHCR 前预检版本）
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main-manifests
+          sparse-checkout: |
+            server-updates
+            web-updates
+            updates
+
+      - name: 解析触发 tag / 联合触发组件并校验版本源
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMPONENTS_INPUT: ${{ inputs.components }}
+        run: |
+          set -euo pipefail
+          build_server=false
+          build_web=false
+          server_version=""
+          web_version=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            comp="${COMPONENTS_INPUT:-both}"
+            case "$comp" in
+              both) build_server=true; build_web=true ;;
+              server) build_server=true ;;
+              web) build_web=true ;;
+              *) echo "未知组件输入：$comp"; exit 1 ;;
+            esac
+          elif [[ "$REF_NAME" == server-v* ]]; then
+            build_server=true
+            server_version="${REF_NAME#server-v}"
+          elif [[ "$REF_NAME" == web-v* ]]; then
+            build_web=true
+            web_version="${REF_NAME#web-v}"
+          else
+            echo "仅支持 server-v* / web-v* 独立 tag 或 workflow_dispatch 联合触发：$REF_NAME"
+            exit 1
+          fi
+
+          if [ "$build_server" = "true" ]; then
+            if [ -z "$server_version" ]; then
+              server_version="$(tr -d '\r\n' < server/VERSION)"
+            fi
+            python scripts/release_manifest.py check-version --component server --version "$server_version" --expected-config-version
+            python scripts/release_manifest.py validate server-updates/version.json --allow-unpublished
+            python scripts/release_manifest.py precheck --component server --version "$server_version" --current-manifest main-manifests/server-updates/version.json
+          fi
+          if [ "$build_web" = "true" ]; then
+            if [ -z "$web_version" ]; then
+              web_version="$(tr -d '\r\n' < web/VERSION)"
+            fi
+            python scripts/release_manifest.py check-version --component web --version "$web_version"
+            python scripts/release_manifest.py validate web-updates/version.json --allow-unpublished
+            python scripts/release_manifest.py precheck --component web --version "$web_version" --current-manifest main-manifests/web-updates/version.json
+          fi
+
+          echo "build_server=$build_server" >> "$GITHUB_OUTPUT"
+          echo "build_web=$build_web" >> "$GITHUB_OUTPUT"
+          echo "server_version=$server_version" >> "$GITHUB_OUTPUT"
+          echo "web_version=$web_version" >> "$GITHUB_OUTPUT"
+
+  build-server:
+    needs: prepare
+    if: needs.prepare.outputs.build_server == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -33,27 +131,197 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 生成镜像标签元数据
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}-server
-          flavor: |
-            latest=${{ github.event_name == 'push' }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.event_name == 'push' }}
-            type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
-
-      - name: 构建并推送一体化 Docker 镜像
+      - name: 构建并推送 Server 独立镜像
+        id: build
         uses: docker/build-push-action@v5
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: |
+            ${{ env.SERVER_IMAGE }}:${{ needs.prepare.outputs.server_version }}
+            ${{ env.SERVER_IMAGE }}:server-v${{ needs.prepare.outputs.server_version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.server_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=learnflow-server
+          cache-to: type=gha,mode=max,scope=learnflow-server
+
+  build-web:
+    needs: prepare
+    if: needs.prepare.outputs.build_web == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 QEMU 多架构模拟
+        uses: docker/setup-qemu-action@v3
+
+      - name: 设置 Docker Buildx 构建器
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GitHub Packages 容器镜像仓库 (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送 Web 独立镜像
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./frontend/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.WEB_IMAGE }}:${{ needs.prepare.outputs.web_version }}
+            ${{ env.WEB_IMAGE }}:web-v${{ needs.prepare.outputs.web_version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.web_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=learnflow-web
+          cache-to: type=gha,mode=max,scope=learnflow-web
+
+  publish-manifests:
+    needs: [prepare, build-server, build-web]
+    if: |
+      needs.prepare.result == 'success' &&
+      (needs.build-server.result == 'success' || needs.build-server.result == 'skipped') &&
+      (needs.build-web.result == 'success' || needs.build-web.result == 'skipped') &&
+      (needs.build-server.result == 'success' || needs.build-web.result == 'success')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: learnflow-component-manifests
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - name: 检出主分支以更新组件清单
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: 检出镜像实际构建的提交，使用该提交的版本与兼容声明
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: built-source
+          persist-credentials: false
+
+      - name: 写入固定镜像 digest 的组件清单（Server/Web/联动计划）
+        env:
+          BUILD_SERVER: ${{ needs.prepare.outputs.build_server }}
+          BUILD_WEB: ${{ needs.prepare.outputs.build_web }}
+          SERVER_VERSION: ${{ needs.prepare.outputs.server_version }}
+          WEB_VERSION: ${{ needs.prepare.outputs.web_version }}
+          SERVER_DIGEST: ${{ needs.build-server.outputs.digest }}
+          WEB_DIGEST: ${{ needs.build-web.outputs.digest }}
+          NOTES_INPUT: ${{ inputs.notes }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if [ -n "${NOTES_INPUT:-}" ]; then
+            printf '%s\n' "$NOTES_INPUT" > "$NOTES_FILE"
+          else
+            {
+              printf 'LearnFlow 独立组件发布\n\n'
+              if [ "$BUILD_SERVER" = "true" ]; then printf -- '- Server: server-v%s\n' "$SERVER_VERSION"; fi
+              if [ "$BUILD_WEB" = "true" ]; then printf -- '- Web: web-v%s\n' "$WEB_VERSION"; fi
+              printf '\n镜像均以固定 digest 写入清单；部署侧按清单兼容性与顺序执行更新。\n'
+            } > "$NOTES_FILE"
+          fi
+          ARGS=()
+          if [ "$BUILD_SERVER" = "true" ]; then
+            test -n "${SERVER_DIGEST:-}"
+            ARGS+=(--server-digest "$SERVER_DIGEST")
+          fi
+          if [ "$BUILD_WEB" = "true" ]; then
+            test -n "${WEB_DIGEST:-}"
+            ARGS+=(--web-digest "$WEB_DIGEST")
+          fi
+          if [ "$BUILD_SERVER" = "true" ] && [ "$BUILD_WEB" = "true" ]; then
+            ARGS+=(--order server,web)
+          fi
+          cd built-source
+          python scripts/release_manifest.py publish "${ARGS[@]}" \
+            --existing-root .. \
+            --notes-file "$NOTES_FILE" \
+            --commit "$SOURCE_COMMIT" \
+            --workflow-run "$RUN_URL"
+          FILES=(updates/version.json)
+          if [ "$BUILD_SERVER" = "true" ]; then FILES+=(server-updates/version.json); fi
+          if [ "$BUILD_WEB" = "true" ]; then FILES+=(web-updates/version.json); fi
+          python scripts/release_manifest.py validate "${FILES[@]}"
+          python ../scripts/release_manifest.py guard --current .. "${FILES[@]}"
+          for file in "${FILES[@]}"; do cp "$file" "../$file"; done
+
+      - name: 提交并推送组件清单到 main（不依赖桌面 Release 翻页）
+        env:
+          BUILD_SERVER: ${{ needs.prepare.outputs.build_server }}
+          BUILD_WEB: ${{ needs.prepare.outputs.build_web }}
+          SERVER_VERSION: ${{ needs.prepare.outputs.server_version }}
+          WEB_VERSION: ${{ needs.prepare.outputs.web_version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add server-updates/version.json web-updates/version.json updates/version.json
+          if git diff --cached --quiet; then
+            echo "组件清单无变化"
+          else
+            LABEL=""
+            if [ "$BUILD_SERVER" = "true" ]; then LABEL="server-v${SERVER_VERSION}"; fi
+            if [ "$BUILD_WEB" = "true" ]; then LABEL="${LABEL:+$LABEL+}web-v${WEB_VERSION}"; fi
+            git commit -m "chore(release): ${LABEL}"
+            git push origin HEAD:main
+          fi
+
+      - name: 创建/更新独立组件 Release 与清单资产
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SERVER: ${{ needs.prepare.outputs.build_server }}
+          BUILD_WEB: ${{ needs.prepare.outputs.build_web }}
+          SERVER_VERSION: ${{ needs.prepare.outputs.server_version }}
+          WEB_VERSION: ${{ needs.prepare.outputs.web_version }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if [ "$BUILD_SERVER" = "true" ]; then
+            TAG="server-v${SERVER_VERSION}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" server-updates/version.json --clobber
+            else
+              gh release create "$TAG" --latest=false server-updates/version.json \
+                --title "LearnFlow Server ${SERVER_VERSION}" \
+                --notes-file "$NOTES_FILE" \
+                --target "$SOURCE_COMMIT"
+            fi
+          fi
+          if [ "$BUILD_WEB" = "true" ]; then
+            TAG="web-v${WEB_VERSION}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" web-updates/version.json --clobber
+            else
+              gh release create "$TAG" --latest=false web-updates/version.json \
+                --title "LearnFlow Web ${WEB_VERSION}" \
+                --notes-file "$NOTES_FILE" \
+                --target "$SOURCE_COMMIT"
+            fi
+          fi

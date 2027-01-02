@@ -20,6 +20,8 @@ class ScenesConfig(BaseModel):
     chat: SceneLLMConfig = SceneLLMConfig()
     # 后台静默任务（画像演进等）：留空自动回落主配置，避免后台长跑烧高价对话模型
     task: SceneLLMConfig = SceneLLMConfig()
+    # 视觉任务（拍照解题/扫描 PDF/图片转写）：留空回落生成或对话场景，再回落主配置
+    vision: SceneLLMConfig = SceneLLMConfig()
 
 
 class LLMConfig(BaseModel):

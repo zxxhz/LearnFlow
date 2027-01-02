@@ -1686,6 +1686,8 @@ async def _replace_bank_locked(
         await _record_tombstones(db, "bank_question", removed_ids)
         for i in range(0, len(removed_ids), 500):
             chunk = removed_ids[i : i + 500]
+            attempt_ids = await db.scalars(select(BankAttempt.id).where(BankAttempt.question_id.in_(chunk)))
+            await _record_tombstones(db, "bank_attempt", list(attempt_ids))
             await db.execute(delete(BankAttempt).where(BankAttempt.question_id.in_(chunk)))
             await db.execute(delete(BankQuestion).where(BankQuestion.id.in_(chunk)))
 
@@ -2354,6 +2356,8 @@ async def delete_bank(db: AsyncSession, bank: QuestionBank) -> None:
             )
         ).all()
         await _record_tombstones(db, "bank_question", [str(x) for x in qids])
+        attempt_ids = await db.scalars(select(BankAttempt.id).where(BankAttempt.bank_id == bank.id))
+        await _record_tombstones(db, "bank_attempt", list(attempt_ids))
         await _record_tombstones(db, "bank", [bank.id])
         # 不从 _bank_locks pop（v0.5.2 体检 P3）：已排队的协程持旧锁对象时，
         # pop 会让新请求建新锁立刻获得 → 同一 bank 两段并行临界区

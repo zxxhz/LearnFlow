@@ -3,9 +3,9 @@
 // 原地内联编辑、标准键盘流（Tab/Enter/F2/Space/方向键/Ctrl+Z/Ctrl+F）、拖拽换父与排序、
 // 同步大纲侧栏、交互式小地图、右键快捷菜单、SVG/PNG/MD/JSON 导出与伴学 Agent
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, downloadFile, saveBlobAs } from "../../lib/api";
+import { ApiError, api, downloadFile, saveBlobAs } from "../../lib/api";
 import type {
   MindMapCrossLink,
   MindMapDetail,
@@ -149,6 +149,7 @@ function isEditableElement(el: EventTarget | null): boolean {
 export default function MindMapCanvasPage() {
   const { mapId } = useParams<{ mapId: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const consumedUrlNodeRef = useRef<string | null>(null);
 
@@ -237,6 +238,14 @@ export default function MindMapCanvasPage() {
   const saveStatusRef = useRef<MindmapSaveStatus>("saved");
   const mapDetailRef = useRef<MindMapDetail | null>(null);
   const loadedMapIdRef = useRef<string | null>(null);
+  const [conflict, setConflict] = useState<{
+    localTree: MindMapNode;
+    localSettings: Record<string, any>;
+    currentVersion?: number;
+    updatedAt?: string;
+    message: string;
+  } | null>(null);
+  const [conflictBusy, setConflictBusy] = useState(false);
 
   // 导出状态
   const [exportingFormat, setExportingFormat] = useState<string | null>(null);
@@ -257,6 +266,127 @@ export default function MindMapCanvasPage() {
     [rawMapDetail, mapId]
   );
   mapDetailRef.current = mapDetail;
+
+  const applyMapMeta = useCallback(
+    (patch: Partial<MindMapDetail>) => {
+      if (mapDetailRef.current) {
+        mapDetailRef.current = { ...mapDetailRef.current, ...patch };
+      }
+      if (mapId) {
+        queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
+          old ? { ...old, ...patch } : old
+        );
+      }
+    },
+    [mapId, queryClient]
+  );
+
+  const enterConflict = useCallback(
+    (
+      error: unknown,
+      localTree: MindMapNode | null,
+      localSettings: Record<string, any> | undefined
+    ): boolean => {
+      if (!(error instanceof ApiError) || error.status !== 409) return false;
+      const data = (error.data || {}) as {
+        current_version?: number;
+        updated_at?: string;
+        detail?: string;
+      };
+      const fallbackTree = mapDetailRef.current?.root;
+      const tree = localTree ?? fallbackTree;
+      if (!tree) return false;
+      const settings = localSettings ?? mapDetailRef.current?.settings ?? {};
+      if (mapId) {
+        rememberMindmapLocalSnapshot(mapId, {
+          root: tree,
+          settings,
+          pending: true,
+          baseVersion: mapDetailRef.current?.version,
+        });
+      }
+      saveStatusRef.current = "unsaved";
+      setSaveStatus("unsaved");
+      setConflict({
+        localTree: tree,
+        localSettings: settings,
+        currentVersion: data.current_version,
+        updatedAt: data.updated_at,
+        message:
+          data.detail ||
+          error.message ||
+          "思维导图已被其他操作修改（版本冲突），请重新加载或另存。",
+      });
+      showToast("导图已被其他操作修改，已保留本地草稿");
+      return true;
+    },
+    [mapId]
+  );
+
+  const handleSaveAsCopy = useCallback(async () => {
+    if (!conflict || conflictBusy) return;
+    setConflictBusy(true);
+    try {
+      const baseTitle = mapDetailRef.current?.title || "思维导图";
+      const created = await api.mindmaps.create({
+        title: `${baseTitle}（另存）`,
+        topic: mapDetailRef.current?.topic || "",
+        root: conflict.localTree,
+        settings: conflict.localSettings,
+      });
+      autosaverRef.current?.reset();
+      if (mapId) {
+        rememberMindmapLocalSnapshot(mapId, {
+          root: conflict.localTree,
+          settings: conflict.localSettings,
+          pending: false,
+        });
+        markMindmapSnapshotSynced(mapId, conflict.localTree);
+      }
+      queryClient.invalidateQueries({ queryKey: ["mindmaps"] });
+      setConflict(null);
+      showToast("已另存为新导图");
+      navigate(`/mindmap/${created.id}`);
+    } catch (e) {
+      showToast(`另存失败：${(e as Error).message}`);
+    } finally {
+      setConflictBusy(false);
+    }
+  }, [conflict, conflictBusy, mapId, navigate, queryClient]);
+
+  const handleReloadCloud = useCallback(async () => {
+    if (!mapId || conflictBusy) return;
+    setConflictBusy(true);
+    try {
+      const fresh = await api.mindmaps.get(mapId);
+      const detail = resolveMindmapDetail(fresh);
+      if (!detail) throw new Error("云端导图不存在");
+      autosaverRef.current?.reset();
+      rememberMindmapLocalSnapshot(mapId, {
+        root: detail.root,
+        settings: detail.settings,
+        pending: false,
+      });
+      markMindmapSnapshotSynced(mapId, detail.root);
+      queryClient.setQueryData(["mindmap", mapId], fresh);
+      mapDetailRef.current = detail;
+      treeDataRef.current = detail.root;
+      setTreeData(detail.root);
+      const links = Array.isArray(detail.settings?.cross_links)
+        ? detail.settings.cross_links
+        : [];
+      crossLinksRef.current = links;
+      setCrossLinks(links);
+      saveStatusRef.current = "saved";
+      setSaveStatus("saved");
+      setConflict(null);
+      showToast("已重新加载云端最新版本");
+    } catch (e) {
+      showToast(`加载云端版本失败：${(e as Error).message}`);
+    } finally {
+      setConflictBusy(false);
+    }
+  }, [conflictBusy, mapId, queryClient]);
 
   // 横向语义连线
   const [crossLinks, setCrossLinks] = useState<MindMapCrossLink[]>([]);
@@ -344,19 +474,30 @@ export default function MindMapCanvasPage() {
         mapDetailRef.current = { ...mapDetailRef.current, settings: newSettings };
       }
       try {
-        await api.mindmaps.update(mapId, { settings: newSettings });
-        rememberMindmapLocalSnapshot(mapId, { settings: newSettings });
-        queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
-          old ? { ...old, settings: newSettings } : old
-        );
+        const baseVersion = mapDetailRef.current?.version;
+        const updated = await api.mindmaps.update(mapId, {
+          settings: newSettings,
+          ...(baseVersion !== undefined ? { base_version: baseVersion } : {}),
+        });
+        rememberMindmapLocalSnapshot(mapId, {
+          settings: updated.settings ?? newSettings,
+        });
+        applyMapMeta({
+          settings: updated.settings ?? newSettings,
+          version: updated.version,
+          updated_at: updated.updated_at,
+        });
       } catch (e) {
+        if (enterConflict(e, treeDataRef.current, newSettings)) {
+          return;
+        }
         console.error("Failed to save cross links:", e);
         crossLinksRef.current = prevLinks;
         setCrossLinks(prevLinks);
         showToast("❌ 横向连线保存失败，请稍后重试");
       }
     },
-    [mapId, queryClient]
+    [applyMapMeta, enterConflict, mapId, queryClient]
   );
 
   const handleLayoutChange = useCallback(
@@ -370,16 +511,27 @@ export default function MindMapCanvasPage() {
         layout: nextMode,
       };
       try {
-        await api.mindmaps.update(mapId, { settings: newSettings });
-        rememberMindmapLocalSnapshot(mapId, { settings: newSettings });
-        queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
-          old ? { ...old, settings: newSettings } : old
-        );
+        const baseVersion = mapDetailRef.current?.version;
+        const updated = await api.mindmaps.update(mapId, {
+          settings: newSettings,
+          ...(baseVersion !== undefined ? { base_version: baseVersion } : {}),
+        });
+        rememberMindmapLocalSnapshot(mapId, {
+          settings: updated.settings ?? newSettings,
+        });
+        applyMapMeta({
+          settings: updated.settings ?? newSettings,
+          version: updated.version,
+          updated_at: updated.updated_at,
+        });
       } catch (e) {
+        if (enterConflict(e, treeDataRef.current, newSettings)) {
+          return;
+        }
         console.warn("布局偏好保存失败:", e);
       }
     },
-    [mapId, queryClient]
+    [applyMapMeta, enterConflict, mapId, queryClient]
   );
 
   // 本地树快照镜像
@@ -405,20 +557,36 @@ export default function MindMapCanvasPage() {
           ...(mapDetailRef.current?.settings || {}),
           cross_links: crossLinksRef.current,
         };
-        await api.mindmaps.update(mapId, { root: tree, settings: atomicSettings });
-        if (saver?.isLatestVersion(version)) {
-          markMindmapSnapshotSynced(mapId, tree);
-          rememberMindmapLocalSnapshot(mapId, {
+        try {
+          const baseVersion = mapDetailRef.current?.version;
+          const updated = await api.mindmaps.update(mapId, {
             root: tree,
             settings: atomicSettings,
-            pending: false,
+            ...(baseVersion !== undefined ? { base_version: baseVersion } : {}),
           });
-          queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
-            old ? { ...old, root: tree, settings: atomicSettings } : old
-          );
+          applyMapMeta({
+            root: tree,
+            settings: updated.settings ?? atomicSettings,
+            version: updated.version,
+            updated_at: updated.updated_at,
+          });
+          if (saver?.isLatestVersion(version)) {
+            markMindmapSnapshotSynced(mapId, tree);
+            rememberMindmapLocalSnapshot(mapId, {
+              root: tree,
+              settings: atomicSettings,
+              pending: false,
+            });
+          }
+          queryClient.invalidateQueries({ queryKey: ["mindmaps"] });
+        } catch (error) {
+          if (enterConflict(error, tree, atomicSettings)) {
+            throw error;
+          }
+          throw error;
         }
-        queryClient.invalidateQueries({ queryKey: ["mindmaps"] });
       },
+      shouldRetry: (error) => !(error instanceof ApiError && error.status === 409),
       onStatus: (status) => {
         if (autosaverRef.current !== saver) return;
         saveStatusRef.current = status;
@@ -428,13 +596,31 @@ export default function MindMapCanvasPage() {
     autosaverRef.current = saver;
     const recovered = getMindmapLocalSnapshot(mapId);
     if (recovered?.pending && recovered.root) {
-      saver.markDirty(recovered.root);
+      const cloudVersion = mapDetailRef.current?.version;
+      if (
+        typeof recovered.baseVersion === "number" &&
+        typeof cloudVersion === "number" &&
+        recovered.baseVersion !== cloudVersion
+      ) {
+        saveStatusRef.current = "unsaved";
+        setSaveStatus("unsaved");
+        setConflict({
+          localTree: recovered.root,
+          localSettings: recovered.settings ?? mapDetailRef.current?.settings ?? {},
+          currentVersion: cloudVersion,
+          updatedAt: mapDetailRef.current?.updated_at,
+          message:
+            "思维导图已被其他操作修改（版本冲突）。你的本地草稿已保留，请选择另存为新导图或重新加载云端版本。",
+        });
+      } else {
+        saver.markDirty(recovered.root);
+      }
     }
     return () => {
       saver?.dispose();
       if (autosaverRef.current === saver) autosaverRef.current = null;
     };
-  }, [mapId, queryClient]);
+  }, [applyMapMeta, enterConflict, mapId, queryClient]);
 
   const flushPendingSave = useCallback((): Promise<void> => {
     return autosaverRef.current ? autosaverRef.current.flush() : Promise.resolve();
@@ -449,6 +635,7 @@ export default function MindMapCanvasPage() {
           root: newTree,
           settings: mapDetailRef.current?.settings,
           pending: true,
+          baseVersion: mapDetailRef.current?.version,
         });
         queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
           old ? { ...old, root: newTree } : old
@@ -508,6 +695,7 @@ export default function MindMapCanvasPage() {
           root: newTree,
           settings: nextSettings,
           pending: true,
+          baseVersion: mapDetailRef.current?.version,
         });
         queryClient.setQueryData<MindMapDetail>(["mindmap", mapId], (old) =>
           old ? { ...old, root: newTree, settings: nextSettings } : old
@@ -576,12 +764,15 @@ export default function MindMapCanvasPage() {
 
   // 基础节点修改
   const updateTreeNode = useCallback(
-    (nodeId: string, updates: Partial<MindMapNode>) => {
+    (nodeId: string, updates: Partial<MindMapNode>, version?: number) => {
+      if (typeof version === "number" && Number.isFinite(version)) {
+        applyMapMeta({ version });
+      }
       commitTreeChange((prev) => updateNodeInTree(prev, nodeId, updates), {
         recordHistory: true,
       });
     },
-    [commitTreeChange]
+    [applyMapMeta, commitTreeChange]
   );
 
   const handleToggleCollapse = useCallback(
@@ -2481,7 +2672,7 @@ export default function MindMapCanvasPage() {
           closing={isClosingAgent}
           pendingPrompt={pendingAgentPrompt}
           onPendingPromptConsumed={() => setPendingAgentPrompt(null)}
-          onTreeUpdate={(newTree) => {
+          onTreeUpdate={(newTree, version) => {
             const hadUnsaved = saveStatusRef.current !== "saved";
             void flushPendingSave().then(() => {
               if (hadUnsaved) {
@@ -2499,6 +2690,9 @@ export default function MindMapCanvasPage() {
               if (selectedNodeIdRef.current && !findNodeInTree(newTree, selectedNodeIdRef.current)) {
                 setSelectedNodeId(null);
                 setDetailDrawerOpen(false);
+              }
+              if (typeof version === "number" && Number.isFinite(version)) {
+                applyMapMeta({ version, root: newTree });
               }
               setTreeData(newTree);
               saveTreeDebounced(newTree);
@@ -2623,6 +2817,44 @@ export default function MindMapCanvasPage() {
           setPendingDeleteLinkId(null);
         }}
       />
+
+      {/* 版本冲突：保留本地草稿，由用户选择另存为新导图或重新加载云端版本 */}
+      <Modal
+        open={!!conflict}
+        onClose={() => {}}
+        title="⚠️ 思维导图版本冲突"
+      >
+        <div className="space-y-3 text-xs">
+          <p className="leading-relaxed text-gray-700 dark:text-gray-300">
+            {conflict?.message ||
+              "思维导图已被其他操作修改（版本冲突）。你的本地修改已保留为草稿，请选择另存为新导图或重新加载云端版本。"}
+          </p>
+          {conflict?.currentVersion !== undefined && (
+            <p className="text-gray-400 dark:text-gray-500">
+              云端最新版本：v{conflict.currentVersion}
+              {conflict.updatedAt ? ` · ${new Date(conflict.updatedAt).toLocaleString("zh-CN")}` : ""}
+            </p>
+          )}
+          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2 text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+            本地草稿不会丢失；选择「重新加载云端版本」会放弃本地草稿并载入云端最新内容。
+          </div>
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <Button
+              variant="secondary"
+              disabled={conflictBusy}
+              onClick={() => void handleReloadCloud()}
+            >
+              {conflictBusy ? "处理中…" : "重新加载云端版本"}
+            </Button>
+            <Button
+              disabled={conflictBusy}
+              onClick={() => void handleSaveAsCopy()}
+            >
+              {conflictBusy ? "处理中…" : "另存为新导图"}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

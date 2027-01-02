@@ -1,0 +1,7 @@
+{
+  "api_version": "1.0",
+  "supported_api": {
+    "min": "1.0",
+    "max": "1.0"
+  }
+}

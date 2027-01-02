@@ -22,3 +22,9 @@ export const APP_BASE: string = (() => {
 export function appUrl(path = ""): string {
   return APP_BASE + String(path).replace(/^\/+/, "");
 }
+
+/** 路由 basename：仅由构建基路径决定，不用于推断部署环境 */
+export function routerBasenameForBase(base: string = APP_BASE): string | undefined {
+  const normalized = normalizeAppBase(base);
+  return normalized === "/" ? undefined : normalized.replace(/\/$/, "");
+}

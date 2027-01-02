@@ -8,6 +8,7 @@ import ExerciseCard from "./ExerciseCard";
 import FontSizeControl from "../../components/FontSizeControl";
 import { useFontSize } from "../../lib/fontSize";
 import { showToast } from "../../lib/toast";
+import { useIsCloud } from "../../platform/CapabilitiesContext";
 
 interface Props {
   documentId: string;
@@ -55,6 +56,7 @@ export default function ExerciseDrawer({
   onFullscreenChange,
 }: Props) {
   const queryClient = useQueryClient();
+  const isCloud = useIsCloud();
   const [mounted, setMounted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const isCoding = checkIsCodingCourse(course);
@@ -209,7 +211,7 @@ export default function ExerciseDrawer({
             🎮 闯关练习{total > 0 && `（${total}）`}
           </span>
           <span className="text-[11px] rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-1.5 py-0.5 text-amber-700 dark:text-amber-300 font-medium">
-            💡 助教伴学
+            {isCloud ? "🌐 云端练习" : "💡 助教伴学"}
           </span>
           {total > 0 && (
             <span

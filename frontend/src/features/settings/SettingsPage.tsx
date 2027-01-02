@@ -1,19 +1,26 @@
 // 设置页：LLM 配置（OpenAI 兼容）+ 学习偏好 + 数据目录（PRD §5.7）
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, exportRelayData, getRelayConfig, getServerSystemVersion } from "../../lib/api";
+import { api, exportRelayData, getServerSystemVersion } from "../../lib/api";
 import type { AnnotationColor, AdhdMode, LLMConfig, Preferences, SceneLLMConfig, SceneName, SettingsData } from "../../lib/types";
 import DataSafetySection from "./DataSafetySection";
-import RelaySettingsCard from "./RelaySettingsCard";
+import CloudPairingCard from "./CloudPairingCard";
+import DesktopRelayPairingCard from "./DesktopRelayPairingCard";
 import ServerUpdateCard from "./ServerUpdateCard";
 import { Button, ConfirmDialog, Input, Select, Spinner } from "../../components/ui";
-import { clearOfflineCache } from "../../lib/offlineCache";
+import { clearAllUserBrowserStorage } from "../../lib/userStorage";
 import { HL_COLOR_KEYS, HL_DEFAULTS, HL_LABELS } from "../reader/colors";
 import RuntimeEnvSection from "./RuntimeEnvSection";
 import DownloadMirrorsSection from "./DownloadMirrorsSection";
 import { FontSizeControl } from "../../components/FontSizeControl";
 import { LearnerProfileSection } from "./LearnerProfileSection";
 import { showToast } from "../../lib/toast";
+import { useCapabilities, useIsCloud } from "../../platform/CapabilitiesContext";
+import { usePlatform } from "../../platform/PlatformContext";
+import {
+  baseUrlChangeRequiresKey,
+  buildLlmSettingsPayload,
+} from "../../lib/cloudSettings";
 
 
 const PROVIDER_PRESETS: { label: string; base_url: string; model: string }[] = [
@@ -28,25 +35,18 @@ const SCENE_META: { name: SceneName; label: string; hint: string }[] = [
   { name: "generation", label: "生成模型", hint: "章节生成、导入知识点提取——建议用便宜量大的模型" },
   { name: "chat", label: "答疑模型", hint: "划线提问对话——建议用响应快的模型" },
   { name: "task", label: "后台轻模型", hint: "画像演进等静默后台任务——留空自动用主模型，可指定轻量快速模型省 Token" },
+  { name: "vision", label: "视觉模型", hint: "拍照解题、扫描 PDF 与图片转写——留空自动回落生成/答疑或主模型" },
 ];
 
 const EMPTY_SCENE: SceneLLMConfig = { base_url: "", api_key: "", model: "" };
 
 export default function SettingsPage() {
   const queryClient = useQueryClient();
+  const isCloud = useIsCloud();
+  const platform = usePlatform();
+  const capabilities = useCapabilities();
+  const localAdmin = !isCloud && capabilities?.access_scope === "local_admin";
   const { data: settings, isLoading } = useQuery({ queryKey: ["settings"], queryFn: api.settings.get });
-
-  // 获取中转配置以区分云端 Web 服务端 vs 本地桌面客户端
-  const { data: relayConfig } = useQuery({
-    queryKey: ["relay-config"],
-    queryFn: getRelayConfig,
-    staleTime: 60_000,
-    retry: 1,
-  });
-
-  const isRelayServer = Boolean(
-    relayConfig?.is_relay_server || relayConfig?.service === "LearnFlow-Relay-Server"
-  );
 
   const [llm, setLlm] = useState<LLMConfig>({ base_url: "", api_key: "", model: "" });
   const emptyScenes = () =>
@@ -92,7 +92,7 @@ export default function SettingsPage() {
         Object.fromEntries(
           SCENE_META.map(({ name }) => [
             name,
-            { ...EMPTY_SCENE, ...settings.scenes[name], api_key: "" },
+            { ...EMPTY_SCENE, ...settings.scenes?.[name], api_key: "" },
           ]),
         ) as Record<SceneName, SceneLLMConfig>,
       );
@@ -104,24 +104,47 @@ export default function SettingsPage() {
   }, [settings]);
 
   const saveLlm = useMutation({
-    mutationFn: () =>
-      api.settings.update({
-        llm: {
-          base_url: llm.base_url,
-          model: llm.model,
-          ...(llm.api_key ? { api_key: llm.api_key } : {}),
-        },
-        scenes: Object.fromEntries(
-          SCENE_META.map(({ name }) => {
-            const scene = scenes[name];
-            return [name, { ...scene, ...(scene.api_key ? {} : { api_key: undefined }) }];
-          }),
-        ) as Record<SceneName, SceneLLMConfig>,
-      }),
+    mutationFn: () => {
+      if (
+        baseUrlChangeRequiresKey(
+          settings?.llm?.base_url,
+          settings?.llm?.api_key,
+          llm.base_url,
+          llm.api_key
+        )
+      ) {
+        throw new Error("更换服务地址（Base URL）后请重新填写对应的 API Key");
+      }
+      for (const { name, label } of SCENE_META) {
+        if (
+          baseUrlChangeRequiresKey(
+            settings?.scenes?.[name]?.base_url,
+            settings?.scenes?.[name]?.api_key,
+            scenes[name].base_url,
+            scenes[name].api_key
+          )
+        ) {
+          throw new Error(`${label}更换服务地址后请重新填写对应的 API Key`);
+        }
+      }
+      const payload = buildLlmSettingsPayload(llm, scenes);
+      return api.settings.update(payload);
+    },
     onSuccess: () => {
       setSaveErr("");
       setSaveMsg("LLM 配置已保存");
+      // 密钥只写不回显：保存成功后清空输入框，占位符由刷新后的掩码回填
+      setLlm((prev) => ({ ...prev, api_key: "" }));
+      setScenes((prev) =>
+        Object.fromEntries(
+          SCENE_META.map(({ name }) => [name, { ...prev[name], api_key: "" }])
+        ) as Record<SceneName, SceneLLMConfig>
+      );
       queryClient.invalidateQueries({ queryKey: ["settings"] });
+      if (isCloud) {
+        // 保存模型配置后刷新 /api/capabilities，AI 建课/转写入口随能力即时开放
+        queryClient.invalidateQueries({ queryKey: ["cloud-capabilities"] });
+      }
       setTimeout(() => setSaveMsg(""), 2000);
     },
     onError: (e) => {
@@ -182,10 +205,11 @@ export default function SettingsPage() {
     }
     try {
       localStorage.removeItem("lf_access_token");
+      localStorage.removeItem("learnflow-cloud-cache-scope");
     } catch {
       /* ignore */
     }
-    await clearOfflineCache();
+    await clearAllUserBrowserStorage();
     window.location.reload();
   };
 
@@ -193,14 +217,19 @@ export default function SettingsPage() {
     setCheckingUpdate(true);
     setUpdateResult("");
     try {
-      if (isRelayServer) {
-        // 服务端在线更新已收归管理后台（/admin），普通用户只展示版本状态不弹窗
+      if (isCloud) {
+        // 云端 Server / Web 组件只读检查发布清单；在线一键更新已停用，由部署侧按清单执行
         const serverVer = await getServerSystemVersion();
         if (serverVer.has_update) {
           queryClient.setQueryData(["server-system-version"], serverVer);
-          setUpdateResult(`服务端有新版本 ${serverVer.latest_version}（当前 ${serverVer.current_version}），请由管理员在 /admin 更新`);
+          setUpdateResult(`服务端有新版本 ${serverVer.latest_version}（当前 ${serverVer.current_version}），请由部署侧按发布清单更新`);
         } else {
-          setUpdateResult(`服务端已是最新版本（${serverVer.current_version}）`);
+          const webLatest = serverVer.components?.web?.latest_version;
+          setUpdateResult(
+            webLatest
+              ? `Server 已是最新版本（${serverVer.current_version}），Web 清单版本 ${webLatest}`
+              : `服务端已是最新版本（${serverVer.current_version}）`
+          );
         }
       } else {
         // 桌面/局域网模式：检查桌面客户端更新
@@ -224,16 +253,16 @@ export default function SettingsPage() {
   };
 
   useEffect(() => {
-    if (isRelayServer) {
+    if (isCloud) {
       getServerSystemVersion()
         .then((s) => setVersion(s.current_version))
         .catch(() => {});
-    } else {
+    } else if (localAdmin) {
       api.update.version()
         .then((v) => setVersion(v.version))
         .catch(() => {});
     }
-  }, [isRelayServer]);
+  }, [isCloud, localAdmin]);
 
   const testLlm = async () => {
     setTesting(true);
@@ -268,22 +297,24 @@ export default function SettingsPage() {
     <div className="mx-auto max-w-5xl p-8">
       <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">设置</h1>
 
-      {/* 云端模式置顶：先完成云端大模型与账号数据管理 */}
-      {isRelayServer && (
+      {/* 云端模式置顶：账号与数据导出、设备配对授权与同步冲突 */}
+      {isCloud && (
         <>
-          <RelaySettingsCard />
           <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">账号与数据导出</h2>
                 <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  {relayConfig?.current_user?.name
-                    ? `当前登录：${relayConfig.current_user.name}${relayConfig.current_user.key_prefix ? `（${relayConfig.current_user.key_prefix}）` : ""}`
-                    : "仅导出当前账号名下的课程、讲义、题库与错题记录。"}
+                  {capabilities?.user?.name
+                    ? `当前登录：${capabilities.user.name}`
+                    : "仅导出当前账号名下的课程正文、批注、思维导图与助教消息。"}
+                </p>
+                <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">
+                  云端可配置模型用于 AI 建课、章节生成、AI 助教、思维导图、数学绘图修复与拍照解题；网页端代码运行仍不可用。
                 </p>
               </div>
               <Button variant="secondary" onClick={() => setLogoutConfirmOpen(true)}>
-                切换密钥 / 退出
+                退出登录
               </Button>
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-2.5">
@@ -329,11 +360,12 @@ export default function SettingsPage() {
               void handleCloudLogout();
             }}
           />
+          <CloudPairingCard />
         </>
       )}
 
-      {/* LLM 服务（仅桌面端/局域网模式展示；云端模式统一在下方 RelaySettingsCard 配置云端大模型） */}
-      {!isRelayServer && (
+      {/* LLM 服务：桌面端管理端与云端租户学习库均支持配置 */}
+      {(isCloud || localAdmin) && (
       <section className="mt-6 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">LLM 服务（OpenAI 兼容）</h2>
@@ -348,12 +380,17 @@ export default function SettingsPage() {
           )}
         </div>
         <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-          支持智谱 GLM、DeepSeek、OpenAI 等任何 OpenAI 兼容端点。API Key 留空表示不修改。
+          {isCloud
+            ? "云端模型配置保存在当前账号的租户学习库中，API Key 加密保存且不会回显；留空表示不修改已保存密钥。"
+            : "支持智谱 GLM、DeepSeek、OpenAI 等任何 OpenAI 兼容端点。API Key 留空表示不修改。"}
         </p>
         <div className="mt-4 space-y-3">
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="text-gray-500 dark:text-gray-400">快捷填入：</span>
-            {PROVIDER_PRESETS.map((p) => (
+            {(isCloud
+              ? PROVIDER_PRESETS.filter((p) => !p.label.includes("Ollama"))
+              : PROVIDER_PRESETS
+            ).map((p) => (
               <button
                 key={p.label}
                 onClick={() => setLlm((prev) => ({ ...prev, base_url: p.base_url, model: p.model }))}
@@ -363,24 +400,26 @@ export default function SettingsPage() {
                 {p.label}
               </button>
             ))}
-            <button
-              onClick={async () => {
-                try {
-                  setOllamaModels(null);
-                  const r = await api.settings.ollamaModels();
-                  setOllamaModels(r.models);
-                  if (r.models.length > 0) {
-                    setLlm((prev) => ({ ...prev, base_url: "http://localhost:11434/v1", model: r.models[0] }));
+            {!isCloud && (
+              <button
+                onClick={async () => {
+                  try {
+                    setOllamaModels(null);
+                    const r = await api.settings.ollamaModels();
+                    setOllamaModels(r.models);
+                    if (r.models.length > 0) {
+                      setLlm((prev) => ({ ...prev, base_url: "http://localhost:11434/v1", model: r.models[0] }));
+                    }
+                  } catch (e) {
+                    showToast(`❌ ${(e as Error).message}`);
                   }
-                } catch (e) {
-                  showToast(`❌ ${(e as Error).message}`);
-                }
-              }}
-              className="rounded-full border border-gray-200 dark:border-gray-700 px-2.5 py-1 text-gray-600 dark:text-gray-400 hover:border-brand-500 hover:text-brand-600"
-              title="查询本机 Ollama 已装模型并自动填入"
-            >
-              检测本机 Ollama
-            </button>
+                }}
+                className="rounded-full border border-gray-200 dark:border-gray-700 px-2.5 py-1 text-gray-600 dark:text-gray-400 hover:border-brand-500 hover:text-brand-600"
+                title="查询本机 Ollama 已装模型并自动填入"
+              >
+                检测本机 Ollama
+              </button>
+            )}
             {ollamaModels && (
               <span className="text-gray-400 dark:text-gray-500">
                 {ollamaModels.length > 0 ? `发现 ${ollamaModels.length} 个本地模型，已填入第一个` : "Ollama 在线但没有已安装的模型"}
@@ -743,17 +782,17 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* 学习者画像与认知档案（AI 动态提炼与因材施教） */}
+      {/* 学习者画像与认知档案（云端与桌面共用画像接口） */}
       <LearnerProfileSection />
 
-      {/* 代码运行环境（仅桌面端/局域网模式展示） */}
-      {!isRelayServer && <RuntimeEnvSection />}
+      {/* 代码运行环境（仅桌面管理端展示） */}
+      {localAdmin && <RuntimeEnvSection />}
 
-      {/* 数据与安全：备份 / 恢复 / 局域网访问令牌（仅桌面端/局域网模式展示） */}
-      {!isRelayServer && <DataSafetySection />}
+      {/* 数据与安全：备份 / 恢复 / 局域网访问令牌（仅桌面管理端展示） */}
+      {localAdmin && <DataSafetySection />}
 
-      {/* 高级与同步设置（云端中转 / 服务端更新 / 下载源镜像）默认折叠，减少普通学习者信息噪音 */}
-      {!isRelayServer && (
+      {/* 高级与同步设置（设备配对/同步 / 服务端更新 / 下载源镜像）默认折叠，减少普通学习者信息噪音 */}
+      {localAdmin && (
         <div className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900">
           <button
             type="button"
@@ -765,7 +804,7 @@ export default function SettingsPage() {
                 高级与同步设置
               </h2>
               <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                自建云端同步、远程服务更新与下载源测速（仅本地单机学习时无需配置）
+                设备配对与同步、远程服务更新与下载源测速（仅本地单机学习时无需配置）
               </p>
             </div>
             <span className="shrink-0 whitespace-nowrap text-xs font-medium text-brand-600 dark:text-brand-400">
@@ -774,7 +813,19 @@ export default function SettingsPage() {
           </button>
           {advancedOpen && (
             <div className="border-t border-gray-100 px-4 pb-4 dark:border-gray-800">
-              <RelaySettingsCard />
+              {platform.isDesktopShell ? (
+                <DesktopRelayPairingCard />
+              ) : (
+                <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
+                  <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
+                    设备配对与同步
+                  </h2>
+                  <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                    设备配对、同步授权与同步控制仅可在运行 LearnFlow 的本机桌面客户端（本机管理端）中配置。
+                    当前浏览器访问属于局域网/本机普通访问，继续保留局域网访问边界，不提供管理操作。
+                  </p>
+                </section>
+              )}
               <ServerUpdateCard />
               <DownloadMirrorsSection />
             </div>
@@ -782,8 +833,8 @@ export default function SettingsPage() {
         </div>
       )}
 
-      {/* 数据（仅桌面客户端展示；云端服务端数据目录在 VPS 上，打开本地目录无意义） */}
-      {!isRelayServer && (
+      {/* 数据（仅桌面管理端展示；云端服务端数据目录在 VPS 上，打开本地目录无意义） */}
+      {localAdmin && (
         <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
           <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">数据</h2>
           <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
@@ -800,32 +851,43 @@ export default function SettingsPage() {
         </section>
       )}
 
-      {/* 关于（云端模式下内嵌云端服务端在线更新卡片） */}
+      {/* 云端模式：只读展示 Server/Web 组件版本检查与发布说明（不提供应用内一键更新） */}
+      {isCloud && (
+        <div className="mt-4">
+          <ServerUpdateCard />
+        </div>
+      )}
+
+      {/* 关于 */}
       <section className="mt-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-6">
         <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
           关于 LearnFlow{" "}
           {version && <span className="ml-1 text-sm font-normal text-gray-400 dark:text-gray-500">v{version}</span>}
         </h2>
-        <div className="mt-3 flex items-center gap-3">
-          <Button variant="secondary" disabled={checkingUpdate} onClick={() => checkUpdate(true)}>
-            {checkingUpdate ? (
-              <>
-                <Spinner /> 检查中…
-              </>
-            ) : (
-              "检查更新"
-            )}
-          </Button>
-          {updateResult && <span className="text-sm text-gray-600 dark:text-gray-400">{updateResult}</span>}
-        </div>
-        <p className="mt-2 text-xs text-gray-400 dark:text-gray-500">
-          打开应用时会自动检查一次（静默，失败不影响使用）；仓库发布 GitHub Release 后生效。
-        </p>
+        {localAdmin && (
+          <>
+            <div className="mt-3 flex items-center gap-3">
+              <Button variant="secondary" disabled={checkingUpdate} onClick={() => checkUpdate(true)}>
+                {checkingUpdate ? (
+                  <>
+                    <Spinner /> 检查中…
+                  </>
+                ) : (
+                  "检查更新"
+                )}
+              </Button>
+              {updateResult && <span className="text-sm text-gray-600 dark:text-gray-400">{updateResult}</span>}
+            </div>
+            <p className="mt-2 text-xs text-gray-400 dark:text-gray-500">
+              打开应用时会自动检查一次（静默，失败不影响使用）；仓库发布 GitHub Release 后生效。
+            </p>
+          </>
+        )}
 
-        {/* 服务端在线更新已收归管理员后台（/admin），普通用户不再显示更新入口 */}
-        {isRelayServer && (
+        {/* 云端学习服务版本更新由部署侧按发布清单执行，应用内不触发更新请求 */}
+        {isCloud && (
           <p className="mt-4 border-t border-gray-100 dark:border-gray-800 pt-4 text-xs text-gray-400 dark:text-gray-500">
-            服务端版本更新仅管理员可在管理后台操作。
+            云端组件更新由部署侧按发布清单执行；应用内仅提供只读检查更新与发布说明。
           </p>
         )}
       </section>

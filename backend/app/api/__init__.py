@@ -4,6 +4,7 @@ from app.api import (
     annotations,
     assistant,
     bank,
+    capabilities,
     conversations,
     courses,
     dashboard,
@@ -25,6 +26,7 @@ from app.api import (
 )
 
 api_router = APIRouter(prefix="/api")
+api_router.include_router(capabilities.router)
 api_router.include_router(imports.router)  # /courses/import 需先于 /courses/{id} 注册
 api_router.include_router(settings.router)
 api_router.include_router(courses.router)

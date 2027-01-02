@@ -2418,19 +2418,16 @@ async def _tool_create_backup() -> dict[str, Any]:
 
 
 async def _tool_trigger_sync(args: dict[str, Any]) -> dict[str, Any]:
-    from app.services.relay.sync import (
-        execute_bi_directional_sync,
-        pull_cloud_data_to_local,
-        push_local_data_to_server,
-    )
+    from app.services.relay.sync_engine import sync_now
 
-    direction = str(args.get("direction") or "both")
-    if direction == "push":
-        result = await push_local_data_to_server()
-    elif direction == "pull":
-        result = await pull_cloud_data_to_local()
-    else:
-        result = await execute_bi_directional_sync()
+    direction = str(args.get("direction") or "both").strip().lower()
+    if direction != "both":
+        return {
+            "status": "error",
+            "direction": direction,
+            "error": "当前仅支持双向同步（both），单向推送/拉取已暂停使用。",
+        }
+    result = await sync_now(mode="both")
     summary = json.dumps(result, ensure_ascii=False, default=str)
     return {"status": "success", "direction": direction, "result": _clip(summary, 800)}
 

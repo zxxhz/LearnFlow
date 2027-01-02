@@ -2,7 +2,7 @@
 from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, CreatedAt, UUIDPk, UserIdMixin
+from app.models.base import Base, CreatedAt, UUIDPk, UserIdMixin, utcnow_iso
 
 # kind 取值
 EXERCISE_CODE = "code"  # 从零手写代码的闯关关卡，stdout 对比自动判定
@@ -75,3 +75,5 @@ class ExerciseAttempt(UUIDPk, UserIdMixin, CreatedAt, Base):
     passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     is_doubtful: Mapped[bool] = mapped_column(Boolean, default=False)
     feedback: Mapped[str] = mapped_column(Text, default="")
+    is_revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[str] = mapped_column(String(40), default=utcnow_iso)

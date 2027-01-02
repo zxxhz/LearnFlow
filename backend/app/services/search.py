@@ -117,7 +117,7 @@ async def ensure_fts(db: AsyncSession) -> None:
             "document_id UNINDEXED, section_id UNINDEXED, heading, body)"
         )
     )
-    await db.commit()
+    # 建表也参与调用方事务，不能在批量同步或正文编辑中途提交。
 
 
 async def sync_document_fts(
