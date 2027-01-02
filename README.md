@@ -197,6 +197,16 @@ cd backend && uv run python -m app.main
 
 ## 版本更新与在线管理
 
+### 组件版本与 API 兼容对照表
+
+| 组件 | 当前版本 | API 版本 / 兼容范围 | 镜像 / 发布入口 |
+| :--- | :--- | :--- | :--- |
+| 桌面端（Windows） | `v0.7.1` | — | [GitHub Releases](https://github.com/zxxhz/LearnFlow/releases/tag/v0.7.1)（`LearnFlow_0.7.1_x64-setup.exe`） |
+| 云端服务端（Server） | `server-v1.0.0` | 提供 API `1.0`（兼容 `1.0`） | `ghcr.io/zxxhz/learnflow-server:latest` / `:1.0.0` |
+| 独立 Web 端（Web） | `web-v1.0.1` | 要求 Server API `1.0` | `ghcr.io/zxxhz/learnflow-web:latest` / `:1.0.1` |
+
+> `learnflow-server:latest` 与 `learnflow-web:latest` 始终指向最新配套的同一代 API，日常更新可直接同时拉取两个 `:latest` 镜像；如需锁定具体版本或回滚，可使用版本号标签或通过 `updates/version.json` 清单部署。
+
 - **桌面端自动更新**：客户端启动时自动静默检测 GitHub Releases，发现新版弹出更新提示，支持通过国内加速镜像极速下载与断点续更；桌面 `v*` 发布与 Server/Web 独立发布解耦。
 - **云端 Server / Web 独立发布与只读检查更新**：Server 使用 `server-v*`、Web 使用 `web-v*` 独立 tag（或手动联合触发）构建 GHCR 镜像，成功后写入固定镜像 digest、版本、兼容 API、更新顺序与说明的组件清单（`server-updates/version.json`、`web-updates/version.json`、`updates/version.json`）。管理后台与设置页只读检查更新和发布说明；旧全局 Watchtower / Docker Socket / 自定义命令在线一键更新已停用。
 - **部署侧按清单更新与回滚**：使用 `python scripts/deploy_components.py update|rollback --manifest <清单>` 执行兼容性检查、仅目标组件 `--no-deps` 更新、每步健康与版本校验、失败即停；仅更新 Web 不会重启 Server。详见 [docs/LearnFlow-Web批次6-独立发布更新与回滚.md](docs/LearnFlow-Web批次6-独立发布更新与回滚.md)。

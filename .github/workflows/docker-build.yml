@@ -142,6 +142,7 @@ jobs:
           tags: |
             ${{ env.SERVER_IMAGE }}:${{ needs.prepare.outputs.server_version }}
             ${{ env.SERVER_IMAGE }}:server-v${{ needs.prepare.outputs.server_version }}
+            ${{ env.SERVER_IMAGE }}:latest
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.server_version }}
@@ -186,6 +187,7 @@ jobs:
           tags: |
             ${{ env.WEB_IMAGE }}:${{ needs.prepare.outputs.web_version }}
             ${{ env.WEB_IMAGE }}:web-v${{ needs.prepare.outputs.web_version }}
+            ${{ env.WEB_IMAGE }}:latest
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.web_version }}
