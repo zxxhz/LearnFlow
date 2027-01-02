@@ -10,6 +10,7 @@
 import asyncio
 import json
 import os
+import secrets
 import sys
 import threading
 import time
@@ -222,7 +223,7 @@ def call(base: str, path: str, method: str = "GET", body=None):
         base + path,
         method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "X-Desktop-Admin-Token": os.environ["LEARNFLOW_DESKTOP_ADMIN_TOKEN"]},
     )
     try:
         with urllib.request.urlopen(req) as r:
@@ -382,6 +383,7 @@ def _restore_state(base: str, orig_settings: dict | None) -> None:
 
 
 def main() -> None:
+    os.environ["LEARNFLOW_DESKTOP_ADMIN_TOKEN"] = secrets.token_urlsafe(32)
     # 确保冒烟测试验证默认无配置状态（清理残留的局域网开关标记）
     lan_flag = settings.data_dir / "lan_access_enabled.txt"
     if lan_flag.exists():
@@ -435,7 +437,7 @@ def main() -> None:
     check("PWA manifest.webmanifest 正常返回", r.status == 200 and manifest_data.get("short_name") == "LearnFlow" and len(manifest_data.get("icons", [])) >= 2)
 
     s, sw_bytes, sw_hdrs = call_raw(base, "/sw.js")
-    check("PWA sw.js 正常返回且携带 Service-Worker-Allowed 响应头", s == 200 and b"learnflow" in sw_bytes.lower() and sw_hdrs.get("service-worker-allowed") == "/")
+    check("桌面端不提供 Web Service Worker", s == 404 or (s == 200 and "text/html" in sw_hdrs.get("content-type", "") and sw_bytes == html.encode()))
 
     s, icon_bytes, _ = call_raw(base, "/icons/icon-192.png")
     check("PWA 192 图标正常返回", s == 200 and len(icon_bytes) > 100)
@@ -1288,12 +1290,7 @@ def main() -> None:
                 for c in body["chapters"]
             ],
         }
-        s, body = call_multipart(
-            base,
-            "/api/courses/import",
-            {"spec": json.dumps(spec, ensure_ascii=False)},
-            [("files", "notes.md", IMPORT_MD.encode("utf-8"))],
-        )
+        s, body = call(base, "/api/courses/import", "POST", {"import_id": body["import_id"], "spec": spec})
         check("导入 confirm 建课成功", s == 200 and body.get("status") == "ready", json.dumps(body, ensure_ascii=False)[:200])
         imported_course = body.get("id")
         imported_docs = call(base, f"/api/courses/{imported_course}")[1]["documents"]
