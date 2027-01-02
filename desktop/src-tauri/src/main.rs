@@ -172,8 +172,24 @@ fn generate_desktop_admin_token() -> String {
 }
 
 #[tauri::command]
-fn get_desktop_admin_token(state: tauri::State<DesktopAdminToken>) -> String {
-    state.0.clone()
+fn get_desktop_admin_token(
+    state: tauri::State<DesktopAdminToken>,
+    backend: tauri::State<Backend>,
+) -> Result<String, &'static str> {
+    // 复用外部后端时，其令牌与本次启动无关。
+    let mut guard = backend.0.lock().map_err(|_| "无法检查后端状态")?;
+    match guard.as_mut().map(|p| p.child.try_wait()) {
+        Some(Ok(None)) => Ok(state.0.clone()),
+        _ => Err("桌面端未运行自己的后端"),
+    }
+}
+
+fn desktop_auth_capability(port: u16) -> tauri::ipc::CapabilityBuilder {
+    tauri::ipc::CapabilityBuilder::new("desktop-auth")
+        .window("main")
+        .local(false)
+        .remote(format!("http://127.0.0.1:{port}"))
+        .permission("allow-desktop-auth")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -435,6 +451,8 @@ fn main() {
         .manage(DesktopAdminToken(desktop_admin_token.clone()))
         .invoke_handler(tauri::generate_handler![get_desktop_admin_token])
         .setup(move |app| {
+            // HTTP 页面属于远程来源，只给本次启动的地址授权。
+            app.add_capability(desktop_auth_capability(port))?;
             let handle = app.handle().clone();
             let admin_token = desktop_admin_token.clone();
 
@@ -650,6 +668,33 @@ fn show_main(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::{watchdog_decision, WatchdogDecision};
+
+    #[test]
+    fn desktop_auth_is_scoped_to_main_window_and_backend_port() {
+        use tauri::ipc::RuntimeCapability;
+        use tauri::utils::acl::{capability::CapabilityFile, resolved::Resolved, ExecutionContext};
+
+        let acl = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/acl-manifests.json")))
+            .unwrap();
+        let CapabilityFile::Capability(cap) = super::desktop_auth_capability(18420).build() else {
+            panic!("expected a single desktop capability");
+        };
+        let resolved = Resolved::resolve(
+            &acl,
+            [(cap.identifier.clone(), cap)].into(),
+            tauri::utils::platform::Target::current(),
+        ).unwrap();
+        let rules = &resolved.allowed_commands["get_desktop_admin_token"];
+        assert_eq!(rules.len(), 1);
+        let rule = &rules[0];
+        assert_eq!(rule.windows.len(), 1);
+        assert_eq!(rule.windows[0].as_str(), "main");
+        let ExecutionContext::Remote { url } = &rule.context else {
+            panic!("expected the backend HTTP origin");
+        };
+        assert!(url.test(&"http://127.0.0.1:18420/settings".parse().unwrap()));
+        assert!(!url.test(&"http://127.0.0.1:8420/".parse().unwrap()));
+    }
 
     #[test]
     fn single_timeout_does_not_restart_but_process_exit_does() {

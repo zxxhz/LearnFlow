@@ -864,6 +864,14 @@ export default function SettingsPage() {
           关于 LearnFlow{" "}
           {version && <span className="ml-1 text-sm font-normal text-gray-400 dark:text-gray-500">v{version}</span>}
         </h2>
+        {platform.isDesktopShell && !localAdmin && (
+          <div className="mt-3 text-sm text-gray-600 dark:text-gray-400" role="status">
+            <p>未能确认桌面管理权限，检查更新、备份等功能暂不可用。请保存当前内容后重新验证。</p>
+            <Button className="mt-2" variant="secondary" onClick={() => window.location.reload()}>
+              重新加载并验证
+            </Button>
+          </div>
+        )}
         {localAdmin && (
           <>
             <div className="mt-3 flex items-center gap-3">

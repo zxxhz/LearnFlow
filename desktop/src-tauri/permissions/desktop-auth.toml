@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop-auth"
+description = "Allow the main LearnFlow page to bootstrap desktop authentication."
+commands.allow = ["get_desktop_admin_token"]
