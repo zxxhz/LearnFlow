@@ -254,7 +254,7 @@ class TunnelManager:
             device_id=str(client_info.get("device_id") or ""),
             device_name=str(client_info.get("device_name") or ""),
             device_auth_gen=int(client_info.get("device_auth_gen") or 0),
-            inference_granted=bool(client_info.get("inference_granted")),
+            inference_granted=False,
             sync_granted=bool(client_info.get("sync_granted")),
         )
         async with self._lock:
@@ -344,7 +344,7 @@ class TunnelManager:
         return len(targets)
 
     async def notify_device_updated(self, device: dict[str, Any], reason: str = "grants updated") -> int:
-        """把最新授权与代次通知在线设备；撤销推理授权时中止在途推理。"""
+        """把最新授权与代次通知在线设备（推理授权固定关闭）。"""
         device_id = str(device.get("device_id") or "")
         if not device_id:
             return 0
@@ -353,26 +353,8 @@ class TunnelManager:
         for w in targets:
             w.device_auth_gen = int(device.get("auth_gen") or w.device_auth_gen)
             grants = device.get("grants") if isinstance(device.get("grants"), dict) else {}
-            w.inference_granted = bool(grants.get("inference"))
+            w.inference_granted = False
             w.sync_granted = bool(grants.get("sync"))
-            if not w.inference_granted:
-                for req_id, q in list(w.pending_infer.items()):
-                    try:
-                        await w.websocket.send_text(
-                            json.dumps({"type": "infer_cancel", "request_id": req_id})
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    await q.put(
-                        (
-                            "fatal",
-                            {
-                                "code": "NODE_INFERENCE_REVOKED",
-                                "message": "推理授权已撤销，推理已取消",
-                                "detail": f"request_id={req_id}",
-                            },
-                        )
-                    )
             try:
                 await w.websocket.send_text(
                     json.dumps(
@@ -382,7 +364,7 @@ class TunnelManager:
                             "device_gen": w.device_auth_gen,
                             "grants": {
                                 "sync": w.sync_granted,
-                                "inference": w.inference_granted,
+                                "inference": False,
                             },
                             "reason": reason,
                         },
@@ -394,21 +376,8 @@ class TunnelManager:
         return len(targets)
 
     def _worker_is_active_inference(self, worker: WorkerConnection, user_id: Optional[str] = None) -> bool:
-        if worker.auth_kind != "device" or not worker.device_id:
-            return False
-        if time.time() - worker.last_heartbeat >= 60:
-            return False
-        if not worker.hello_done or worker.node_protocol != NODE_PROTOCOL_INFER_V1:
-            return False
-        fresh = admin_db.validate_active_device(
-            worker.device_id,
-            expected_gen=worker.device_auth_gen,
-            user_id=user_id or worker.user_id,
-        )
-        if not fresh:
-            return False
-        grants = fresh.get("grants") or {}
-        return bool(grants.get("inference"))
+        """网页端不再借用桌面节点推理：恒无可用推理节点。"""
+        return False
 
     def is_device_online(self, user_id: str, device_id: str) -> bool:
         if not device_id:
@@ -422,21 +391,11 @@ class TunnelManager:
         return False
 
     def has_inference_node(self, user_id: Optional[str] = None) -> bool:
-        scope = self._scope_user(user_id)
-        for worker in list(self._workers.values()):
-            if scope is not None and worker.user_id != scope:
-                continue
-            if self._worker_is_active_inference(worker, scope):
-                return True
+        """推理授权已彻底移除：始终返回 False。"""
         return False
 
     def get_inference_worker(self, user_id: Optional[str] = None) -> Optional[WorkerConnection]:
-        scope = self._scope_user(user_id)
-        for worker in reversed(list(self._workers.values())):
-            if scope is not None and worker.user_id != scope:
-                continue
-            if self._worker_is_active_inference(worker, scope):
-                return worker
+        """不再向桌面端转发网页端推理：始终返回 None。"""
         return None
 
     async def _handle_hello(self, worker: WorkerConnection, msg: dict[str, Any]) -> None:
@@ -532,7 +491,7 @@ class TunnelManager:
         negotiated = negotiate_protocols(node_offered, sync_offered)
         grants = fresh.get("grants") or {}
         worker.device_auth_gen = int(fresh.get("auth_gen") or 0)
-        worker.inference_granted = bool(grants.get("inference"))
+        worker.inference_granted = False
         worker.sync_granted = bool(grants.get("sync"))
         worker.device_name = str(fresh.get("device_name") or worker.device_name)
         worker.node_protocol = negotiated["node_protocol"]
@@ -788,101 +747,12 @@ class TunnelManager:
         payload: dict[str, Any],
         timeout: float = 180.0,
     ) -> AsyncIterator[dict[str, Any]]:
-        """通过专用推理协议下发一次生成请求并流式产出事件（不重放、不走 HTTP）。"""
-        try:
-            clean_payload = sanitize_inference_payload(payload)
-        except ValueError as exc:
-            raise InferenceUnavailableError("推理请求不符合专用协议白名单", str(exc)) from exc
-
-        worker = self.get_inference_worker(user_id)
-        if not worker:
-            raise InferenceUnavailableError(
-                "没有已授权且在线的本地推理节点",
-                "需要配对设备、开启推理授权并完成节点协议协商",
-            )
-        fresh = admin_db.validate_active_device(
-            worker.device_id,
-            expected_gen=worker.device_auth_gen,
-            user_id=worker.user_id,
+        """网页端不再借用桌面端推理：不再下发 infer_request / infer_cancel。"""
+        raise InferenceUnavailableError(
+            "网页端不再支持借用桌面端推理，请使用云端模型",
+            "桌面端推理路由已移除",
         )
-        if not fresh or not bool((fresh.get("grants") or {}).get("inference")):
-            raise InferenceUnavailableError("本地推理授权已失效", "设备已撤销或推理授权已关闭")
-
-        request_id = uuid.uuid4().hex
-        queue: asyncio.Queue = asyncio.Queue()
-        worker.pending_infer[request_id] = queue
-        frame = {
-            "type": "infer_request",
-            "request_id": request_id,
-            "device_id": worker.device_id,
-            "device_gen": worker.device_auth_gen,
-            "payload": clean_payload,
-        }
-        finished = False
-        try:
-            try:
-                await worker.websocket.send_text(json.dumps(frame, ensure_ascii=False))
-            except Exception as exc:  # noqa: BLE001
-                raise InferenceDisconnectedError(
-                    "向本地推理节点发送请求失败", str(exc)
-                ) from exc
-            while True:
-                try:
-                    event_type, data = await asyncio.wait_for(queue.get(), timeout=timeout)
-                except asyncio.TimeoutError as exc:
-                    try:
-                        await worker.websocket.send_text(
-                            json.dumps({"type": "infer_cancel", "request_id": request_id})
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    finished = True
-                    raise InferenceTimeoutError(
-                        "等待本地推理节点响应超时", f"timeout={timeout}s"
-                    ) from exc
-                if event_type == "delta":
-                    yield {"type": "delta", "text": str(data)}
-                elif event_type == "usage":
-                    yield {"type": "usage", "usage": data}
-                elif event_type == "end":
-                    finished = True
-                    status = str(data.get("status") or "ok")
-                    if status == "cancelled":
-                        raise InferenceDisconnectedError(
-                            "本地推理已取消（结果未知，不会自动重放）",
-                            f"request_id={request_id}",
-                            code="NODE_INFERENCE_CANCELLED",
-                        )
-                    yield {
-                        "type": "end",
-                        "content": str(data.get("content") or ""),
-                        "tool_calls": data.get("tool_calls") if isinstance(data.get("tool_calls"), list) else [],
-                        "usage": data.get("usage") if isinstance(data.get("usage"), dict) else {},
-                        "usage_estimated": bool(data.get("usage_estimated")),
-                        "status": status,
-                    }
-                    return
-                elif event_type == "remote_error":
-                    finished = True
-                    code = str(data.get("code") or "NODE_INFERENCE_ERROR")
-                    message = str(data.get("message") or "本地推理失败")
-                    detail = str(data.get("detail") or "")
-                    raise InferenceRemoteError(message, detail, code=code)
-                elif event_type == "fatal":
-                    finished = True
-                    code = str(data.get("code") or "NODE_INFERENCE_ERROR")
-                    message = str(data.get("message") or "本地推理节点不可用")
-                    detail = str(data.get("detail") or "")
-                    raise InferenceDisconnectedError(message, detail, code=code)
-        finally:
-            worker.pending_infer.pop(request_id, None)
-            if not finished:
-                try:
-                    await worker.websocket.send_text(
-                        json.dumps({"type": "infer_cancel", "request_id": request_id})
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+        yield {}  # pragma: no cover - 保持异步生成器签名
 
 
 tunnel_manager = TunnelManager()
@@ -954,7 +824,7 @@ async def handle_relay_websocket(websocket: WebSocket):
         "device_id": device_id if device else "",
         "device_name": str((device or {}).get("device_name") or websocket.query_params.get("client_name", "")),
         "device_auth_gen": int((device or {}).get("auth_gen") or 0),
-        "inference_granted": bool(((device or {}).get("grants") or {}).get("inference")),
+        "inference_granted": False,
         "sync_granted": bool(((device or {}).get("grants") or {}).get("sync")),
     }
 

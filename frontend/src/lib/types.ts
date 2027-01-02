@@ -264,10 +264,13 @@ export interface AssistantSessionInfo {
   context_id: string;
 }
 
+export type ReasoningEffort = "" | "low" | "medium" | "high";
+
 export interface LLMConfig {
   base_url: string;
   api_key: string;
   model: string;
+  reasoning_effort?: ReasoningEffort;
 }
 
 export type AdhdMode = "off" | "a" | "b";
@@ -282,7 +285,7 @@ export interface Preferences {
   drill_font_size?: number;
   /** 题库掌握阈值（1–5）：某题最近连续答对 N 遍（未撤回）自动进入已掌握 */
   bank_mastery_threshold?: number;
-  /** 云端租户 AI 路由偏好：cloud（默认）/ local / auto */
+  /** 网页端固定使用云端模型；保留字段兼容旧租户设置 */
   ai_mode?: RelayAiMode;
 }
 
@@ -291,6 +294,7 @@ export interface SceneLLMConfig {
   base_url: string;
   api_key: string;
   model: string;
+  reasoning_effort?: ReasoningEffort;
 }
 
 export type SceneName = "generation" | "chat" | "task" | "vision";
@@ -1316,7 +1320,7 @@ export interface MindMapNodeQASSEEvent {
 
 export type RelayConnectionState = "connected" | "connecting" | "disconnected" | "error";
 
-export type RelayAiMode = "cloud" | "local" | "auto";
+export type RelayAiMode = "local" | "cloud";
 /** 服务端统一下发的实际生效模式；unavailable 表示当前配置无法提供 AI 服务 */
 export type RelayEffectiveAiMode = "cloud" | "local" | "unavailable";
 
@@ -1354,15 +1358,6 @@ export interface RelayDevice {
   revoked_at?: string | null;
   worker_online?: boolean;
   worker_info?: Record<string, unknown> | null;
-}
-
-export interface PairingCodeResult {
-  ok: boolean;
-  code: string;
-  expires_at: string;
-  created_at?: string;
-  account: { id: string; name: string };
-  supported_protocols?: RelayProtocolSet;
 }
 
 export interface RelayDevicesResponse {

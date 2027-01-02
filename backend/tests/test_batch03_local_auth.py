@@ -410,14 +410,17 @@ class SettingsScopeTests(unittest.TestCase):
             pub = client.get("/api/settings")
             self.assertEqual(pub.status_code, 200, pub.text)
             pub_body = pub.json()
-            self.assertEqual(pub_body["llm"], {"base_url": "", "api_key": "", "model": ""})
+            self.assertEqual(
+                pub_body["llm"],
+                {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+            )
             self.assertEqual(
                 pub_body["scenes"],
                 {
-                    "generation": {"base_url": "", "api_key": "", "model": ""},
-                    "chat": {"base_url": "", "api_key": "", "model": ""},
-                    "task": {"base_url": "", "api_key": "", "model": ""},
-                    "vision": {"base_url": "", "api_key": "", "model": ""},
+                    "generation": {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+                    "chat": {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+                    "task": {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+                    "vision": {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
                 },
             )
             self.assertEqual(pub_body["preferences"]["chapter_length"], 3500)
@@ -473,7 +476,10 @@ class SettingsScopeTests(unittest.TestCase):
             self.assertEqual(ok.status_code, 200, ok.text)
             ok_body = ok.json()
             self.assertEqual(ok_body["preferences"]["chapter_length"], 4000)
-            self.assertEqual(ok_body["llm"], {"base_url": "", "api_key": "", "model": ""})
+            self.assertEqual(
+                ok_body["llm"],
+                {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+            )
             self.assertEqual(ok_body["scenes"]["generation"]["base_url"], "")
             self.assertEqual(_read_db_llm(), before_llm)
 
@@ -515,7 +521,10 @@ class SettingsScopeTests(unittest.TestCase):
                 lan_h = {"x-access-token": LAN_TOKEN}
                 pub = remote.get("/api/settings", headers=lan_h)
                 self.assertEqual(pub.status_code, 200, pub.text)
-                self.assertEqual(pub.json()["llm"], {"base_url": "", "api_key": "", "model": ""})
+                self.assertEqual(
+                    pub.json()["llm"],
+                    {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+                )
                 self.assertEqual(pub.json()["scenes"]["generation"]["base_url"], "")
                 self.assertEqual(pub.json()["preferences"]["chapter_length"], 3500)
 
@@ -524,7 +533,10 @@ class SettingsScopeTests(unittest.TestCase):
                 )
                 self.assertEqual(ok.status_code, 200, ok.text)
                 self.assertEqual(ok.json()["preferences"]["chapter_length"], 3600)
-                self.assertEqual(ok.json()["llm"], {"base_url": "", "api_key": "", "model": ""})
+                self.assertEqual(
+                    ok.json()["llm"],
+                    {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+                )
                 self.assertEqual(_read_db_llm(), before_llm)
 
                 denied = remote.put(

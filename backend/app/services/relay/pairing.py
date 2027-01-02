@@ -1,6 +1,7 @@
-"""桌面侧首次配对与设备状态刷新（仅由本机管理员 API 调用）。
+"""桌面侧首次绑定与设备状态刷新（仅由本机管理员 API 调用）。
 
-配对完成后同步/推理授权默认关闭，需在账号侧分别显式开启；
+绑定使用账号访问密钥（lfk_）一次性直绑本机设备，绑定完成后立即丢弃访问密钥不落盘；
+默认同步授权开启、推理授权关闭，可在账号侧分别调整；
 设备密钥只保存在本机 device_identity.json（DPAPI 加密），请求走 HTTPS/本机回环。
 """
 from __future__ import annotations
@@ -60,17 +61,17 @@ def device_headers_for_config(cfg: Any | None = None) -> dict[str, str]:
     return {}
 
 
-async def claim_pairing(
-    pairing_code: str,
+async def bind_device(
+    access_key: str,
     *,
     server_url: str | None = None,
     device_name: str | None = None,
 ) -> dict[str, Any]:
     cfg = get_relay_config()
     target = normalize_http_url(server_url or cfg.server_url)
-    code = (pairing_code or "").strip()
-    if not code:
-        raise PairingError("请输入配对码", status_code=400, code="PAIRING_CODE_REQUIRED")
+    key = (access_key or "").strip()
+    if not key:
+        raise PairingError("请输入访问密钥", status_code=400, code="ACCESS_KEY_REQUIRED")
     identity = load_or_create_device_identity()
     chosen_name = (device_name or cfg.device_name or "").strip()
     if not chosen_name:
@@ -78,7 +79,6 @@ async def claim_pairing(
 
         chosen_name = socket.gethostname() or "LearnFlow 桌面节点"
     payload = {
-        "code": code,
         "device_id": identity["device_id"],
         "device_secret": identity["device_secret"],
         "device_name": chosen_name[:120],
@@ -87,9 +87,13 @@ async def claim_pairing(
     }
     try:
         async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
-            resp = await client.post(f"{target}/api/relay/pairing/claim", json=payload)
+            resp = await client.post(
+                f"{target}/api/relay/devices/bind",
+                headers={"x-server-token": key},
+                json=payload,
+            )
     except Exception as exc:  # noqa: BLE001
-        raise PairingError(f"连接云端配对服务失败: {exc}", status_code=502, code="PAIRING_UNREACHABLE") from exc
+        raise PairingError(f"连接云端绑定服务失败: {exc}", status_code=502, code="PAIRING_UNREACHABLE") from exc
     if resp.status_code != 200:
         message, code = _extract_error(resp)
         raise PairingError(message, status_code=resp.status_code, code=code)
@@ -100,12 +104,13 @@ async def claim_pairing(
     new_cfg = update_relay_config(
         server_url=target,
         enabled=True,
+        server_token="",
         paired=True,
         account_id=str(account.get("id") or ""),
         account_name=str(account.get("name") or ""),
         device_name=str(device.get("device_name") or chosen_name)[:120],
         device_gen=int(device.get("auth_gen") or 0),
-        inference_granted=bool(grants.get("inference")),
+        inference_granted=False,
         sync_granted=bool(grants.get("sync")),
         paired_at=str(device.get("paired_at") or ""),
     )
@@ -116,7 +121,7 @@ async def claim_pairing(
             "device_id": identity["device_id"],
             "device_name": new_cfg.device_name,
             "auth_gen": new_cfg.device_gen,
-            "grants": {"sync": new_cfg.sync_granted, "inference": new_cfg.inference_granted},
+            "grants": {"sync": new_cfg.sync_granted, "inference": False},
         },
         "supported_protocols": data.get("supported_protocols") or {},
     }
@@ -157,7 +162,7 @@ async def refresh_pairing_state() -> dict[str, Any]:
         account_name=str(account.get("name") or cfg.account_name),
         device_name=str(device.get("device_name") or cfg.device_name),
         device_gen=int(device.get("auth_gen") or cfg.device_gen),
-        inference_granted=bool(grants.get("inference")),
+        inference_granted=False,
         sync_granted=bool(grants.get("sync")),
     )
     return {
@@ -167,7 +172,7 @@ async def refresh_pairing_state() -> dict[str, Any]:
             "device_id": identity["device_id"],
             "device_name": new_cfg.device_name,
             "auth_gen": new_cfg.device_gen,
-            "grants": {"sync": new_cfg.sync_granted, "inference": new_cfg.inference_granted},
+            "grants": {"sync": new_cfg.sync_granted, "inference": False},
         },
         "account": {"id": new_cfg.account_id, "name": new_cfg.account_name},
     }

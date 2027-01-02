@@ -21,18 +21,9 @@ from learnflow_core.workspace import WorkspaceError
 from server.admin_db import now_iso
 from server.tenant_config import (
     LLMRuntimeConfig,
-    LocalNodeOfflineError,
     ModelNotConfiguredError,
 )
 from server.tenant_db import tenant_engine_pool
-from server.tunnel import (
-    InferenceDisconnectedError,
-    InferenceError,
-    InferenceRemoteError,
-    InferenceTimeoutError,
-    InferenceUnavailableError,
-    tunnel_manager,
-)
 
 logger = logging.getLogger("server.model_client")
 
@@ -127,24 +118,8 @@ class ModelCaller:
         return tenant_engine_pool.session(self.user_id, expected_session_gen=expected)
 
     def _resolve_route(self) -> str:
-        """在发起上游调用前解析 cloud/local/auto 路由（隐私约定：local 离线不转云）。"""
-        mode = (self.config.ai_mode or "cloud").strip().lower()
+        """网页端永远只走云端模型；未配置云端模型直接报错。"""
         cloud_ready = bool(self.config.cloud_configured or self.config.configured)
-        local_ready = tunnel_manager.has_inference_node(self.user_id)
-        if mode == "local":
-            if local_ready:
-                return "local"
-            raise LocalNodeOfflineError(
-                "本地推理节点未连接或未授权推理；当前设置为 local，不会将内容改发云端模型"
-            )
-        if mode == "auto":
-            if local_ready:
-                return "local"
-            if cloud_ready:
-                return "cloud"
-            raise ModelNotConfiguredError(
-                "本地 AI 节点未连接或未授权推理，且当前账号未配置云端大模型。"
-            )
         if not cloud_ready:
             raise ModelNotConfiguredError(
                 "尚未配置云端模型，请先在「设置」页填写 Base URL、API Key 和模型名"
@@ -152,58 +127,7 @@ class ModelCaller:
         return "cloud"
 
     def _attempt_model_name(self, route: str) -> str:
-        if route == "local":
-            return "local-node"
         return self.config.model
-
-    @staticmethod
-    def _map_inference_error(exc: Exception) -> ModelError:
-        if isinstance(exc, InferenceError):
-            code = str(getattr(exc, "code", "") or "")
-            message = str(getattr(exc, "message", "") or str(exc))
-            detail = str(getattr(exc, "detail", "") or "")
-            if isinstance(exc, InferenceRemoteError):
-                if code == "LLM_AUTH_ERROR":
-                    return ModelAuthError(message or "本地模型鉴权失败", detail)
-                if code == "LLM_RATE_LIMIT":
-                    return ModelRateLimitError(message or "本地模型限流或额度不足", detail)
-                if code == "LLM_CONNECTION_ERROR":
-                    return ModelConnectionError(message or "本地模型连接失败", detail)
-                return ModelServiceError(message or "本地推理失败", detail or code)
-            if isinstance(exc, (InferenceDisconnectedError, InferenceTimeoutError, InferenceUnavailableError)):
-                return ModelConnectionError(
-                    message or "本地推理节点连接中断或超时，结果未知（不会自动重放）",
-                    detail or code,
-                )
-            return ModelServiceError(message or "本地推理失败", detail or code)
-        return ModelServiceError("本地推理调用异常", str(exc))
-
-    def _local_inference_payload(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        json_mode: bool = False,
-        temperature: Optional[float] = 0.7,
-        max_tokens: Optional[int] = None,
-        tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "messages": list(messages),
-            "stream": True,
-            "scene": self.config.scene or "chat",
-        }
-        if json_mode:
-            payload["json_mode"] = True
-        if temperature is not None:
-            payload["temperature"] = temperature
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
-        if tools:
-            payload["tools"] = tools
-            if tool_choice is not None:
-                payload["tool_choice"] = tool_choice
-        return payload
 
     async def _start_attempt(
         self, attempt_id: str, started_at: str, *, model: Optional[str] = None
@@ -276,93 +200,6 @@ class ModelCaller:
             # 账号禁用/删除或引擎关闭期间，attempt 收尾失败不得吞掉原始调用异常
             logger.warning("更新模型调用记录失败：%s", attempt_id, exc_info=True)
 
-    async def _call_local(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        json_mode: bool = False,
-        temperature: Optional[float] = 0.7,
-        max_tokens: Optional[int] = None,
-    ) -> str:
-        attempt_id = _new_attempt_id()
-        started_at = now_iso()
-        t0 = time.perf_counter()
-        await self._start_attempt(attempt_id, started_at, model=self._attempt_model_name("local"))
-        prompt_estimate = estimate_prompt_tokens(messages)
-        payload = self._local_inference_payload(
-            messages,
-            json_mode=json_mode,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        content_parts: list[str] = []
-        usage: dict[str, Any] = {}
-        usage_estimated = True
-        try:
-            async for event in tunnel_manager.dispatch_inference(
-                user_id=self.user_id, payload=payload, timeout=180.0
-            ):
-                etype = event.get("type")
-                if etype == "delta":
-                    content_parts.append(str(event.get("text") or ""))
-                elif etype == "usage":
-                    if isinstance(event.get("usage"), dict):
-                        usage = event["usage"]
-                elif etype == "end":
-                    if isinstance(event.get("usage"), dict) and event["usage"]:
-                        usage = event["usage"]
-                    usage_estimated = bool(event.get("usage_estimated"))
-                    if event.get("content"):
-                        # 桌面端可能只发最终完整内容（非增量兼容），避免重复拼接
-                        if not content_parts:
-                            content_parts.append(str(event.get("content") or ""))
-            content = "".join(content_parts)
-            actual_prompt = _to_nonneg_int(usage.get("prompt_tokens"))
-            actual_completion = _to_nonneg_int(usage.get("completion_tokens"))
-            if actual_prompt is None or actual_completion is None:
-                prompt_tokens = actual_prompt if actual_prompt is not None else prompt_estimate
-                completion_tokens = (
-                    actual_completion if actual_completion is not None else estimate_tokens(content)
-                )
-                estimated = True
-            else:
-                prompt_tokens = actual_prompt
-                completion_tokens = actual_completion
-                estimated = usage_estimated if usage else False
-            await self._finish_attempt(
-                attempt_id,
-                status="ok",
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                usage_estimated=estimated,
-                error=None,
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-            )
-            return content
-        except asyncio.CancelledError:
-            await self._finish_attempt(
-                attempt_id,
-                status="cancelled",
-                prompt_tokens=prompt_estimate,
-                completion_tokens=estimate_tokens("".join(content_parts)),
-                usage_estimated=True,
-                error="本地推理被取消（结果未知）",
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-            )
-            raise
-        except Exception as exc:  # noqa: BLE001
-            mapped = self._map_inference_error(exc)
-            await self._finish_attempt(
-                attempt_id,
-                status="failed",
-                prompt_tokens=prompt_estimate,
-                completion_tokens=0,
-                usage_estimated=True,
-                error=mapped.message + (f"（{mapped.detail}）" if mapped.detail else ""),
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-            )
-            raise mapped from exc
-
     async def call(
         self,
         messages: list[dict[str, Any]],
@@ -371,15 +208,8 @@ class ModelCaller:
         temperature: Optional[float] = 0.7,
         max_tokens: Optional[int] = None,
     ) -> str:
-        """执行一次上游请求并返回文本内容（不含业务重试）。"""
+        """执行一次云端上游请求并返回文本内容（不含业务重试）。"""
         route = self._resolve_route()
-        if route == "local":
-            return await self._call_local(
-                messages,
-                json_mode=json_mode,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
         attempt_id = _new_attempt_id()
         started_at = now_iso()
         t0 = time.perf_counter()
@@ -396,6 +226,8 @@ class ModelCaller:
             payload["max_tokens"] = max_tokens
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if self.config.reasoning_effort:
+            payload["reasoning_effort"] = self.config.reasoning_effort
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
@@ -409,11 +241,23 @@ class ModelCaller:
         try:
             resp = await client.post(url, headers=headers, json=payload)
             response_text = resp.text
+            if (
+                resp.status_code in (400, 422)
+                and "reasoning_effort" in response_text.lower()
+                and "reasoning_effort" in payload
+            ):
+                payload.pop("reasoning_effort", None)
+                resp = await client.post(url, headers=headers, json=payload)
+                response_text = resp.text
             if resp.status_code != 200:
                 # 上游可能回显请求头、密钥或用户原文，任务记录只保留状态和已知错误类别。
                 err = f"上游模型返回 HTTP {resp.status_code}"
-                if resp.status_code in (400, 422) and "response_format" in response_text.lower():
-                    err += " (response_format)"
+                lowered = response_text.lower()
+                if resp.status_code in (400, 422):
+                    for token in ("reasoning_effort", "response_format"):
+                        if token in lowered:
+                            err += f" ({token})"
+                            break
                 if resp.status_code in (401, 403):
                     raise ModelAuthError(
                         "LLM 服务鉴权失败，请检查 API Key 是否正确。", err
@@ -552,6 +396,22 @@ class ModelCaller:
                 await client.aclose()
             except Exception:  # noqa: BLE001
                 pass
+
+    async def call_text(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        json_mode: bool = False,
+        temperature: Optional[float] = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        """兼容别名：非流式文本调用。"""
+        return await self.call(
+            messages,
+            json_mode=json_mode,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
 
     async def _stream_upstream(
         self,
@@ -802,134 +662,22 @@ class ModelCaller:
     def _raise_http_status(status_code: int, response_text: str) -> None:
         err = f"上游模型返回 HTTP {status_code}"
         lowered = (response_text or "").lower()
-        for token in ("response_format", "stream_options", "tool_choice", "tools"):
-            if token in lowered:
-                err += f" ({token})"
-                break
+        if status_code in (400, 422):
+            for token in (
+                "reasoning_effort",
+                "response_format",
+                "stream_options",
+                "tool_choice",
+                "tools",
+            ):
+                if token in lowered:
+                    err += f" ({token})"
+                    break
         if status_code in (401, 403):
             raise ModelAuthError("LLM 服务鉴权失败，请检查 API Key 是否正确。", err)
         if status_code == 429:
             raise ModelRateLimitError("LLM 服务限流或额度不足，请稍后重试。", err)
         raise ModelServiceError("LLM 服务返回错误，请稍后重试或更换模型。", err)
-
-    async def _stream_local(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | None = None,
-        temperature: Optional[float] = 0.7,
-        max_tokens: Optional[int] = None,
-    ):
-        attempt_id = _new_attempt_id()
-        started_at = now_iso()
-        t0 = time.perf_counter()
-        await self._start_attempt(attempt_id, started_at, model=self._attempt_model_name("local"))
-        prompt_estimate = estimate_prompt_tokens(messages)
-        payload = self._local_inference_payload(
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            tools=tools,
-            tool_choice=tool_choice,
-        )
-        content_parts: list[str] = []
-        usage: dict[str, Any] = {}
-        usage_estimated = True
-        finished = False
-        try:
-            async for event in tunnel_manager.dispatch_inference(
-                user_id=self.user_id, payload=payload, timeout=180.0
-            ):
-                etype = event.get("type")
-                if etype == "delta":
-                    text = str(event.get("text") or "")
-                    if text:
-                        content_parts.append(text)
-                        yield {"type": "delta", "text": text}
-                elif etype == "usage":
-                    if isinstance(event.get("usage"), dict):
-                        usage = event["usage"]
-                elif etype == "end":
-                    if isinstance(event.get("usage"), dict) and event["usage"]:
-                        usage = event["usage"]
-                    usage_estimated = bool(event.get("usage_estimated"))
-                    if not content_parts and event.get("content"):
-                        content_parts.append(str(event.get("content") or ""))
-                    content = "".join(content_parts)
-                    tool_calls = event.get("tool_calls") if isinstance(event.get("tool_calls"), list) else []
-                    if not content.strip() and not tool_calls:
-                        raise ModelServiceError("本地推理返回空输出，回复未完成")
-                    actual_prompt = _to_nonneg_int(usage.get("prompt_tokens"))
-                    actual_completion = _to_nonneg_int(usage.get("completion_tokens"))
-                    if actual_prompt is None or actual_completion is None:
-                        prompt_tokens = actual_prompt if actual_prompt is not None else prompt_estimate
-                        completion_source = content
-                        if tool_calls:
-                            completion_source += json.dumps(tool_calls, ensure_ascii=False)
-                        completion_tokens = (
-                            actual_completion
-                            if actual_completion is not None
-                            else estimate_tokens(completion_source)
-                        )
-                        estimated = True
-                    else:
-                        prompt_tokens = actual_prompt
-                        completion_tokens = actual_completion
-                        estimated = usage_estimated if usage else False
-                    await self._finish_attempt(
-                        attempt_id,
-                        status="ok",
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        usage_estimated=estimated,
-                        error=None,
-                        duration_ms=int((time.perf_counter() - t0) * 1000),
-                    )
-                    finished = True
-                    yield {"type": "message_end", "content": content, "tool_calls": tool_calls}
-                    return
-            if not finished:
-                raise ModelServiceError("本地推理流意外结束，回复未完成")
-        except asyncio.CancelledError:
-            await self._finish_attempt(
-                attempt_id,
-                status="cancelled",
-                prompt_tokens=prompt_estimate,
-                completion_tokens=estimate_tokens("".join(content_parts)),
-                usage_estimated=True,
-                error="本地推理被取消（结果未知）",
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-            )
-            finished = True
-            raise
-        except Exception as exc:  # noqa: BLE001
-            mapped = self._map_inference_error(exc)
-            await self._finish_attempt(
-                attempt_id,
-                status="failed",
-                prompt_tokens=prompt_estimate,
-                completion_tokens=0,
-                usage_estimated=True,
-                error=mapped.message + (f"（{mapped.detail}）" if mapped.detail else ""),
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-            )
-            finished = True
-            raise mapped from exc
-        finally:
-            if not finished:
-                try:
-                    await self._finish_attempt(
-                        attempt_id,
-                        status="cancelled",
-                        prompt_tokens=prompt_estimate,
-                        completion_tokens=estimate_tokens("".join(content_parts)),
-                        usage_estimated=True,
-                        error="本地推理流提前关闭（结果未知）",
-                        duration_ms=int((time.perf_counter() - t0) * 1000),
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
 
     async def stream_chat(
         self,
@@ -941,17 +689,7 @@ class ModelCaller:
         max_tokens: Optional[int] = None,
     ):
         """流式调用（支持原生 Tool Calling），每个上游请求独立记录 attempt。"""
-        route = self._resolve_route()
-        if route == "local":
-            async for ev in self._stream_local(
-                messages,
-                tools=tools,
-                tool_choice=tool_choice,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            ):
-                yield ev
-            return
+        self._resolve_route()
         base_payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": list(messages),
@@ -966,6 +704,8 @@ class ModelCaller:
             base_payload["tools"] = tools
             if tool_choice is not None:
                 base_payload["tool_choice"] = tool_choice
+        if self.config.reasoning_effort:
+            base_payload["reasoning_effort"] = self.config.reasoning_effort
 
         prompt_estimate = estimate_prompt_tokens(messages)
         payload = dict(base_payload)
@@ -979,9 +719,13 @@ class ModelCaller:
                     yield ev
                 return
             except ModelServiceError as exc:
-                if emitted or fallbacks >= 2:
+                if emitted or fallbacks >= 4:
                     raise
                 detail = ((exc.detail or "") + " " + str(exc)).lower()
+                if "reasoning_effort" in detail and "reasoning_effort" in payload:
+                    payload.pop("reasoning_effort", None)
+                    fallbacks += 1
+                    continue
                 if "stream_options" in detail and "stream_options" in payload:
                     payload.pop("stream_options", None)
                     fallbacks += 1
@@ -999,6 +743,25 @@ class ModelCaller:
                     fallbacks += 1
                     continue
                 raise
+
+    async def stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        temperature: Optional[float] = 0.7,
+        max_tokens: Optional[int] = None,
+    ):
+        """兼容别名：流式 Tool Calling 调用。"""
+        async for ev in self.stream_chat(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        ):
+            yield ev
 
     async def call_json(
         self,

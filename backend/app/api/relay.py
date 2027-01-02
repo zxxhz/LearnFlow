@@ -24,7 +24,7 @@ from app.services.relay.config import (
 from app.services.relay.device import device_identity_public
 from app.services.relay.pairing import (
     PairingError,
-    claim_pairing,
+    bind_device,
     refresh_pairing_state,
     unpair_local,
 )
@@ -48,13 +48,13 @@ class UpdateRelayConfigRequest(BaseModel):
     server_token: str | None = Field(default=None, description="云端鉴权 Token")
     token: str | None = Field(default=None, description="别名：云端鉴权 Token")
     auto_sync: bool | None = Field(default=None, description="是否开启自动同步")
-    ai_mode: str | None = Field(default=None, description="AI模式: auto | local | cloud")
+    ai_mode: str | None = Field(default=None, description="AI模式: local | cloud")
 
 
 class AIModeRequest(BaseModel):
     """设置 AI 模式请求体。"""
 
-    ai_mode: str = Field(description="AI执行偏好模式: auto (智能回退) | local (本地节点) | cloud (云端服务)")
+    ai_mode: str = Field(description="AI执行偏好模式: local (本机模型) | cloud (云端服务端代理)")
 
 
 class TestConnectionRequest(BaseModel):
@@ -65,10 +65,10 @@ class TestConnectionRequest(BaseModel):
     token: str | None = Field(default=None, description="别名：鉴权 Token")
 
 
-class PairingClaimRequest(BaseModel):
-    """本机管理员提交账号签发的一次性配对码完成首次配对。"""
+class DeviceBindRequest(BaseModel):
+    """本机管理员提交账号访问密钥一次性直绑本机设备。"""
 
-    pairing_code: str = Field(min_length=8, max_length=256)
+    access_key: str = Field(min_length=1, max_length=512)
     server_url: str | None = Field(default=None, description="可选覆盖云端服务器地址")
     device_name: str | None = Field(default=None, max_length=120)
 
@@ -155,8 +155,9 @@ async def update_config(body: UpdateRelayConfigRequest) -> dict[str, Any]:
         updates["auto_sync"] = body.auto_sync
     if body.ai_mode is not None:
         mode = body.ai_mode.strip().lower()
-        if mode in ("auto", "local", "cloud"):
-            updates["ai_mode"] = mode
+        if mode not in ("local", "cloud"):
+            raise HTTPException(status_code=400, detail="ai_mode 仅支持 local 或 cloud")
+        updates["ai_mode"] = mode
 
     new_cfg = update_relay_config(**updates)
     logger.info("中转配置已更新: enabled=%s, server=%s, ai_mode=%s", new_cfg.enabled, new_cfg.server_url, new_cfg.ai_mode)
@@ -187,12 +188,12 @@ async def get_pairing_status() -> dict[str, Any]:
     }
 
 
-@router.post("/pairing/claim")
-async def claim_device_pairing(body: PairingClaimRequest) -> dict[str, Any]:
-    """使用账号配对码完成首次配对；同步/推理授权由账号侧分别显式开启（默认关闭）。"""
+@router.post("/devices/bind")
+async def bind_local_device(body: DeviceBindRequest) -> dict[str, Any]:
+    """使用账号访问密钥一次性直绑本机设备；默认同步开启、推理关闭，绑定后丢弃访问密钥。"""
     try:
-        result = await claim_pairing(
-            body.pairing_code,
+        result = await bind_device(
+            body.access_key,
             server_url=body.server_url,
             device_name=body.device_name,
         )

@@ -1,10 +1,10 @@
-// 桌面本机管理员设置：配对码 + 服务器地址配对、连接/授权状态、手动/自动同步、
+// 桌面本机管理员设置：访问密钥 + 服务器地址直绑本机、连接/授权状态、手动/自动同步、
 // 换账号/服务器显式确认（不自动合入新账号）与同步冲突处理。
 // 仅由桌面壳（local_admin）渲染；局域网/本机浏览器不展示、不调用这些管理接口。
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  claimRelayPairing,
+  bindRelayDevice,
   getRelayPairingStatus,
   refreshRelayPairing,
   runRelaySync,
@@ -21,9 +21,8 @@ import SyncConflictPanel from "./SyncConflictPanel";
 
 
 const AI_MODE_OPTIONS: { mode: RelayAiMode; label: string; desc: string }[] = [
-  { mode: "cloud", label: "云端模式", desc: "使用云端服务端模型" },
-  { mode: "local", label: "本地节点", desc: "仅使用本机推理，离线不转云" },
-  { mode: "auto", label: "智能自动", desc: "本地在线优先本地，否则云端" },
+  { mode: "local", label: "桌面端（默认）", desc: "使用本机配置的模型" },
+  { mode: "cloud", label: "服务端", desc: "使用已绑定服务器的云端模型" },
 ];
 
 function normalizeUrl(url: string): string {
@@ -46,10 +45,10 @@ function statusLabel(status?: string): { text: string; color: "gray" | "green" |
 export default function DesktopRelayPairingCard() {
   const qc = useQueryClient();
   const [serverUrl, setServerUrl] = useState("");
-  const [pairingCode, setPairingCode] = useState("");
+  const [accessKey, setAccessKey] = useState("");
   const [deviceName, setDeviceName] = useState("");
-  const [confirmClaim, setConfirmClaim] = useState<{
-    pairing_code: string;
+  const [confirmBind, setConfirmBind] = useState<{
+    access_key: string;
     server_url: string;
     device_name?: string;
   } | null>(null);
@@ -76,10 +75,7 @@ export default function DesktopRelayPairingCard() {
 
   const cfg: RelayConfig | undefined = pairingData?.status;
   const paired = Boolean(cfg?.paired);
-  const grants = {
-    sync: Boolean(cfg?.grants?.sync),
-    inference: Boolean(cfg?.grants?.inference),
-  };
+  const syncGranted = Boolean(cfg?.grants?.sync);
   const conn = statusLabel(cfg?.status);
   const identityId = pairingData?.device_identity?.device_id || cfg?.device_id || "";
 
@@ -92,13 +88,13 @@ export default function DesktopRelayPairingCard() {
     setDeviceName((prev) => prev || cfg.device_name || "");
   }, [cfg]);
 
-  const claimMutation = useMutation({
-    mutationFn: (vars: { pairing_code: string; server_url: string; device_name?: string }) =>
-      claimRelayPairing(vars),
+  const bindMutation = useMutation({
+    mutationFn: (vars: { access_key: string; server_url: string; device_name?: string }) =>
+      bindRelayDevice(vars),
     onSuccess: (result, vars) => {
       setActionError("");
-      setConfirmClaim(null);
-      setPairingCode("");
+      setConfirmBind(null);
+      setAccessKey("");
       const prevPaired = Boolean(cfg?.paired);
       const prevAccount = cfg?.account?.id || "";
       const prevServer = normalizeUrl(cfg?.server_url || "");
@@ -118,15 +114,13 @@ export default function DesktopRelayPairingCard() {
       qc.invalidateQueries({ queryKey: ["relay-pairing-status"] });
       qc.invalidateQueries({ queryKey: ["relay-config"] });
       qc.invalidateQueries({ queryKey: ["relay-status"] });
-      showToast(
-        "✅ 配对成功。模型推理与数据同步授权默认关闭，请到 Web 设置页分别开启后再同步"
-      );
+      showToast("✅ 绑定成功，已默认开启数据同步");
     },
     onError: (err) => {
       const info = apiErrorInfo(err);
-      setConfirmClaim(null);
+      setConfirmBind(null);
       setActionError(info.message);
-      showToast(`❌ 配对失败：${info.message}`);
+      showToast(`❌ 绑定失败：${info.message}`);
     },
   });
 
@@ -202,12 +196,12 @@ export default function DesktopRelayPairingCard() {
       setActionError("");
       qc.invalidateQueries({ queryKey: ["relay-pairing-status"] });
       qc.invalidateQueries({ queryKey: ["relay-config"] });
-      showToast(`本机 AI 模式已切换为 ${AI_MODE_OPTIONS.find((m) => m.mode === mode)?.label || mode}`);
+      showToast(`AI 执行位置已切换为 ${AI_MODE_OPTIONS.find((m) => m.mode === mode)?.label || mode}`);
     },
     onError: (err) => {
       const info = apiErrorInfo(err);
       setActionError(info.message);
-      showToast(`❌ 保存 AI 模式失败：${info.message}`);
+      showToast(`❌ 保存 AI 执行位置失败：${info.message}`);
     },
   });
 
@@ -246,12 +240,12 @@ export default function DesktopRelayPairingCard() {
     },
   });
 
-  const beginClaim = () => {
+  const beginBind = () => {
     setActionError("");
-    const code = pairingCode.trim();
+    const key = accessKey.trim();
     const url = serverUrl.trim();
-    if (!code) {
-      setActionError("请输入配对码");
+    if (!key) {
+      setActionError("请输入访问密钥");
       return;
     }
     if (!url) {
@@ -259,14 +253,14 @@ export default function DesktopRelayPairingCard() {
       return;
     }
     const payload = {
-      pairing_code: code,
+      access_key: key,
       server_url: url,
       ...(deviceName.trim() ? { device_name: deviceName.trim() } : {}),
     };
     if (paired) {
-      setConfirmClaim(payload);
+      setConfirmBind(payload);
     } else {
-      claimMutation.mutate(payload);
+      bindMutation.mutate(payload);
     }
   };
 
@@ -301,9 +295,9 @@ export default function DesktopRelayPairingCard() {
   }
 
   const syncDisabledReason = !paired
-    ? "请先完成配对"
-    : !grants.sync
-    ? "设备尚未获得数据同步授权，请到 Web 设置页开启"
+    ? "请先完成绑定"
+    : !syncGranted
+    ? "设备尚未获得数据同步授权，可在 Web 设置页「配对设备与授权」中开启"
     : cfg?.status !== "connected"
     ? "尚未连接到云端服务器"
     : cfg?.sync_protocol !== "lf-sync/1"
@@ -319,8 +313,8 @@ export default function DesktopRelayPairingCard() {
               <span>☁️</span> 设备配对与同步
             </h2>
             <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              使用 Web 设置页签发的一次性配对码绑定本机；配对后需在 Web 端分别开启模型推理与数据同步授权。
-              本机不保存账号访问密钥，设备密钥仅保存在本机固定设备身份文件中。
+              使用管理后台生成的访问密钥（lfk_…）一次性绑定本机；绑定后立即丢弃该密钥，不在本机保存。
+              默认开启数据同步。设备密钥仅保存在本机固定设备身份文件中。
             </p>
           </div>
           <Badge color={conn.color}>{conn.text}</Badge>
@@ -370,21 +364,9 @@ export default function DesktopRelayPairingCard() {
               {cfg?.paired_at ? ` · 配对时间 ${formatSyncTime(cfg.paired_at)}` : ""}
             </span>
             <span>
-              模型推理授权：
-              {paired ? (
-                grants.inference ? (
-                  <span className="font-medium text-green-600 dark:text-green-400">已开启</span>
-                ) : (
-                  <span className="font-medium text-amber-600 dark:text-amber-400">未开启</span>
-                )
-              ) : (
-                "—"
-              )}
-            </span>
-            <span>
               数据同步授权：
               {paired ? (
-                grants.sync ? (
+                syncGranted ? (
                   <span className="font-medium text-green-600 dark:text-green-400">已开启</span>
                 ) : (
                   <span className="font-medium text-amber-600 dark:text-amber-400">未开启</span>
@@ -403,22 +385,22 @@ export default function DesktopRelayPairingCard() {
             连接错误：{cfg.last_error}
           </div>
         )}
-        {paired && !grants.sync && (
+        {paired && !syncGranted && (
           <div className="mt-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 p-2.5 text-xs text-amber-800 dark:text-amber-300">
-            本机已配对但尚未获得数据同步授权：请到 Web 设置页「配对设备与授权」中开启本设备的「数据同步授权」，
+            本机已绑定但尚未获得数据同步授权：可在 Web 设置页「配对设备与授权」中开启本设备的「数据同步授权」，
             然后点击下方「刷新授权状态」。
           </div>
         )}
 
-        {/* 配对表单 */}
+        {/* 绑定表单 */}
         <div className="mt-4 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-850/80 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-sm font-semibold text-gray-900 dark:text-gray-100">
-                {paired ? "重新配对 / 更换账号或服务器" : "使用配对码配对"}
+                {paired ? "重新绑定 / 更换账号或服务器" : "使用访问密钥绑定"}
               </div>
               <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                在 Web 设置页生成一次性配对码，填写服务器地址后配对；重新配对会重置本机授权状态，
+                填写服务器地址与管理后台生成的访问密钥即可绑定本机；重新绑定会重置为默认授权（开启数据同步），
                 不会自动把本机数据合入新账号。
               </p>
             </div>
@@ -458,13 +440,13 @@ export default function DesktopRelayPairingCard() {
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-300">
-                一次性配对码 <span className="text-red-500">*</span>
+                访问密钥（lfk_…） <span className="text-red-500">*</span>
               </label>
               <Input
-                type="text"
-                value={pairingCode}
-                onChange={(e) => setPairingCode(e.target.value)}
-                placeholder="lfp_…"
+                type="password"
+                value={accessKey}
+                onChange={(e) => setAccessKey(e.target.value)}
+                placeholder="lfk_…"
                 autoComplete="off"
               />
             </div>
@@ -483,21 +465,21 @@ export default function DesktopRelayPairingCard() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button
-              disabled={claimMutation.isPending || !pairingCode.trim() || !serverUrl.trim()}
-              onClick={beginClaim}
+              disabled={bindMutation.isPending || !accessKey.trim() || !serverUrl.trim()}
+              onClick={beginBind}
             >
-              {claimMutation.isPending ? (
+              {bindMutation.isPending ? (
                 <>
-                  <Spinner className="h-3.5 w-3.5" /> 配对中…
+                  <Spinner className="h-3.5 w-3.5" /> 绑定中…
                 </>
               ) : paired ? (
-                "重新配对"
+                "重新绑定"
               ) : (
-                "配对"
+                "绑定"
               )}
             </Button>
             <span className="text-[11px] text-gray-400 dark:text-gray-500">
-              配对成功后授权默认关闭，请到 Web 设置页开启对应授权。
+              绑定后默认开启数据同步；访问密钥不会保存在本机。
             </span>
           </div>
         </div>
@@ -557,15 +539,15 @@ export default function DesktopRelayPairingCard() {
           </Button>
         </div>
 
-        {/* 本机 AI 偏好（保留旧设置入口，与 Web 账号级 AI 模式互不替代） */}
+        {/* 本机 AI 执行位置：桌面端本机模型 / 已绑定服务端的云端模型 */}
         <div className="mt-4 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-850/80 p-4">
-          <div className="text-sm font-semibold text-gray-900 dark:text-gray-100">本机 AI 偏好</div>
+          <div className="text-sm font-semibold text-gray-900 dark:text-gray-100">AI 执行位置</div>
           <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-            仅保存本机配置；云端账号的 AI 执行模式（cloud/local/auto）以 Web 设置页保存的租户设置为准。
+            桌面端默认使用本机配置的模型；切到服务端后使用已绑定服务器的云端模型。网页端始终使用账号配置的云端模型。
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
             {AI_MODE_OPTIONS.map((opt) => {
-              const active = (cfg?.ai_mode || "cloud") === opt.mode;
+              const active = (cfg?.ai_mode || "local") === opt.mode;
               return (
                 <button
                   key={opt.mode}
@@ -599,19 +581,19 @@ export default function DesktopRelayPairingCard() {
       )}
 
       <ConfirmDialog
-        open={confirmClaim !== null}
-        title="确认重新配对"
-        message="重新配对会切换本机当前绑定的账号或服务器，并重置模型推理/数据同步授权。本机学习数据不会自动合入新账号；后续手动同步时仍需再次确认，如原账号还有未处理冲突需先切回原账号处理。确定继续？"
-        confirmText="确认重新配对"
-        onCancel={() => setConfirmClaim(null)}
+        open={confirmBind !== null}
+        title="确认重新绑定"
+        message="重新绑定会切换本机当前绑定的账号或服务器，并重置为默认授权（开启数据同步）。本机学习数据不会自动合入新账号；后续手动同步时仍需再次确认，如原账号还有未处理冲突需先切回原账号处理。确定继续？"
+        confirmText="确认重新绑定"
+        onCancel={() => setConfirmBind(null)}
         onConfirm={() => {
-          if (confirmClaim) claimMutation.mutate(confirmClaim);
+          if (confirmBind) bindMutation.mutate(confirmBind);
         }}
       />
       <ConfirmDialog
         open={confirmUnpair}
         title="解除本机配对"
-        message="解除后本机将停止连接云端，模型推理与数据同步授权在本机失效；固定设备身份保留。云端设备记录不会自动撤销，如需彻底撤销请在 Web 设置页操作。确定解除？"
+        message="解除后本机将停止连接云端，数据同步在本机失效；固定设备身份保留。云端设备记录不会自动撤销，如需彻底撤销请在 Web 设置页操作。确定解除？"
         confirmText="解除配对"
         onCancel={() => setConfirmUnpair(false)}
         onConfirm={() => unpairMutation.mutate()}

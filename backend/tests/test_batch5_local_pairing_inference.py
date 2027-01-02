@@ -88,14 +88,14 @@ class FakeCloud:
             time.sleep(0.02)
         assert self.server.started
 
-    def reset(self, *, pair_code: str = "lfp_local_test_code_123456", device=None) -> None:
+    def reset(self, *, access_key: str = "lfk_local_test_access_key_123456", device=None) -> None:
         with self.lock:
             self.received.clear()
         self.ws = None
         self.registered.clear()
         self.hello_done.clear()
         self.state = {
-            "pair_code": pair_code,
+            "access_key": access_key,
             "device": device,
             "account": {"id": "acc_local_1", "name": "本地测试账号"},
         }
@@ -107,23 +107,30 @@ class FakeCloud:
     def _build_app(self) -> FastAPI:
         cloud = FastAPI()
 
-        @cloud.post("/api/relay/pairing/claim")
-        async def claim(request: Request):
+        @cloud.post("/api/relay/devices/bind")
+        async def bind_device(request: Request):
             body = await request.json()
             with self.lock:
-                code = self.state.get("pair_code")
-                if body.get("code") != code:
-                    return JSONResponse(status_code=404, content={"detail": {"code": "PAIRING_CODE_INVALID", "message": "配对码无效"}})
+                expected_key = self.state.get("access_key")
+                if not expected_key or request.headers.get("x-server-token") != expected_key:
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "无效的访问密钥 (Invalid Relay Key)"},
+                    )
+                if "access_key" in body or "code" in body:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"detail": {"code": "BIND_INVALID", "message": "绑定参数无效"}},
+                    )
                 device = {
                     "device_id": body["device_id"],
                     "device_secret": body["device_secret"],
                     "device_name": body.get("device_name") or "",
                     "auth_gen": 1,
-                    "grants": {"sync": False, "inference": False},
+                    "grants": {"sync": True, "inference": False},
                     "paired_at": "2027-01-01T00:00:00+00:00",
                 }
                 self.state["device"] = device
-                self.state["pair_code"] = None
                 return {
                     "ok": True,
                     "account": dict(self.state["account"]),
@@ -311,26 +318,35 @@ class LocalBatch5Tests(unittest.TestCase):
         )
         return device
 
-    def test_pairing_requires_local_admin_fixed_identity_and_default_grants_off(self) -> None:
+    def test_bind_requires_local_admin_fixed_identity_and_default_grants(self) -> None:
+        access_key = "lfk_local_test_access_key_123456"
         with self._client() as client:
             admin_headers = {DESKTOP_ADMIN_HEADER: ADMIN_TOKEN}
-            # 本机普通浏览器不能发起配对
+            # 本机普通浏览器不能发起绑定
             denied = client.post(
-                "/api/relay/pairing/claim",
-                json={"pairing_code": "lfp_local_test_code_123456"},
+                "/api/relay/devices/bind",
+                json={"access_key": access_key},
             )
             self.assertEqual(denied.status_code, 403, denied.text)
             self.assertEqual(denied.json()["code"], "ADMIN_SCOPE_REQUIRED")
             remote = self._client("192.168.1.50")
             self.assertIn(
                 remote.post(
-                    "/api/relay/pairing/claim",
+                    "/api/relay/devices/bind",
                     headers=admin_headers,
-                    json={"pairing_code": "lfp_local_test_code_123456"},
+                    json={"access_key": access_key},
                 ).status_code,
                 (401, 403),
             )
             remote.close()
+
+            # 旧本地配对码端点已移除
+            legacy = client.post(
+                "/api/relay/pairing/claim",
+                headers=admin_headers,
+                json={"pairing_code": "lfp_local_test_code_123456"},
+            )
+            self.assertIn(legacy.status_code, (404, 405), legacy.text)
 
             identity = load_or_create_device_identity()
             # 固定设备身份持久化；Windows 下设备密钥不得明文落盘
@@ -341,25 +357,34 @@ class LocalBatch5Tests(unittest.TestCase):
             self.assertEqual(load_or_create_device_identity()["device_id"], identity["device_id"])
             self.assertEqual(load_or_create_device_identity()["device_secret"], identity["device_secret"])
 
-            claimed = client.post(
-                "/api/relay/pairing/claim",
+            bound = client.post(
+                "/api/relay/devices/bind",
                 headers=admin_headers,
                 json={
-                    "pairing_code": "lfp_local_test_code_123456",
+                    "access_key": access_key,
                     "server_url": f"http://127.0.0.1:{self.cloud.port}",
                     "device_name": "书房电脑",
                 },
             )
-            self.assertEqual(claimed.status_code, 200, claimed.text)
-            body = claimed.json()
+            self.assertEqual(bound.status_code, 200, bound.text)
+            body = bound.json()
             self.assertTrue(body["ok"])
             self.assertTrue(body["paired"])
             self.assertEqual(body["account"]["id"], "acc_local_1")
-            self.assertEqual(body["grants"], {"sync": False, "inference": False})
+            self.assertEqual(body["grants"], {"sync": True, "inference": False})
             self.assertEqual(body["device_gen"], 1)
             self.assertNotIn(identity["device_secret"], json.dumps(body, ensure_ascii=False))
             self.assertNotIn("lfdv_", json.dumps(body, ensure_ascii=False))
-            # 配对后客户端真实回环连上云端并完成握手，授权仍默认关闭
+            self.assertNotIn(access_key, json.dumps(body, ensure_ascii=False))
+            # 访问密钥绝不落盘：server_token 为空，配置文件中不含 access_key
+            config_path = settings.data_dir / "relay_client_config.json"
+            self.assertTrue(config_path.is_file())
+            config_text = config_path.read_text(encoding="utf-8")
+            self.assertNotIn(access_key, config_text)
+            config_data = json.loads(config_text)
+            self.assertEqual(config_data["server_token"], "")
+            self.assertTrue(config_data["paired"])
+            # 绑定后客户端真实回环连上云端并完成握手；默认同步开启、推理关闭
             self.assertTrue(self.cloud.registered.wait(5.0))
             self.assertTrue(self.cloud.hello_done.wait(5.0))
             # 等待客户端记录握手结果
@@ -368,11 +393,12 @@ class LocalBatch5Tests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(relay_client.node_protocol, NODE_PROTOCOL_INFER_V1)
             self.assertEqual(relay_client.sync_protocol, SYNC_PROTOCOL_V1)
-            self.assertEqual(relay_client.server_grants, {"sync": False, "inference": False})
+            self.assertEqual(relay_client.server_grants, {"sync": True, "inference": False})
             status = client.get("/api/relay/status", headers=admin_headers).json()
             self.assertTrue(status["paired"])
-            self.assertEqual(status["grants"], {"sync": False, "inference": False})
+            self.assertEqual(status["grants"], {"sync": True, "inference": False})
             self.assertNotIn(identity["device_secret"], json.dumps(status, ensure_ascii=False))
+            self.assertNotIn(access_key, json.dumps(status, ensure_ascii=False))
 
             # 清除本地配置后固定设备身份不变
             save_relay_config(get_relay_config())
@@ -380,7 +406,7 @@ class LocalBatch5Tests(unittest.TestCase):
             self.assertTrue(identity_file.is_file())
             self.assertEqual(load_or_create_device_identity()["device_id"], identity["device_id"])
 
-            # 刷新授权状态（云端开启推理）
+            # 刷新授权状态：即使云端返回历史推理授权，桌面端也固定关闭
             with self.cloud.lock:
                 self.cloud.state["device"]["grants"] = {"sync": False, "inference": True}
                 self.cloud.state["device"]["auth_gen"] = 2
@@ -388,65 +414,20 @@ class LocalBatch5Tests(unittest.TestCase):
             self.assertEqual(refreshed.status_code, 200, refreshed.text)
             self.assertTrue(refreshed.json()["refresh"]["ok"])
             self.assertEqual(refreshed.json()["device_gen"], 2)
-            self.assertEqual(refreshed.json()["grants"], {"sync": False, "inference": True})
+            self.assertEqual(refreshed.json()["grants"], {"sync": False, "inference": False})
+            self.assertFalse(get_relay_config().inference_granted)
 
-    def test_real_loopback_ws_stream_cancel_error_legacy_reject_and_no_replay(self) -> None:
+    def test_receiver_ignores_infer_request_and_never_runs_local_model(self) -> None:
+        # 即使本地/云端历史配置仍带推理授权，客户端也绝不执行本机 LLM
         self._seed_paired_config(inference=True)
-        frames: list[dict] = []
+        model_called = {"count": 0}
 
         async def stream_ok(messages, options):
-            yield {"type": "delta", "text": "你好"}
-            yield {"type": "delta", "text": "世界"}
-            yield {"type": "message_end", "content": "你好世界", "tool_calls": []}
+            model_called["count"] += 1
+            yield {"type": "delta", "text": "不应执行"}
+            yield {"type": "message_end", "content": "不应执行", "tool_calls": []}
 
-        async def stream_slow(messages, options):
-            yield {"type": "delta", "text": "部分"}
-            await asyncio.sleep(10)
-            yield {"type": "message_end", "content": "不应到达", "tool_calls": []}
-
-        async def stream_error(messages, options):
-            raise LLMNotConfiguredError()
-            yield {"type": "delta", "text": ""}  # pragma: no cover
-
-        # 先直接测试 worker 拒绝旧 HTTP 帧与非法 payload
-        async def direct_worker_checks():
-            async def send(msg):
-                frames.append(msg)
-
-            await handle_inference_request(
-                send,
-                {"type": "request", "request_id": "legacy1", "method": "POST", "path": "/api/executions"},
-                authorized=True,
-            )
-            await handle_inference_request(
-                send,
-                {
-                    "type": "infer_request",
-                    "request_id": "bad1",
-                    "payload": {
-                        "messages": [{"role": "user", "content": "x"}],
-                        "method": "POST",
-                        "path": "/api/system",
-                    },
-                },
-                authorized=True,
-            )
-            await handle_inference_request(
-                send,
-                {
-                    "type": "infer_request",
-                    "request_id": "unauth1",
-                    "payload": {"messages": [{"role": "user", "content": "x"}]},
-                },
-                authorized=False,
-            )
-
-        asyncio.run(direct_worker_checks())
-        self.assertEqual(frames[0]["type"], "infer_error")
-        self.assertEqual(frames[0]["code"], "UNSUPPORTED_FRAME")
-        self.assertEqual(frames[1]["code"], "INVALID_INFERENCE_PAYLOAD")
-        self.assertEqual(frames[2]["code"], "INFERENCE_NOT_AUTHORIZED")
-
+        set_local_inference_stream_override(stream_ok)
         with self._client() as client:
             self.assertTrue(self.cloud.registered.wait(5.0))
             self.assertTrue(self.cloud.hello_done.wait(5.0))
@@ -454,60 +435,35 @@ class LocalBatch5Tests(unittest.TestCase):
             while time.time() < deadline and relay_client.node_protocol is None:
                 time.sleep(0.02)
             self.assertEqual(relay_client.node_protocol, NODE_PROTOCOL_INFER_V1)
+            self.assertEqual(relay_client.server_grants, {"sync": False, "inference": False})
 
-            # 1) 正常流式生成
-            set_local_inference_stream_override(stream_ok)
+            # 1) 收到 infer_request：回 NODE_INFERENCE_DISABLED，不调用本机模型
             self.cloud.send_frame({
                 "type": "infer_request",
-                "request_id": "req-ok",
+                "request_id": "req-disabled",
                 "device_gen": 1,
                 "payload": {"messages": [{"role": "user", "content": "hi"}], "stream": True},
             })
-            end = self.cloud.wait_received(lambda m: m.get("type") == "infer_end" and m.get("request_id") == "req-ok")
-            self.assertEqual(end["status"], "ok")
-            self.assertEqual(end["content"], "你好世界")
-            deltas = self.cloud.received_matching(
-                lambda m: m.get("type") == "infer_delta" and m.get("request_id") == "req-ok"
-            )
-            self.assertEqual("".join(d["text"] for d in deltas), "你好世界")
-            self.assertGreater(end["usage"]["completion_tokens"], 0)
-            self.assertGreater(end["usage"]["prompt_tokens"], 0)
-
-            # 2) 取消
-            set_local_inference_stream_override(stream_slow)
-            self.cloud.send_frame({
-                "type": "infer_request",
-                "request_id": "req-cancel",
-                "device_gen": 1,
-                "payload": {"messages": [{"role": "user", "content": "慢"}], "stream": True},
-            })
-            self.cloud.wait_received(
-                lambda m: m.get("type") == "infer_delta" and m.get("request_id") == "req-cancel"
-            )
-            self.cloud.send_frame({"type": "infer_cancel", "request_id": "req-cancel"})
-            cancelled = self.cloud.wait_received(
-                lambda m: m.get("request_id") == "req-cancel" and m.get("type") in ("infer_end", "infer_error")
-            )
-            if cancelled["type"] == "infer_end":
-                self.assertEqual(cancelled["status"], "cancelled")
-            else:
-                self.assertEqual(cancelled["code"], "CANCELLED")
-
-            # 3) 错误映射
-            set_local_inference_stream_override(stream_error)
-            self.cloud.send_frame({
-                "type": "infer_request",
-                "request_id": "req-err",
-                "device_gen": 1,
-                "payload": {"messages": [{"role": "user", "content": "err"}], "stream": True},
-            })
             err = self.cloud.wait_received(
-                lambda m: m.get("type") == "infer_error" and m.get("request_id") == "req-err"
+                lambda m: m.get("type") == "infer_error" and m.get("request_id") == "req-disabled"
             )
-            self.assertEqual(err["code"], "LLM_NOT_CONFIGURED")
+            self.assertEqual(err["code"], "NODE_INFERENCE_DISABLED")
+            time.sleep(0.2)
+            self.assertEqual(model_called["count"], 0)
+            self.assertEqual(
+                self.cloud.received_matching(
+                    lambda m: m.get("type") in ("infer_start", "infer_delta", "infer_end")
+                ),
+                [],
+            )
 
-            # 4) 旧 HTTP 请求帧被拒绝，不触发本地业务 HTTP
-            set_local_inference_stream_override(stream_ok)
+            # 2) infer_cancel 被忽略，连接保持可用
+            self.cloud.send_frame({"type": "infer_cancel", "request_id": "req-disabled"})
+            self.cloud.send_frame({"type": "ping", "timestamp": time.time()})
+            self.cloud.wait_received(lambda m: m.get("type") == "pong")
+            self.assertEqual(model_called["count"], 0)
+
+            # 3) 旧 HTTP 请求帧仍被拒绝
             self.cloud.send_frame({
                 "type": "request",
                 "request_id": "legacy-ws",
@@ -520,29 +476,10 @@ class LocalBatch5Tests(unittest.TestCase):
             )
             self.assertEqual(legacy_err["code"], "UNSUPPORTED_FRAME")
 
-            # 5) 连接断开后取消在途任务，重连不重放旧任务/旧收尾帧
-            set_local_inference_stream_override(stream_slow)
-            self.cloud.send_frame({
-                "type": "infer_request",
-                "request_id": "req-drop",
-                "device_gen": 1,
-                "payload": {"messages": [{"role": "user", "content": "drop"}], "stream": True},
-            })
-            self.cloud.wait_received(
-                lambda m: m.get("type") == "infer_delta" and m.get("request_id") == "req-drop"
-            )
-            self.cloud.registered.clear()
-            self.cloud.hello_done.clear()
-            with self.cloud.lock:
-                self.cloud.received.clear()
-            self.cloud.close_ws()
-            self.assertTrue(self.cloud.registered.wait(8.0), "客户端未自动重连")
-            self.assertTrue(self.cloud.hello_done.wait(5.0))
-            time.sleep(0.4)
-            after_reconnect = self.cloud.received_matching(
-                lambda m: m.get("request_id") == "req-drop" or m.get("type") == "infer_request"
-            )
-            self.assertEqual(after_reconnect, [])
+            # 4) 状态接口中 grants.inference 固定 False
+            admin_headers = {DESKTOP_ADMIN_HEADER: ADMIN_TOKEN}
+            status = client.get("/api/relay/status", headers=admin_headers).json()
+            self.assertEqual(status["grants"], {"sync": False, "inference": False})
 
 
 if __name__ == "__main__":

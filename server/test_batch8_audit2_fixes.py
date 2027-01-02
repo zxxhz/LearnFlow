@@ -52,7 +52,7 @@ class Audit2ServerFixesTests(unittest.TestCase):
         else:
             os.environ["SERVER_SECRET_KEYS"] = self._old_secret
 
-    def test_p0_1_has_model_config_readonly_auto_and_local_modes(self) -> None:
+    def test_p0_1_has_model_config_readonly_only_cloud_config(self) -> None:
         uid = "u_audit2_p0_1"
         dbp = tenant_engine_pool.db_path_for(uid)
         dbp.parent.mkdir(parents=True, exist_ok=True)
@@ -63,7 +63,7 @@ class Audit2ServerFixesTests(unittest.TestCase):
         )
         conn.execute(
             "INSERT INTO tenant_settings VALUES (?, ?)",
-            ("preferences", json.dumps({"ai_mode": "auto"})),
+            ("preferences", json.dumps({"ai_mode": "local"})),
         )
         conn.execute(
             "INSERT INTO tenant_settings VALUES (?, ?)",
@@ -72,26 +72,23 @@ class Audit2ServerFixesTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
+        # 网页端只查云端模型配置：ai_mode 不再影响能力探测，也不再看在线桌面节点
         with patch.object(tunnel_manager, "has_inference_node", return_value=False):
             self.assertTrue(has_model_config_readonly(uid))
+        with patch.object(tunnel_manager, "has_inference_node", return_value=True):
+            self.assertTrue(has_model_config_readonly(uid))
             conn = sqlite3.connect(str(dbp))
-            conn.execute(
-                "UPDATE tenant_settings SET value = ? WHERE key = 'preferences'",
-                (json.dumps({"ai_mode": "local"}),),
-            )
+            conn.execute("DELETE FROM tenant_settings WHERE key = 'llm_meta'")
             conn.commit()
             conn.close()
             self.assertFalse(has_model_config_readonly(uid))
-
-        with patch.object(tunnel_manager, "has_inference_node", return_value=True):
-            self.assertTrue(has_model_config_readonly(uid))
 
     def test_p1_11_cloud_features_needs_model_contract(self) -> None:
         feats = cloud_features(course_import=True, course_generate=False)
         self.assertEqual(feats["course_generate"], "needs_model")
         self.assertEqual(feats["code_execution"], "disabled")
 
-    def test_p1_2_non_streaming_truncation_and_local_stream_eof(self) -> None:
+    def test_p1_2_non_streaming_truncation(self) -> None:
         user, key = self.env.create_user(name="model-user")
         uid = user["id"]
         cfg = LLMRuntimeConfig(
@@ -136,33 +133,6 @@ class Audit2ServerFixesTests(unittest.TestCase):
                     await caller.call([{"role": "user", "content": "hi"}])
 
             client.portal.call(run_trunc)
-
-            async def _early_eof(*args, **kwargs):
-                yield {"type": "delta", "text": "partial"}
-
-            with patch.object(tunnel_manager, "dispatch_inference", _early_eof):
-                async def run_local_eof() -> None:
-                    local_cfg = LLMRuntimeConfig(
-                        base_url="",
-                        api_key="",
-                        model="local-node",
-                        scene="chat",
-                        ai_mode="local",
-                        cloud_configured=False,
-                    )
-                    caller = ModelCaller(
-                        user_id=uid,
-                        session_gen=1,
-                        task_id="t2",
-                        step_id="s2",
-                        config=local_cfg,
-                        operation="test",
-                    )
-                    with self.assertRaises(ModelServiceError):
-                        async for _ in caller._stream_local([{"role": "user", "content": "hi"}]):
-                            pass
-
-                client.portal.call(run_local_eof)
             client.portal.call(tenant_engine_pool.close_all)
 
     def test_p1_4_sync_frames_timeout_validation_and_request_id_limit(self) -> None:
@@ -198,13 +168,9 @@ class Audit2ServerFixesTests(unittest.TestCase):
         user, key = self.env.create_user(name="dev-user")
         with TestClient(app) as client:
             client.headers["x-server-token"] = key
-            code_resp = client.post("/api/relay/pairing/codes", json={"ttl_seconds": 600})
-            self.assertEqual(code_resp.status_code, 200, code_resp.text)
-            pairing_code = code_resp.json()["code"]
-            claim = client.post(
-                "/api/relay/pairing/claim",
+            bind = client.post(
+                "/api/relay/devices/bind",
                 json={
-                    "code": pairing_code,
                     "device_id": "dev_" + "1" * 24,
                     "device_secret": "lfdv_secret_audit2_test_123456",
                     "device_name": "PC",
@@ -212,7 +178,7 @@ class Audit2ServerFixesTests(unittest.TestCase):
                     "sync_protocols": ["lf-sync/1"],
                 },
             )
-            self.assertEqual(claim.status_code, 200, claim.text)
+            self.assertEqual(bind.status_code, 200, bind.text)
 
             with patch.object(tunnel_manager, "is_device_online", return_value=True):
                 listed = client.get("/api/relay/devices")

@@ -441,26 +441,21 @@ class AllDomainsSyncIntegrationTests(unittest.TestCase):
             for existing in local.get("/api/courses").json():
                 local.delete(f"/api/courses/{existing['id']}")
             local.put("/api/relay/config", headers=admin_h, json={"auto_sync": False})
-            code = cloud.post("/api/relay/pairing/codes", headers=account_h, json={}).json()["code"]
-            claimed = local.post(
-                "/api/relay/pairing/claim",
+            bound = local.post(
+                "/api/relay/devices/bind",
                 headers=admin_h,
-                json={"pairing_code": code, "server_url": self.server.base_url},
+                json={
+                    "access_key": account_h["x-server-token"],
+                    "server_url": self.server.base_url,
+                },
             )
-            self.assertEqual(claimed.status_code, 200, claimed.text)
-            device_id = claimed.json()["device_id"]
+            self.assertEqual(bound.status_code, 200, bound.text)
+            device_id = bound.json()["device_id"]
+            self.assertEqual(bound.json()["grants"], {"sync": True, "inference": False})
             self._wait(
                 lambda: local.get("/api/relay/status", headers=admin_h).json()["status"] == "connected"
                 and local.get("/api/relay/status", headers=admin_h).json()["sync_protocol"] == "lf-sync/1"
-            )
-            granted = cloud.post(
-                f"/api/relay/devices/{device_id}/grants",
-                headers=account_h,
-                json={"sync": True},
-            )
-            self.assertEqual(granted.status_code, 200, granted.text)
-            self._wait(
-                lambda: local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True
+                and local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True
             )
 
             # 两端各自建立课程/文档父记录（真实 API，落盘+索引）

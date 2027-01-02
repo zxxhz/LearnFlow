@@ -4,8 +4,9 @@
 - 已配对设备使用固定 device_id + 设备密钥连接 /ws/relay；未配对时兼容账号访问 key，
   但服务端只允许注册与心跳；
 - 建连后发送 hello，分别协商节点推理协议与同步协议；
-- 只接收并处理专用推理协议帧（infer_request / infer_cancel），用本地模型流式回传；
-- 重连仅恢复注册与心跳，不重放未完成的推理请求。
+- 桌面端不再替网页端执行推理：收到 infer_request 仅回 NODE_INFERENCE_DISABLED，
+  绝不调用本机 LLM；
+- 重连仅恢复注册与心跳，不重放未完成请求。
 """
 from __future__ import annotations
 
@@ -33,7 +34,6 @@ from app.services.relay.config import (
     update_relay_config,
 )
 from app.services.relay.device import load_or_create_device_identity
-from app.services.relay.worker import handle_inference_request
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,7 @@ class RelayClient:
             "device_id": device_id,
             "device_name": cfg.device_name,
             "device_gen": cfg.device_gen,
-            "grants": {"sync": cfg.sync_granted, "inference": cfg.inference_granted},
+            "grants": {"sync": cfg.sync_granted, "inference": False},
             "paired_at": cfg.paired_at,
             "node_protocol": self.node_protocol,
             "sync_protocol": self.sync_protocol,
@@ -395,11 +395,11 @@ class RelayClient:
                 pass
         grants = data.get("grants")
         if isinstance(grants, dict):
-            updates["inference_granted"] = bool(grants.get("inference"))
+            updates["inference_granted"] = False
             updates["sync_granted"] = bool(grants.get("sync"))
             self.server_grants = {
                 "sync": bool(grants.get("sync")),
-                "inference": bool(grants.get("inference")),
+                "inference": False,
             }
         if updates:
             update_relay_config(**updates)
@@ -534,31 +534,25 @@ class RelayClient:
                         self._auto_sync_started = True
                         asyncio.create_task(self._run_auto_sync())
             elif msg_type == "infer_request":
-                cfg = get_relay_config()
-                gen_ok = True
-                if cfg.paired and msg.get("device_gen") is not None:
-                    try:
-                        gen_ok = int(msg.get("device_gen")) == int(cfg.device_gen)
-                    except (TypeError, ValueError):
-                        gen_ok = False
-                authorized = bool(
-                    cfg.paired
-                    and cfg.inference_granted
-                    and self.node_protocol == NODE_PROTOCOL_INFER_V1
-                    and gen_ok
+                # 桌面端不再替网页端执行推理：绝不调用本机 LLM
+                request_id = str(msg.get("request_id") or "")
+                logger.debug(
+                    "忽略云端 infer_request（桌面端不再替网页端跑推理）: id=%s", request_id
                 )
-                task = asyncio.create_task(
-                    handle_inference_request(self.send_message, msg, authorized=authorized)
-                )
-                task._relay_request_id = msg.get("request_id")  # type: ignore[attr-defined]
-                self._active_worker_tasks.add(task)
-                task.add_done_callback(self._active_worker_tasks.discard)
+                if request_id:
+                    await self.send_message(
+                        {
+                            "type": "infer_error",
+                            "request_id": request_id,
+                            "code": "NODE_INFERENCE_DISABLED",
+                            "message": "桌面端不再替网页端执行推理，请改用云端模型",
+                        }
+                    )
             elif msg_type == "infer_cancel":
-                request_id = msg.get("request_id")
-                for task in list(self._active_worker_tasks):
-                    if not task.done() and getattr(task, "_relay_request_id", None) == request_id:
-                        task.cancel()
-                        break
+                logger.debug(
+                    "忽略 infer_cancel（桌面端不再执行云端推理）: id=%s",
+                    msg.get("request_id"),
+                )
             elif msg_type == "request":
                 # 旧 HTTP 隧道帧一律拒绝，绝不访问本地业务接口
                 logger.warning("拒绝旧 HTTP 隧道请求帧（桌面仅支持专用推理协议）")

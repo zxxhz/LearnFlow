@@ -33,6 +33,7 @@ export function buildLlmSettingsPayload(
   const llmPayload: Partial<LLMConfig> = {
     base_url: (llm.base_url ?? "").trim(),
     model: (llm.model ?? "").trim(),
+    reasoning_effort: llm.reasoning_effort || "",
   };
   const llmKey = cleanSecretDraft(llm.api_key);
   if (llmKey) llmPayload.api_key = llmKey;
@@ -43,6 +44,7 @@ export function buildLlmSettingsPayload(
     const entry: Partial<SceneLLMConfig> = {
       base_url: (scene.base_url ?? "").trim(),
       model: (scene.model ?? "").trim(),
+      reasoning_effort: scene.reasoning_effort || "",
     };
     const sceneKey = cleanSecretDraft(scene.api_key);
     if (sceneKey) entry.api_key = sceneKey;

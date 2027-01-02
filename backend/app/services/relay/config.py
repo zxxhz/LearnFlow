@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
 
@@ -32,9 +32,15 @@ class RelayClientConfig(BaseModel):
         description="是否在启动连接成功或数据变更时自动同步数据到云端",
     )
     ai_mode: str = Field(
-        default="cloud",
-        description="AI执行偏好模式: cloud (默认云端) | local (仅本地) | auto (节点在线优先本地)",
+        default="local",
+        description="AI执行偏好模式: local (默认本机模型) | cloud (已绑定云端服务端代理)",
     )
+
+    @field_validator("ai_mode", mode="before")
+    @classmethod
+    def _normalize_ai_mode(cls, v):
+        mode = str(v or "").strip().lower()
+        return "cloud" if mode == "cloud" else "local"
     last_sync_at: str | None = Field(
         default=None,
         description="最后一次成功同步时间 (UTC ISO8601)",

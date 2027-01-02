@@ -41,8 +41,8 @@ PUBLIC_EXACT = {
     "/app",
     "/api/relay/health",
     "/api/relay/system/version",
-    "/api/relay/pairing/claim",
     "/api/relay/device/me",
+    "/api/relay/device/chat/completions",
     "/admin",
     "/admin/",
 }

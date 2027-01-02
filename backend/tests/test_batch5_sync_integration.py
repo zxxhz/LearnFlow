@@ -216,28 +216,22 @@ class RealDualEndSyncIntegrationTests(unittest.TestCase):
 
         def pair_and_grant(account_headers: dict[str, str], *, auto_sync: bool) -> str:
             local.put("/api/relay/config", headers=admin_h, json={"auto_sync": auto_sync})
-            code = cloud.post("/api/relay/pairing/codes", headers=account_headers, json={}).json()["code"]
-            claimed = local.post(
-                "/api/relay/pairing/claim",
+            bound = local.post(
+                "/api/relay/devices/bind",
                 headers=admin_h,
-                json={"pairing_code": code, "server_url": self.server.base_url},
+                json={
+                    "access_key": account_headers["x-server-token"],
+                    "server_url": self.server.base_url,
+                },
             )
-            self.assertEqual(claimed.status_code, 200, claimed.text)
-            did = claimed.json()["device_id"]
+            self.assertEqual(bound.status_code, 200, bound.text)
+            did = bound.json()["device_id"]
+            self.assertEqual(bound.json()["grants"], {"sync": True, "inference": False})
             self._wait(
                 lambda: local.get("/api/relay/status", headers=admin_h).json()["status"] == "connected"
-                and local.get("/api/relay/status", headers=admin_h).json()["sync_protocol"] == "lf-sync/1",
+                and local.get("/api/relay/status", headers=admin_h).json()["sync_protocol"] == "lf-sync/1"
+                and local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True,
                 message="设备未完成连接/握手",
-            )
-            granted = cloud.post(
-                f"/api/relay/devices/{did}/grants",
-                headers=account_headers,
-                json={"sync": True},
-            )
-            self.assertEqual(granted.status_code, 200, granted.text)
-            self._wait(
-                lambda: local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True,
-                message="桌面未收到同步授权",
             )
             return did
 
@@ -411,26 +405,21 @@ class RealDualEndSyncIntegrationTests(unittest.TestCase):
             for existing_course in local.get("/api/courses").json():
                 local.delete(f"/api/courses/{existing_course['id']}")
             local.put("/api/relay/config", headers=admin_h, json={"auto_sync": False})
-            code = cloud.post("/api/relay/pairing/codes", headers=account_h, json={}).json()["code"]
-            claimed = local.post(
-                "/api/relay/pairing/claim",
+            bound = local.post(
+                "/api/relay/devices/bind",
                 headers=admin_h,
-                json={"pairing_code": code, "server_url": self.server.base_url},
+                json={
+                    "access_key": account_h["x-server-token"],
+                    "server_url": self.server.base_url,
+                },
             )
-            self.assertEqual(claimed.status_code, 200, claimed.text)
-            device_id = claimed.json()["device_id"]
+            self.assertEqual(bound.status_code, 200, bound.text)
+            device_id = bound.json()["device_id"]
+            self.assertEqual(bound.json()["grants"], {"sync": True, "inference": False})
             self._wait(
                 lambda: local.get("/api/relay/status", headers=admin_h).json()["status"] == "connected"
                 and local.get("/api/relay/status", headers=admin_h).json()["sync_protocol"] == "lf-sync/1"
-            )
-            granted = cloud.post(
-                f"/api/relay/devices/{device_id}/grants",
-                headers=account_h,
-                json={"sync": True},
-            )
-            self.assertEqual(granted.status_code, 200, granted.text)
-            self._wait(
-                lambda: local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True
+                and local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True
             )
 
             # 云端先有一门课程，本地另有一门课程：首次同步双方非空，必须合并而非覆盖
@@ -501,33 +490,46 @@ class RealDualEndSyncIntegrationTests(unittest.TestCase):
             self.assertEqual(unpaired.status_code, 403, unpaired.text)
             self.assertEqual(unpaired.json()["detail"]["code"], "PAIRING_REQUIRED")
 
-            # 配对并关闭自动同步以做确定性手动验证
+            # 绑定并关闭自动同步以做确定性手动验证
             local.put("/api/relay/config", headers=admin_h, json={"auto_sync": False})
-            code = cloud.post("/api/relay/pairing/codes", headers=account_h, json={}).json()["code"]
-            claimed = local.post(
-                "/api/relay/pairing/claim",
+            bound = local.post(
+                "/api/relay/devices/bind",
                 headers=admin_h,
                 json={
-                    "pairing_code": code,
+                    "access_key": account_h["x-server-token"],
                     "server_url": self.server.base_url,
                     "device_name": "真实双端联调设备",
                 },
             )
-            self.assertEqual(claimed.status_code, 200, claimed.text)
-            device_id = claimed.json()["device_id"]
+            self.assertEqual(bound.status_code, 200, bound.text)
+            device_id = bound.json()["device_id"]
             self.assertTrue(device_id)
+            # 默认授权：同步开启、推理关闭
+            self.assertEqual(bound.json()["grants"], {"sync": True, "inference": False})
             self._wait(
                 lambda: local.get("/api/relay/status", headers=admin_h).json()["status"] == "connected"
-                and local.get("/api/relay/status", headers=admin_h).json()["sync_protocol"] == "lf-sync/1",
+                and local.get("/api/relay/status", headers=admin_h).json()["sync_protocol"] == "lf-sync/1"
+                and local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True,
                 message="设备未完成回环 WS 连接/握手",
             )
 
-            # 配对默认关闭：已配对但未授权同步仍拒绝
+            # 显式关闭同步授权后拒绝同步
+            revoked_sync = cloud.post(
+                f"/api/relay/devices/{device_id}/grants",
+                headers=account_h,
+                json={"sync": False},
+            )
+            self.assertEqual(revoked_sync.status_code, 200, revoked_sync.text)
+            self.assertEqual(revoked_sync.json()["device"]["grants"], {"sync": False, "inference": False})
+            self._wait(
+                lambda: local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is False,
+                message="桌面未收到同步授权撤销",
+            )
             not_authorized = local.post("/api/relay/sync/now", headers=admin_h)
             self.assertEqual(not_authorized.status_code, 403, not_authorized.text)
             self.assertEqual(not_authorized.json()["detail"]["code"], "SYNC_NOT_AUTHORIZED")
 
-            # 账号显式开启同步授权（推理仍关闭）
+            # 账号重新开启同步授权（推理仍关闭）
             granted = cloud.post(
                 f"/api/relay/devices/{device_id}/grants",
                 headers=account_h,
@@ -535,9 +537,12 @@ class RealDualEndSyncIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(granted.status_code, 200, granted.text)
             self.assertEqual(granted.json()["device"]["grants"], {"sync": True, "inference": False})
+            expected_gen = granted.json()["device"]["auth_gen"]
             self._wait(
-                lambda: local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True
-                and local.get("/api/relay/status", headers=admin_h).json()["device_gen"] == 2,
+                lambda: local.get("/api/relay/status", headers=admin_h).json()["status"] == "connected"
+                and local.get("/api/relay/status", headers=admin_h).json()["sync_protocol"] == "lf-sync/1"
+                and local.get("/api/relay/status", headers=admin_h).json()["grants"]["sync"] is True
+                and local.get("/api/relay/status", headers=admin_h).json()["device_gen"] == expected_gen,
                 message="桌面未收到同步授权/代次更新",
             )
 

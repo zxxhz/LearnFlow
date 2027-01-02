@@ -174,6 +174,7 @@ class AdminDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_paired_devices_user ON paired_devices(user_id);
 
+                -- 兼容老库历史数据：一次性配对码接口已移除，本表保留不做 DROP
                 CREATE TABLE IF NOT EXISTS device_pairing_codes (
                     code_hash TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
@@ -863,7 +864,8 @@ class AdminDatabase:
     @staticmethod
     def _device_public(row: sqlite3.Row, user_name: str = "") -> dict[str, Any]:
         sync_granted = bool(row["sync_granted"])
-        inference_granted = bool(row["inference_granted"])
+        # 推理授权已彻底移除：历史列保留但对外固定为关闭
+        inference_granted = False
         return {
             "device_id": str(row["device_id"]),
             "account_id": str(row["user_id"]),
@@ -884,46 +886,21 @@ class AdminDatabase:
             "revoked_at": row["revoked_at"],
         }
 
-    def create_pairing_code(self, user_id: str, ttl_seconds: int = 600) -> dict[str, Any]:
-        """为已认证账号签发一次性、短效、绑定账号的配对码（只存哈希）。"""
-        ttl = max(60, min(int(ttl_seconds), 1800))
-        code = "lfp_" + secrets.token_urlsafe(18)
-        now_dt = datetime.now(timezone.utc)
-        created_at = now_dt.isoformat()
-        expires_at = datetime.fromtimestamp(now_dt.timestamp() + ttl, timezone.utc).isoformat()
-        with self._get_connection() as conn:
-            conn.execute(
-                "INSERT INTO device_pairing_codes "
-                "(code_hash, user_id, created_at, expires_at, used_at, claimed_device_id) "
-                "VALUES (?, ?, ?, ?, NULL, '')",
-                (hash_api_key(code), user_id, created_at, expires_at),
-            )
-        return {"code": code, "created_at": created_at, "expires_at": expires_at, "ttl_seconds": ttl}
-
-    def claim_pairing_code(
+    def bind_device_by_account(
         self,
         *,
-        code: str,
+        user_id: str,
         device_id: str,
         device_secret_hash: str,
         device_name: str = "",
+        sync_granted: bool = True,
+        inference_granted: bool = False,
     ) -> tuple[str, Optional[dict[str, Any]]]:
-        """消费配对码并把固定设备身份绑定到该账号；同步/推理授权默认关闭。"""
-        if not code or not device_id or not device_secret_hash:
+        """账号访问密钥直绑固定设备身份；默认开启同步授权、关闭推理授权。"""
+        if not user_id or not device_id or not device_secret_hash:
             return "invalid", None
-        code_hash = hash_api_key(code)
         now = now_iso()
         with self._get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM device_pairing_codes WHERE code_hash = ?", (code_hash,)
-            ).fetchone()
-            if not row:
-                return "invalid", None
-            if row["used_at"] is not None:
-                return "used", None
-            if str(row["expires_at"]) <= now:
-                return "expired", None
-            user_id = str(row["user_id"])
             user_row = conn.execute(
                 "SELECT * FROM api_users WHERE id = ?", (user_id,)
             ).fetchone()
@@ -942,16 +919,20 @@ class AdminDatabase:
                 return "device_bound_other", None
             auth_gen = int(existing["auth_gen"] or 1) + 1 if existing is not None else 1
             created_at = str(existing["created_at"]) if existing is not None else now
+            sync_value = 1 if sync_granted else 0
+            # 推理授权固定关闭（保留参数仅为兼容旧调用）
+            inference_value = 0
             conn.execute(
                 "INSERT INTO paired_devices "
                 "(device_id, user_id, device_name, secret_hash, auth_gen, sync_granted, "
                 " inference_granted, account_session_gen, created_at, paired_at, last_seen_at, "
                 " last_seen_ip, revoked_at) "
-                "VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, NULL, '', NULL) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', NULL) "
                 "ON CONFLICT(device_id) DO UPDATE SET "
                 " user_id = excluded.user_id, device_name = excluded.device_name, "
                 " secret_hash = excluded.secret_hash, auth_gen = excluded.auth_gen, "
-                " sync_granted = 0, inference_granted = 0, "
+                " sync_granted = excluded.sync_granted, "
+                " inference_granted = excluded.inference_granted, "
                 " account_session_gen = excluded.account_session_gen, "
                 " paired_at = excluded.paired_at, last_seen_at = NULL, "
                 " last_seen_ip = '', revoked_at = NULL",
@@ -961,15 +942,12 @@ class AdminDatabase:
                     (device_name or "")[:120],
                     device_secret_hash,
                     auth_gen,
+                    sync_value,
+                    inference_value,
                     int(user_row["session_gen"] or 1),
                     created_at,
                     now,
                 ),
-            )
-            conn.execute(
-                "UPDATE device_pairing_codes SET used_at = ?, claimed_device_id = ? "
-                "WHERE code_hash = ? AND used_at IS NULL",
-                (now, device_id, code_hash),
             )
             dev_row = conn.execute(
                 "SELECT * FROM paired_devices WHERE device_id = ?", (device_id,)
@@ -1070,17 +1048,9 @@ class AdminDatabase:
         sync: Optional[bool] = None,
         inference: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
-        """显式更新同步/推理授权（分开控制），每次变更递增设备代次。"""
-        if sync is None and inference is None:
+        """仅更新同步授权并强制关闭推理授权，每次变更递增设备代次。"""
+        if sync is None:
             return None
-        fields: list[str] = []
-        values: list[Any] = []
-        if sync is not None:
-            fields.append("sync_granted = ?")
-            values.append(1 if sync else 0)
-        if inference is not None:
-            fields.append("inference_granted = ?")
-            values.append(1 if inference else 0)
         with self._get_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM paired_devices WHERE device_id = ? AND user_id = ?",
@@ -1089,9 +1059,9 @@ class AdminDatabase:
             if not row or row["revoked_at"] is not None:
                 return None
             conn.execute(
-                f"UPDATE paired_devices SET {', '.join(fields)}, "
+                "UPDATE paired_devices SET sync_granted = ?, inference_granted = 0, "
                 "auth_gen = auth_gen + 1 WHERE device_id = ? AND user_id = ?",
-                [*values, device_id, user_id],
+                (1 if sync else 0, device_id, user_id),
             )
         return self.get_device(device_id)
 

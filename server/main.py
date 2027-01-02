@@ -66,6 +66,7 @@ from server.tenant_config import (
     _parse_json_dict,
     load_tenant_settings_raw as _load_tenant_settings_raw,
     normalize_llm_meta as _normalize_llm_meta,
+    normalize_reasoning_effort,
     validate_llm_base_url,
 )
 from server.tenant_db import tenant_engine_pool
@@ -373,12 +374,14 @@ def _build_tenant_settings_payload(
             "base_url": str(scene.get("base_url") or ""),
             "api_key": _masked_secret(secret_box, secrets_map.get(f"scenes.{name}.api_key")),
             "model": str(scene.get("model") or ""),
+            "reasoning_effort": str(scene.get("reasoning_effort") or ""),
         }
     return {
         "llm": {
             "base_url": meta["base_url"],
             "api_key": _masked_secret(secret_box, secrets_map.get("llm.api_key")),
             "model": meta["model"],
+            "reasoning_effort": str(meta.get("reasoning_effort") or ""),
         },
         "scenes": scenes_out,
         "preferences": prefs,
@@ -402,13 +405,8 @@ async def _write_cloud_settings(workspace: Any, body: dict[str, Any]) -> dict[st
         prefs.update(_parse_json_dict(settings_map.get("preferences", "")))
         if isinstance(prefs_in, dict):
             prefs.update(prefs_in)
-        raw_ai_mode = str(prefs.get("ai_mode") or "cloud").strip().lower()
-        if raw_ai_mode not in ("cloud", "local", "auto"):
-            raise HTTPException(
-                status_code=400,
-                detail="ai_mode 仅支持 cloud（默认）、local 或 auto",
-            )
-        prefs["ai_mode"] = raw_ai_mode
+        # 网页端永远只走云端模型：无论请求携带什么 ai_mode 都固定为 cloud
+        prefs["ai_mode"] = "cloud"
         meta = _normalize_llm_meta(_parse_json_dict(settings_map.get("llm_meta", "")))
         old_base = meta["base_url"]
         old_scene_urls = {k: v.get("base_url") or old_base for k, v in meta["scenes"].items()}
@@ -424,6 +422,13 @@ async def _write_cloud_settings(workspace: Any, body: dict[str, Any]) -> dict[st
                 meta["base_url"] = raw_url
             if "model" in llm_in and llm_in.get("model") is not None:
                 meta["model"] = str(llm_in.get("model") or "").strip()
+            if "reasoning_effort" in llm_in and llm_in.get("reasoning_effort") is not None:
+                try:
+                    meta["reasoning_effort"] = normalize_reasoning_effort(
+                        llm_in.get("reasoning_effort")
+                    )
+                except ValueError as e:
+                    raise HTTPException(status_code=400, detail=str(e)) from e
             if "api_key" in llm_in and llm_in.get("api_key") is not None:
                 raw_key = str(llm_in.get("api_key") or "").strip()
                 if raw_key and "****" not in raw_key:
@@ -433,7 +438,9 @@ async def _write_cloud_settings(workspace: Any, body: dict[str, Any]) -> dict[st
                 if not isinstance(scene_in, dict):
                     continue
                 name = str(scene_name)
-                entry = meta["scenes"].setdefault(name, {"base_url": "", "model": ""})
+                entry = meta["scenes"].setdefault(
+                    name, {"base_url": "", "model": "", "reasoning_effort": ""}
+                )
                 if "base_url" in scene_in and scene_in.get("base_url") is not None:
                     raw_scene_url = str(scene_in.get("base_url") or "").strip()
                     if raw_scene_url:
@@ -444,6 +451,13 @@ async def _write_cloud_settings(workspace: Any, body: dict[str, Any]) -> dict[st
                     entry["base_url"] = raw_scene_url
                 if "model" in scene_in and scene_in.get("model") is not None:
                     entry["model"] = str(scene_in.get("model") or "").strip()
+                if "reasoning_effort" in scene_in and scene_in.get("reasoning_effort") is not None:
+                    try:
+                        entry["reasoning_effort"] = normalize_reasoning_effort(
+                            scene_in.get("reasoning_effort")
+                        )
+                    except ValueError as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
                 if "api_key" in scene_in and scene_in.get("api_key") is not None:
                     raw_key = str(scene_in.get("api_key") or "").strip()
                     if raw_key and "****" not in raw_key:
@@ -522,6 +536,7 @@ class CloudLLMTestIn(BaseModel):
     base_url: Optional[str] = None
     api_key: Optional[str] = None
     model: Optional[str] = None
+    reasoning_effort: Optional[str] = None
 
 
 @app.post("/api/settings/llm/test")
@@ -551,8 +566,25 @@ async def test_cloud_llm_connection(body: Optional[CloudLLMTestIn] = None):
     old_model = str(meta.get("model") or "").strip()
     old_cipher = secrets_map.get("llm.api_key", "")
     has_draft = body is not None and any(
-        v is not None for v in (body.base_url, body.api_key, body.model)
+        v is not None for v in (body.base_url, body.api_key, body.model, body.reasoning_effort)
     )
+    effort_raw = (
+        body.reasoning_effort
+        if body is not None and body.reasoning_effort is not None
+        else str(meta.get("reasoning_effort") or "")
+    )
+    try:
+        reasoning_effort = normalize_reasoning_effort(effort_raw)
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "model_reply": None,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "error": str(e),
+            },
+        )
     new_base = (
         str(body.base_url if body.base_url is not None else old_base).strip()
         if has_draft and body is not None
@@ -604,11 +636,22 @@ async def test_cloud_llm_connection(body: Optional[CloudLLMTestIn] = None):
         "messages": [{"role": "user", "content": "请只回复两个字母：OK"}],
         "max_tokens": 10,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"{new_base}/chat/completions", headers=headers, json=payload
             )
+            if (
+                resp.status_code in (400, 422)
+                and "reasoning_effort" in payload
+                and "reasoning_effort" in (resp.text or "").lower()
+            ):
+                payload.pop("reasoning_effort", None)
+                resp = await client.post(
+                    f"{new_base}/chat/completions", headers=headers, json=payload
+                )
         if resp.status_code != 200:
             # 不回显上游响应正文，避免泄露请求头/用户内容/密钥
             return _fail(f"上游接口返回 HTTP {resp.status_code}")

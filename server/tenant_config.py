@@ -45,6 +45,17 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
 }
 AI_MODES = ("cloud", "local", "auto")
 DEFAULT_SETTINGS_SCENES = ("generation", "chat", "task", "vision")
+REASONING_EFFORTS = ("", "low", "medium", "high")
+
+
+def normalize_reasoning_effort(raw: Any) -> str:
+    """归一化推理强度；仅允许留空 / low / medium / high，非法值抛出 ValueError。"""
+    if raw is None:
+        return ""
+    value = str(raw).strip().lower()
+    if value not in REASONING_EFFORTS:
+        raise ValueError("reasoning_effort 仅支持 low、medium、high 或留空")
+    return value
 
 
 class ModelConfigError(RuntimeError):
@@ -69,6 +80,7 @@ class LLMRuntimeConfig:
     scene: Optional[str] = None
     ai_mode: str = "cloud"
     cloud_configured: bool = False
+    reasoning_effort: str = ""
 
     @property
     def configured(self) -> bool:
@@ -87,20 +99,34 @@ def _parse_json_dict(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _safe_reasoning_effort(raw: Any) -> str:
+    try:
+        return normalize_reasoning_effort(raw)
+    except ValueError:
+        return ""
+
+
 def normalize_llm_meta(raw: dict[str, Any]) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "base_url": str(raw.get("base_url") or ""),
         "model": str(raw.get("model") or ""),
-        "scenes": {name: {"base_url": "", "model": ""} for name in DEFAULT_SETTINGS_SCENES},
+        "reasoning_effort": _safe_reasoning_effort(raw.get("reasoning_effort")),
+        "scenes": {
+            name: {"base_url": "", "model": "", "reasoning_effort": ""}
+            for name in DEFAULT_SETTINGS_SCENES
+        },
     }
     scenes = raw.get("scenes")
     if isinstance(scenes, dict):
         for name, scene in scenes.items():
             if not isinstance(scene, dict):
                 continue
-            entry = meta["scenes"].setdefault(str(name), {"base_url": "", "model": ""})
+            entry = meta["scenes"].setdefault(
+                str(name), {"base_url": "", "model": "", "reasoning_effort": ""}
+            )
             entry["base_url"] = str(scene.get("base_url") or "")
             entry["model"] = str(scene.get("model") or "")
+            entry["reasoning_effort"] = _safe_reasoning_effort(scene.get("reasoning_effort"))
     return meta
 
 
@@ -164,32 +190,32 @@ async def load_preferences(workspace: Any) -> dict[str, Any]:
 async def load_llm_runtime_config(
     workspace: Any, scene: Optional[str] = None, *, fallback_scene: Optional[str] = None
 ) -> LLMRuntimeConfig:
-    """读取并解析当前租户生效模型配置与路由偏好。
+    """读取并解析当前租户生效的云端模型配置。
 
-    默认 cloud。local 模式仅允许已配对、开启推理授权且在线的本地节点，
-    节点离线直接报错，绝不回退云端；auto 在节点在线时优先本地，否则回退已配置云端。
+    网页端永远只走云端模型：不再检查或借用任何在线桌面节点。
+    未配置云端模型直接抛出 ``ModelNotConfiguredError``。
     """
     async with workspace.session() as db_session:
         settings_map, secrets_map = await load_tenant_settings_raw(db_session)
-    prefs = _parse_json_dict(settings_map.get("preferences", ""))
-    ai_mode = str(prefs.get("ai_mode") or "cloud").strip().lower()
-    if ai_mode not in AI_MODES:
-        ai_mode = "cloud"
 
     meta = normalize_llm_meta(_parse_json_dict(settings_map.get("llm_meta", "")))
     base_url = str(meta.get("base_url") or "").strip()
     model = str(meta.get("model") or "").strip()
+    reasoning_effort = str(meta.get("reasoning_effort") or "")
     key_cipher = secrets_map.get("llm.api_key", "")
     if scene:
         entry = meta.get("scenes", {}).get(str(scene)) or {}
         scene_base = str(entry.get("base_url") or "").strip()
         scene_model = str(entry.get("model") or "").strip()
         scene_cipher = secrets_map.get(f"scenes.{scene}.api_key", "")
+        scene_effort = str(entry.get("reasoning_effort") or "")
         if not (scene_base or scene_model or scene_cipher) and fallback_scene:
             entry = meta.get("scenes", {}).get(str(fallback_scene)) or {}
             scene_base = str(entry.get("base_url") or "").strip()
             scene_model = str(entry.get("model") or "").strip()
             scene_cipher = secrets_map.get(f"scenes.{fallback_scene}.api_key", "")
+            if not scene_effort:
+                scene_effort = str(entry.get("reasoning_effort") or "")
         if scene_base:
             if scene_base.rstrip("/") != base_url.rstrip("/"):
                 key_cipher = ""
@@ -198,6 +224,8 @@ async def load_llm_runtime_config(
             model = scene_model
         if scene_cipher:
             key_cipher = scene_cipher
+        if scene_effort:
+            reasoning_effort = scene_effort
 
     cloud_base = base_url
     cloud_key = ""
@@ -223,38 +251,24 @@ async def load_llm_runtime_config(
         except ValueError as exc:
             cloud_error = ModelConfigError(f"云端模型 Base URL 无效：{exc}")
 
-    from server.tunnel import tunnel_manager
-
-    local_available = tunnel_manager.has_inference_node(workspace.workspace_id)
-    if ai_mode == "local":
-        if not local_available:
-            raise LocalNodeOfflineError(
-                "本地推理节点未连接或未授权推理；当前设置为 local，不会将内容改发云端模型"
-            )
-    elif ai_mode == "auto":
-        if not local_available and not cloud_configured:
-            raise ModelNotConfiguredError(
-                "本地 AI 节点未连接或未授权推理，且当前账号未配置云端大模型。"
-                "请启动并配对本地客户端，或在设置中配置云端大模型 API。"
-            )
-    else:  # cloud（默认）
-        if not cloud_configured:
-            raise cloud_error or ModelNotConfiguredError(
-                "尚未配置云端模型，请先在「设置」页填写 Base URL、API Key 和模型名"
-            )
+    if not cloud_configured:
+        raise cloud_error or ModelNotConfiguredError(
+            "尚未配置云端模型，请先在「设置」页填写 Base URL、API Key 和模型名"
+        )
 
     return LLMRuntimeConfig(
-        base_url=cloud_base if cloud_configured else "",
-        api_key=cloud_key if cloud_configured else "",
+        base_url=cloud_base,
+        api_key=cloud_key,
         model=model,
         scene=scene,
-        ai_mode=ai_mode,
-        cloud_configured=cloud_configured,
+        ai_mode="cloud",
+        cloud_configured=True,
+        reasoning_effort=reasoning_effort,
     )
 
 
 def has_model_config_readonly(user_id: str) -> bool:
-    """能力探测用只读判断：不创建租户目录或数据库文件。"""
+    """能力探测用只读判断：只查云端模型配置，不创建租户目录或数据库文件。"""
     try:
         db_path: Path = tenant_engine_pool.db_path_for(user_id)
         if not db_path.is_file():
@@ -262,16 +276,6 @@ def has_model_config_readonly(user_id: str) -> bool:
         uri = db_path.resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=1.0)
         try:
-            prefs = conn.execute(
-                "SELECT value FROM tenant_settings WHERE key = 'preferences'"
-            ).fetchone()
-            mode = str(_parse_json_dict(prefs[0]).get("ai_mode") or "cloud").strip().lower() if prefs else "cloud"
-            from server.tunnel import tunnel_manager
-
-            if mode == "local":
-                return tunnel_manager.has_inference_node(user_id)
-            if mode == "auto" and tunnel_manager.has_inference_node(user_id):
-                return True
             row = conn.execute(
                 "SELECT value FROM tenant_settings WHERE key = 'llm_meta'"
             ).fetchone()
@@ -300,6 +304,7 @@ __all__ = [
     "DEFAULT_PREFERENCES",
     "DEFAULT_SETTINGS_SCENES",
     "AI_MODES",
+    "REASONING_EFFORTS",
     "LLMRuntimeConfig",
     "LocalNodeOfflineError",
     "ModelConfigError",
@@ -310,4 +315,5 @@ __all__ = [
     "load_preferences",
     "load_tenant_settings_raw",
     "normalize_llm_meta",
+    "normalize_reasoning_effort",
 ]

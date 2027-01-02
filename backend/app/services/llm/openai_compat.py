@@ -26,31 +26,38 @@ from app.services.llm.errors import (
 
 logger = logging.getLogger(__name__)
 
-# AsyncOpenAI 客户端按 (base_url, api_key) 模块级缓存复用，避免每次调用重建连接池。
-# 键含 api_key：密钥更换时自然命中新客户端（旧连接由 SDK 侧 GC）。
-# 单用户桌面应用键空间极小（主配置 + 两个场景槽位），无需淘汰策略；
+# AsyncOpenAI 客户端按 (base_url, api_key, extra_headers) 模块级缓存复用，避免每次调用重建连接池。
+# 键含 api_key 与请求头：密钥/设备绑定/场景请求头变化时自然命中新客户端（旧连接由 SDK 侧 GC）。
+# 单用户桌面应用键空间极小（主配置 + 场景槽位），无需淘汰策略；
 # 仅缓存默认超时的客户端——"测试连接"等短超时请求每次独立新建，避免污染缓存。
-_openai_clients: dict[tuple[str, str], AsyncOpenAI] = {}
+_openai_clients: dict[tuple[str, str, tuple[tuple[str, str], ...]], AsyncOpenAI] = {}
 
 
-def _get_client(base_url: str, api_key: str, request_timeout: float | None) -> AsyncOpenAI:
+def _get_client(
+    base_url: str,
+    api_key: str,
+    request_timeout: float | None,
+    extra_headers: dict[str, str] | None = None,
+) -> AsyncOpenAI:
     import httpx
 
+    headers_key = tuple(sorted((extra_headers or {}).items()))
+    cache_key = (base_url or "", api_key or "EMPTY", headers_key)
     if request_timeout is None:
-        key = (base_url or "", api_key or "EMPTY")
-        cached = _openai_clients.get(key)
+        cached = _openai_clients.get(cache_key)
         if cached is not None:
             return cached
 
     total = request_timeout if request_timeout is not None else 180
     client = AsyncOpenAI(
         base_url=base_url or None, api_key=api_key or "EMPTY",
+        default_headers=extra_headers or None,
         # 连接超时独立收紧 + SDK 默认重试关掉：黑洞地址否则要挂满 3×180s
         timeout=httpx.Timeout(total, connect=10.0),
         max_retries=1,
     )
     if request_timeout is None:
-        _openai_clients[(base_url or "", api_key or "EMPTY")] = client
+        _openai_clients[cache_key] = client
     return client
 
 
@@ -163,10 +170,15 @@ def _extract_cache_hit_tokens(usage, prompt_tokens: int) -> int:
 
 class OpenAICompatAdapter(LLMAdapter):
     def __init__(self, base_url: str, api_key: str, model: str, scene: str = "chat",
-                 request_timeout: float | None = None):
-        self.client = _get_client(base_url, api_key, request_timeout)
+                 request_timeout: float | None = None, reasoning_effort: str = "",
+                 extra_headers: dict[str, str] | None = None):
+        self.client = _get_client(
+            base_url, api_key, request_timeout, extra_headers=extra_headers
+        )
         self.model = model
         self.scene = scene
+        self.reasoning_effort = (reasoning_effort or "").strip().lower()
+        self.extra_headers = dict(extra_headers or {})
 
     def _record(self, usage, duration_ms: int) -> None:
         """成功调用后记 Token 用量（无 usage 字段的端点静默跳过）。"""
@@ -221,6 +233,8 @@ class OpenAICompatAdapter(LLMAdapter):
             kwargs["response_format"] = {"type": "json_object"}
         if tools:
             kwargs["tools"] = tools
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
 
         try:
             if stream:
@@ -232,21 +246,29 @@ class OpenAICompatAdapter(LLMAdapter):
         except (LLMServiceError, LLMConnectionError, LLMAuthError, LLMRateLimitError):
             raise
         except Exception as e:
-            # 不支持 response_format / stream_options 的端点：去掉后重试一次
-            if isinstance(e, BadRequestError) and (
-                json_mode or "stream_options" in kwargs
-            ):
-                kwargs.pop("response_format", None)
-                kwargs.pop("stream_options", None)
-                try:
-                    if stream:
-                        return self._stream(kwargs)
-                    t0 = time.perf_counter()
-                    resp = await self.client.chat.completions.create(**kwargs)
-                    self._record(getattr(resp, "usage", None), int((time.perf_counter() - t0) * 1000))
-                    return resp.choices[0].message.content or ""
-                except Exception as e2:
-                    raise translate_openai_error(e2) from e2
+            # 不支持 response_format / stream_options / reasoning_effort 的端点：剥离后重试一次
+            if isinstance(e, BadRequestError):
+                err_lower = str(e).lower()
+                should_retry = False
+                if "reasoning_effort" in kwargs and (
+                    "reasoning_effort" in err_lower or json_mode or "stream_options" in kwargs
+                ):
+                    kwargs.pop("reasoning_effort", None)
+                    should_retry = True
+                if json_mode or "stream_options" in kwargs:
+                    kwargs.pop("response_format", None)
+                    kwargs.pop("stream_options", None)
+                    should_retry = True
+                if should_retry:
+                    try:
+                        if stream:
+                            return self._stream(kwargs)
+                        t0 = time.perf_counter()
+                        resp = await self.client.chat.completions.create(**kwargs)
+                        self._record(getattr(resp, "usage", None), int((time.perf_counter() - t0) * 1000))
+                        return resp.choices[0].message.content or ""
+                    except Exception as e2:
+                        raise translate_openai_error(e2) from e2
             raise translate_openai_error(e) from e
 
     async def stream_chat_with_tools(
@@ -274,6 +296,8 @@ class OpenAICompatAdapter(LLMAdapter):
             kwargs["tools"] = tools
             if tool_choice is not None:
                 kwargs["tool_choice"] = tool_choice
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
 
         has_tool_history = any(m.get("role") == "tool" for m in messages)
         t0 = time.perf_counter()
@@ -290,6 +314,10 @@ class OpenAICompatAdapter(LLMAdapter):
                     stream = await self.client.chat.completions.create(**kwargs, stream=True)
             except Exception as e:
                 if isinstance(e, BadRequestError):
+                    err_lower = str(e).lower()
+                    if "reasoning_effort" in kwargs and "reasoning_effort" in err_lower:
+                        kwargs.pop("reasoning_effort", None)
+                        continue
                     if use_include_usage:
                         use_include_usage = False
                         continue
@@ -298,6 +326,9 @@ class OpenAICompatAdapter(LLMAdapter):
                         continue
                     if "tools" in kwargs and not has_tool_history:
                         kwargs.pop("tools", None)
+                        continue
+                    if "reasoning_effort" in kwargs:
+                        kwargs.pop("reasoning_effort", None)
                         continue
                 raise translate_openai_error(e) from e
 
@@ -388,6 +419,8 @@ class OpenAICompatAdapter(LLMAdapter):
             kwargs["max_tokens"] = max_tokens
         if tools:
             kwargs["tools"] = tools
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
 
         try:
             t0 = time.perf_counter()
@@ -395,36 +428,59 @@ class OpenAICompatAdapter(LLMAdapter):
             self._record(getattr(resp, "usage", None), int((time.perf_counter() - t0) * 1000))
             return resp.choices[0].message
         except Exception as e:
-            if isinstance(e, BadRequestError) and "tools" in kwargs:
-                kwargs.pop("tools", None)
-                try:
-                    t0 = time.perf_counter()
-                    resp = await self.client.chat.completions.create(**kwargs)
-                    self._record(getattr(resp, "usage", None), int((time.perf_counter() - t0) * 1000))
-                    return resp.choices[0].message
-                except Exception as e2:
-                    raise translate_openai_error(e2) from e2
+            if isinstance(e, BadRequestError):
+                err_lower = str(e).lower()
+                should_retry = False
+                if "reasoning_effort" in kwargs and (
+                    "reasoning_effort" in err_lower or "tools" in kwargs
+                ):
+                    kwargs.pop("reasoning_effort", None)
+                    should_retry = True
+                if "tools" in kwargs:
+                    kwargs.pop("tools", None)
+                    should_retry = True
+                if should_retry:
+                    try:
+                        t0 = time.perf_counter()
+                        resp = await self.client.chat.completions.create(**kwargs)
+                        self._record(getattr(resp, "usage", None), int((time.perf_counter() - t0) * 1000))
+                        return resp.choices[0].message
+                    except Exception as e2:
+                        raise translate_openai_error(e2) from e2
             raise translate_openai_error(e) from e
 
 
     async def _stream(self, kwargs: dict) -> AsyncIterator[str]:
         # 尽力请求用量：兼容端点会在末块带 usage；拒绝该参数的由 BadRequestError 分支降级重试
         t0 = time.perf_counter()
-        try:
-            stream = await self.client.chat.completions.create(
-                **kwargs, stream=True, stream_options={"include_usage": True}
-            )
-        except Exception as e:
-            if isinstance(e, BadRequestError):
-                # 与非流式 BadRequest 回退对齐：stream_options 与 response_format 都剥掉
-                # （剥掉 stream_options 意味着拿不到 usage，本次调用的用量统计丢失）
-                kwargs.pop("stream_options", None)
-                kwargs.pop("response_format", None)
-                try:
+        use_include_usage = True
+        stream = None
+        for attempt in range(3):
+            try:
+                if use_include_usage:
+                    stream = await self.client.chat.completions.create(
+                        **kwargs, stream=True, stream_options={"include_usage": True}
+                    )
+                else:
                     stream = await self.client.chat.completions.create(**kwargs, stream=True)
-                except Exception as e2:
-                    raise translate_openai_error(e2) from e2
-            else:
+                break
+            except Exception as e:
+                if not isinstance(e, BadRequestError) or attempt >= 2:
+                    raise translate_openai_error(e) from e
+                err_lower = str(e).lower()
+                if "reasoning_effort" in kwargs and "reasoning_effort" in err_lower:
+                    kwargs.pop("reasoning_effort", None)
+                    continue
+                if use_include_usage:
+                    # 与非流式 BadRequest 回退对齐：stream_options 与 response_format 都剥掉
+                    # （剥掉 stream_options 意味着拿不到 usage，本次调用的用量统计丢失）
+                    use_include_usage = False
+                    kwargs.pop("stream_options", None)
+                    kwargs.pop("response_format", None)
+                    continue
+                if "reasoning_effort" in kwargs:
+                    kwargs.pop("reasoning_effort", None)
+                    continue
                 raise translate_openai_error(e) from e
         last_usage = None
         try:
@@ -454,6 +510,11 @@ class OpenAICompatAdapter(LLMAdapter):
 SCENES = ("generation", "chat", "task", "vision")
 
 
+def _clean_reasoning_effort(value) -> str:
+    cleaned = str(value or "").strip().lower()
+    return cleaned if cleaned in ("", "low", "medium", "high") else ""
+
+
 async def create_adapter_from_settings(
     db: AsyncSession,
     scene: str | None = None,
@@ -461,12 +522,16 @@ async def create_adapter_from_settings(
     fallback_scene: str | None = None,
     request_timeout: float | None = None,
 ) -> OpenAICompatAdapter:
-    """从 app_settings 读取配置并构建适配器。
+    """从 app_settings / 中转配置读取配置并构建适配器。
 
-    scene ∈ {generation, chat, task}：场景槽位里非空的字段覆盖主配置，
-    空字段回落主配置（PRD §5.7：便宜模型做生成；task 供画像演进等后台静默任务）。未配置时抛友好错误。
+    ai_mode == "cloud" 时走已绑定服务端设备代理，不再读取本地模型密钥；
+    默认 ai_mode == "local" 时走本机 SQLite 模型配置，场景非空字段覆盖主配置。
     request_timeout：可选的短超时（如设置页"测试连接"传 15s，避免不可达网关卡住几分钟）。
     """
+    from app.services.relay.config import get_relay_config, normalize_http_url
+    from app.services.relay.device import load_or_create_device_identity
+    from app.services.relay.pairing import build_device_headers
+
     row = await db.get(AppSetting, "local")
     try:
         cfg = json.loads(row.llm) if row and row.llm else {}
@@ -477,17 +542,49 @@ async def create_adapter_from_settings(
         cfg = {}
     # api_key 落盘为 DPAPI 密文（v0.5.2 体检 P1）：适配层消费前统一解密，兼容明文存量
     cfg = decrypt_llm_config(cfg)
-    merged = {
-        "base_url": cfg.get("base_url", ""),
-        "api_key": cfg.get("api_key", ""),
-        "model": cfg.get("model", ""),
-    }
+    relay_cfg = get_relay_config()
+    scene_name = scene or "chat"
+
+    scene_cfg: dict = {}
     if scene:
         if scene not in SCENES:
             raise LLMServiceError(f"未知场景：{scene}")
         scene_cfg = (cfg.get("scenes") or {}).get(scene) or {}
         if not any(str(scene_cfg.get(k) or "").strip() for k in ("base_url", "api_key", "model")) and fallback_scene:
             scene_cfg = (cfg.get("scenes") or {}).get(fallback_scene) or {}
+
+    main_effort = _clean_reasoning_effort(cfg.get("reasoning_effort"))
+    scene_effort = _clean_reasoning_effort(scene_cfg.get("reasoning_effort"))
+    reasoning_effort = scene_effort or main_effort
+
+    if relay_cfg.ai_mode == "cloud":
+        if not relay_cfg.paired or not str(relay_cfg.server_url or "").strip():
+            msg = "当前已选择使用服务端模型，请先在「设置 → 高级与同步设置」绑定云端服务器"
+            err = LLMServiceError(msg)
+            err.message = msg
+            err.args = (msg,)
+            raise err
+        identity = load_or_create_device_identity()
+        headers = {
+            **build_device_headers(identity),
+            "x-learnflow-scene": scene_name,
+        }
+        return OpenAICompatAdapter(
+            base_url=f"{normalize_http_url(relay_cfg.server_url)}/api/relay/device",
+            api_key="device-proxy",
+            model="cloud",
+            scene=scene_name,
+            request_timeout=request_timeout,
+            reasoning_effort=reasoning_effort,
+            extra_headers=headers,
+        )
+
+    merged = {
+        "base_url": cfg.get("base_url", ""),
+        "api_key": cfg.get("api_key", ""),
+        "model": cfg.get("model", ""),
+    }
+    if scene:
         for k in ("base_url", "api_key", "model"):
             if str(scene_cfg.get(k) or "").strip():
                 merged[k] = str(scene_cfg[k]).strip()
@@ -497,6 +594,7 @@ async def create_adapter_from_settings(
         base_url=merged["base_url"],
         api_key=merged["api_key"],
         model=merged["model"],
-        scene=scene or "chat",
+        scene=scene_name,
         request_timeout=request_timeout,
+        reasoning_effort=reasoning_effort,
     )

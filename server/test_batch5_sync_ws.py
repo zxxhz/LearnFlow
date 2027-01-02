@@ -15,11 +15,10 @@ from server.main import app
 
 
 def _pair(client: TestClient, key: str, device_id: str, secret: str) -> None:
-    code = client.post("/api/relay/pairing/codes", headers={"x-server-token": key}, json={}).json()["code"]
     r = client.post(
-        "/api/relay/pairing/claim",
+        "/api/relay/devices/bind",
+        headers={"x-server-token": key},
         json={
-            "code": code,
             "device_id": device_id,
             "device_secret": secret,
             "device_name": "同步拒绝测试设备",
@@ -73,8 +72,16 @@ class SyncRejectionTests(unittest.TestCase):
                 self.assertEqual(err["type"], "sync_error")
                 self.assertEqual(err["code"], "SYNC_NOT_PAIRED")
 
-            # 2) 已配对但未授权同步 -> SYNC_NOT_AUTHORIZED
+            # 2) 已配对但显式关闭同步授权 -> SYNC_NOT_AUTHORIZED
             _pair(client, self.key, self.device_id, self.secret)
+            revoked = client.post(
+                f"/api/relay/devices/{self.device_id}/grants",
+                headers=headers,
+                json={"sync": False},
+            )
+            self.assertEqual(revoked.status_code, 200, revoked.text)
+            self.assertEqual(revoked.json()["device"]["grants"], {"sync": False, "inference": False})
+            self.assertEqual(revoked.json()["device"]["auth_gen"], 2)
             dev_headers = {"x-device-id": self.device_id, "x-device-token": self.secret}
             with client.websocket_connect("/ws/relay", headers=dev_headers) as ws:
                 self.assertEqual(ws.receive_json()["type"], "registered")
@@ -83,14 +90,14 @@ class SyncRejectionTests(unittest.TestCase):
                         "type": "hello",
                         "node_protocols": [NODE_PROTOCOL_INFER_V1],
                         "sync_protocols": [SYNC_PROTOCOL_V1],
-                        "device_gen": 1,
+                        "device_gen": 2,
                     }
                 )
                 ack = ws.receive_json()
                 self.assertEqual(ack["type"], "hello_ack")
                 self.assertEqual(ack["sync_protocol"], SYNC_PROTOCOL_V1)
                 self.assertEqual(ack["grants"], {"sync": False, "inference": False})
-                ws.send_json(_sync_frame("op-unauth", self.device_id, 1))
+                ws.send_json(_sync_frame("op-unauth", self.device_id, 2))
                 err = ws.receive_json()
                 self.assertEqual(err["type"], "sync_error")
                 self.assertEqual(err["code"], "SYNC_NOT_AUTHORIZED")
@@ -103,7 +110,7 @@ class SyncRejectionTests(unittest.TestCase):
             )
             self.assertEqual(granted.status_code, 200, granted.text)
             gen = granted.json()["device"]["auth_gen"]
-            self.assertEqual(gen, 2)
+            self.assertEqual(gen, 3)
             with client.websocket_connect("/ws/relay", headers=dev_headers) as ws:
                 self.assertEqual(ws.receive_json()["type"], "registered")
                 # 未完成 hello 就发同步

@@ -29,6 +29,7 @@ import type {
   LLMConfig,
   LLMTestResult,
   Message,
+  ReasoningEffort,
   OutlineItem,
   Preferences,
   SceneLLMConfig,
@@ -96,7 +97,6 @@ import type {
   RelaySyncResult,
   RelayAiMode,
   RelayAiModeResult,
-  PairingCodeResult,
   RelayDevice,
   RelayDeviceGrants,
   RelayDevicesResponse,
@@ -442,11 +442,15 @@ export async function getServerSystemVersion(): Promise<ServerSystemVersion> {
 // 云端 Web（账号侧）与桌面本机管理员（设备侧）共用冲突接口路径；
 // 其余设备管理/配对接口按平台分别调用，均沿用现有 /api/relay 路由。
 
-export async function createPairingCode(ttlSeconds = 600): Promise<PairingCodeResult> {
-  return request<PairingCodeResult>("/relay/pairing/codes", {
-    method: "POST",
-    ...jsonBody({ ttl_seconds: ttlSeconds }),
-  });
+export async function bindRelayDevice(body: {
+  access_key: string;
+  server_url?: string;
+  device_name?: string;
+}): Promise<RelayConfig & { ok: boolean; pairing?: Record<string, unknown> }> {
+  return request<RelayConfig & { ok: boolean; pairing?: Record<string, unknown> }>(
+    "/relay/devices/bind",
+    { method: "POST", ...jsonBody(body) }
+  );
 }
 
 export async function listRelayDevices(): Promise<RelayDevicesResponse> {
@@ -474,17 +478,6 @@ export async function revokeRelayDevice(
 
 export async function getRelayPairingStatus(): Promise<RelayPairingStatus> {
   return request<RelayPairingStatus>("/relay/pairing/status");
-}
-
-export async function claimRelayPairing(body: {
-  pairing_code: string;
-  server_url?: string;
-  device_name?: string;
-}): Promise<RelayConfig & { ok: boolean; pairing?: Record<string, unknown> }> {
-  return request<RelayConfig & { ok: boolean; pairing?: Record<string, unknown> }>(
-    "/relay/pairing/claim",
-    { method: "POST", ...jsonBody(body) }
-  );
 }
 
 export async function refreshRelayPairing(): Promise<
@@ -548,7 +541,12 @@ export const api = {
       scenes?: Partial<Record<SceneName, Partial<SceneLLMConfig>>>;
       preferences?: Partial<Preferences>;
     }) => request<SettingsData>("/settings", { method: "PUT", ...jsonBody(body) }),
-    testLlm: (draft?: { base_url?: string; api_key?: string; model?: string }) =>
+    testLlm: (draft?: {
+      base_url?: string;
+      api_key?: string;
+      model?: string;
+      reasoning_effort?: ReasoningEffort;
+    }) =>
       request<LLMTestResult>("/settings/llm/test", {
         method: "POST",
         ...(draft ? jsonBody(draft) : {}),
@@ -1308,12 +1306,11 @@ export const api = {
     triggerSync: triggerRelaySync,
     getStatus: getRelayStatus,
     getServerVersion: getServerSystemVersion,
-    createPairingCode,
+    bindDevice: bindRelayDevice,
     listDevices: listRelayDevices,
     updateDeviceGrants: updateRelayDeviceGrants,
     revokeDevice: revokeRelayDevice,
     getPairingStatus: getRelayPairingStatus,
-    claimPairing: claimRelayPairing,
     refreshPairing: refreshRelayPairing,
     unpairDevice: unpairRelayDevice,
     runSync: runRelaySync,

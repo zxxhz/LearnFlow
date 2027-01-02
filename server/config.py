@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 # 服务端独立版本号（server/VERSION 为版本源，由 scripts/sync_component_versions.py 同步；
 # 与桌面 v* 和 backend/scripts/sync_versions.py 解耦；容器环境变量 SERVER_VERSION 可显式覆盖）
-SERVER_VERSION: str = "1.0.0"
+SERVER_VERSION: str = "1.1.0"
 
 
 def _get_ai_mode_env() -> str:

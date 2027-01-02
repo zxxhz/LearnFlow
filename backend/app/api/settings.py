@@ -21,6 +21,7 @@ from app.schemas.settings import (
     ScenesConfig,
     SettingsOut,
     SettingsUpdate,
+    normalize_reasoning_effort,
 )
 from app.services.llm import create_adapter_from_settings
 from app.services.secretbox import decrypt_llm_config, encrypt_llm_config
@@ -29,7 +30,7 @@ from app.services.llm.errors import LLMError
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["settings"])
 
-DEFAULT_LLM = {"base_url": "", "api_key": "", "model": "", "scenes": {}}
+DEFAULT_LLM = {"base_url": "", "api_key": "", "model": "", "reasoning_effort": "", "scenes": {}}
 DEFAULT_PREFS = {
     "chapter_length": 3000,
     "exercises_per_kp": 3,
@@ -124,6 +125,7 @@ def _blank_inherit(old_scene: dict, incoming: dict) -> dict:
     """场景字段留空/掩码 → 继承旧值（api_key）或保留空（其余字段由适配层回落主配置）。
     若变更了服务地址 (base_url)，禁止继承旧密钥，清空以防凭据外泄。"""
     merged = dict(incoming)
+    merged["reasoning_effort"] = str(incoming.get("reasoning_effort") or "")
     old_key = str(old_scene.get("api_key") or "")
     new_key = str(incoming.get("api_key") or "")
     old_base = (str(old_scene.get("base_url") or "")).rstrip("/")
@@ -220,6 +222,7 @@ class LLMTestRequest(BaseModel):
     base_url: str | None = None
     api_key: str | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
 
 
 @router.post("/settings/llm/test", response_model=LLMTestResult)
@@ -233,11 +236,19 @@ async def test_llm(
     t0 = time.perf_counter()
     try:
         has_draft = body is not None and any(
-            v is not None for v in (body.base_url, body.api_key, body.model)
+            v is not None for v in (body.base_url, body.api_key, body.model, body.reasoning_effort)
         )
         if has_draft and body is not None:
             row = await _load_row(db)
             current = _load_llm_json(row)
+            try:
+                draft_effort = normalize_reasoning_effort(
+                    body.reasoning_effort
+                    if body.reasoning_effort is not None
+                    else current.get("reasoning_effort")
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
             old_base = (str(current.get("base_url") or "")).rstrip("/")
             new_base = (
                 str(body.base_url if body.base_url is not None else current.get("base_url") or "")
@@ -274,6 +285,7 @@ async def test_llm(
                 api_key=new_key or "EMPTY",
                 model=new_model,
                 request_timeout=15.0,
+                reasoning_effort=draft_effort,
             )
         else:
             # 测试连接用 15s 短超时：不可达的 base_url 不该把"测试"按钮卡住几分钟
@@ -283,6 +295,8 @@ async def test_llm(
         )
         latency = int((time.perf_counter() - t0) * 1000)
         return LLMTestResult(ok=True, model_reply=str(reply)[:100], latency_ms=latency)
+    except HTTPException:
+        raise
     except LLMError as e:
         msg = e.message
         if "尚未配置 LLM 服务" in msg:

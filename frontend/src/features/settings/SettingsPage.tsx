@@ -1,8 +1,24 @@
 // 设置页：LLM 配置（OpenAI 兼容）+ 学习偏好 + 数据目录（PRD §5.7）
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, exportRelayData, getServerSystemVersion } from "../../lib/api";
-import type { AnnotationColor, AdhdMode, LLMConfig, Preferences, SceneLLMConfig, SceneName, SettingsData } from "../../lib/types";
+import {
+  api,
+  exportRelayData,
+  getRelayPairingStatus,
+  getServerSystemVersion,
+  updateRelayConfig,
+} from "../../lib/api";
+import type {
+  AnnotationColor,
+  AdhdMode,
+  LLMConfig,
+  Preferences,
+  ReasoningEffort,
+  RelayAiMode,
+  SceneLLMConfig,
+  SceneName,
+  SettingsData,
+} from "../../lib/types";
 import DataSafetySection from "./DataSafetySection";
 import CloudPairingCard from "./CloudPairingCard";
 import DesktopRelayPairingCard from "./DesktopRelayPairingCard";
@@ -38,7 +54,26 @@ const SCENE_META: { name: SceneName; label: string; hint: string }[] = [
   { name: "vision", label: "视觉模型", hint: "拍照解题、扫描 PDF 与图片转写——留空自动回落生成/答疑或主模型" },
 ];
 
-const EMPTY_SCENE: SceneLLMConfig = { base_url: "", api_key: "", model: "" };
+const REASONING_EFFORT_OPTIONS: { value: ReasoningEffort; label: string }[] = [
+  { value: "", label: "默认（不指定）" },
+  { value: "low", label: "低（low）" },
+  { value: "medium", label: "中（medium）" },
+  { value: "high", label: "高（high）" },
+];
+
+const SCENE_REASONING_EFFORT_OPTIONS: { value: ReasoningEffort; label: string }[] = [
+  { value: "", label: "继承主配置" },
+  { value: "low", label: "低（low）" },
+  { value: "medium", label: "中（medium）" },
+  { value: "high", label: "高（high）" },
+];
+
+const AI_LOCATION_OPTIONS: { mode: RelayAiMode; label: string }[] = [
+  { mode: "local", label: "桌面端（默认）" },
+  { mode: "cloud", label: "服务端" },
+];
+
+const EMPTY_SCENE: SceneLLMConfig = { base_url: "", api_key: "", model: "", reasoning_effort: "" };
 
 export default function SettingsPage() {
   const queryClient = useQueryClient();
@@ -48,7 +83,7 @@ export default function SettingsPage() {
   const localAdmin = !isCloud && capabilities?.access_scope === "local_admin";
   const { data: settings, isLoading } = useQuery({ queryKey: ["settings"], queryFn: api.settings.get });
 
-  const [llm, setLlm] = useState<LLMConfig>({ base_url: "", api_key: "", model: "" });
+  const [llm, setLlm] = useState<LLMConfig>({ base_url: "", api_key: "", model: "", reasoning_effort: "" });
   const emptyScenes = () =>
     Object.fromEntries(SCENE_META.map(({ name }) => [name, { ...EMPTY_SCENE }])) as Record<SceneName, SceneLLMConfig>;
   const [scenes, setScenes] = useState<Record<SceneName, SceneLLMConfig>>(emptyScenes());
@@ -87,7 +122,11 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (settings) {
-      setLlm({ ...settings.llm, api_key: "" }); // key 留空 = 不修改
+      setLlm({
+        ...settings.llm,
+        api_key: "", // key 留空 = 不修改
+        reasoning_effort: settings.llm.reasoning_effort ?? "",
+      });
       setScenes(
         Object.fromEntries(
           SCENE_META.map(({ name }) => [
@@ -264,6 +303,30 @@ export default function SettingsPage() {
     }
   }, [isCloud, localAdmin]);
 
+  const { data: pairingData } = useQuery({
+    queryKey: ["relay-pairing-status"],
+    queryFn: getRelayPairingStatus,
+    enabled: localAdmin,
+    staleTime: 2_000,
+    retry: 1,
+  });
+  const desktopAiMode: RelayAiMode =
+    pairingData?.status?.ai_mode === "cloud" ? "cloud" : "local";
+  const relayPaired = Boolean(pairingData?.status?.paired);
+  const aiLocationMutation = useMutation({
+    mutationFn: (mode: RelayAiMode) => updateRelayConfig({ ai_mode: mode }),
+    onSuccess: (_cfg, mode) => {
+      queryClient.invalidateQueries({ queryKey: ["relay-pairing-status"] });
+      queryClient.invalidateQueries({ queryKey: ["relay-config"] });
+      showToast(
+        `AI 执行位置已切换为「${mode === "cloud" ? "服务端" : "桌面端（默认）"}」`
+      );
+    },
+    onError: (e) => {
+      showToast(`❌ 保存 AI 执行位置失败：${(e as Error).message}`);
+    },
+  });
+
   const testLlm = async () => {
     setTesting(true);
     setTestResult("");
@@ -271,6 +334,7 @@ export default function SettingsPage() {
       const r = await api.settings.testLlm({
         base_url: llm.base_url.trim(),
         model: llm.model.trim(),
+        reasoning_effort: llm.reasoning_effort ?? "",
         ...(llm.api_key.trim() ? { api_key: llm.api_key.trim() } : {}),
       });
       setTestResult(
@@ -384,6 +448,49 @@ export default function SettingsPage() {
             ? "云端模型配置保存在当前账号的租户学习库中，API Key 加密保存且不会回显；留空表示不修改已保存密钥。"
             : "支持智谱 GLM、DeepSeek、OpenAI 等任何 OpenAI 兼容端点。API Key 留空表示不修改。"}
         </p>
+        {localAdmin && (
+          <div className="mt-3 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-850/70 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-gray-700 dark:text-gray-300">
+                AI 执行位置
+              </span>
+              <div
+                className="inline-flex rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-0.5"
+                role="group"
+                aria-label="AI 执行位置"
+              >
+                {AI_LOCATION_OPTIONS.map((opt) => {
+                  const active = desktopAiMode === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      disabled={aiLocationMutation.isPending}
+                      onClick={() => {
+                        if (!active) aiLocationMutation.mutate(opt.mode);
+                      }}
+                      className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                        active
+                          ? "bg-brand-600 text-white"
+                          : "text-gray-600 hover:text-gray-900 dark:text-gray-300 dark:hover:text-gray-100"
+                      } disabled:opacity-60`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {aiLocationMutation.isPending && <Spinner className="h-3.5 w-3.5" />}
+            </div>
+            {desktopAiMode === "cloud" && (
+              <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                {relayPaired
+                  ? "使用已绑定服务器的云端模型；下方填写的推理强度会透传给服务端覆盖，留空则使用服务端配置。"
+                  : "尚未绑定服务器，请到下方「高级与同步设置」填写访问密钥绑定。"}
+              </p>
+            )}
+          </div>
+        )}
         <div className="mt-4 space-y-3">
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="text-gray-500 dark:text-gray-400">快捷填入：</span>
@@ -452,6 +559,22 @@ export default function SettingsPage() {
                 placeholder="glm-4-flash / deepseek-chat"
               />
             </div>
+            <div>
+              <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">推理强度</label>
+              <Select
+                aria-label="推理强度"
+                value={llm.reasoning_effort ?? ""}
+                onChange={(e) =>
+                  setLlm({ ...llm, reasoning_effort: e.target.value as ReasoningEffort })
+                }
+              >
+                {REASONING_EFFORT_OPTIONS.map((opt) => (
+                  <option key={opt.value || "default"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <Button
@@ -501,7 +624,7 @@ export default function SettingsPage() {
                 <div key={s.name} className="rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50 dark:bg-gray-800/60 p-3">
                   <div className="text-sm font-medium text-gray-800 dark:text-gray-200">{s.label}</div>
                   <div className="mt-0.5 text-xs text-gray-400 dark:text-gray-500">{s.hint}</div>
-                  <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-3">
+                  <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Input
                       value={scenes[s.name].base_url}
                       onChange={(e) =>
@@ -536,6 +659,25 @@ export default function SettingsPage() {
                       }
                       placeholder="模型名（可空）"
                     />
+                    <Select
+                      aria-label={`${s.label}推理强度`}
+                      value={scenes[s.name].reasoning_effort ?? ""}
+                      onChange={(e) =>
+                        setScenes((prev) => ({
+                          ...prev,
+                          [s.name]: {
+                            ...prev[s.name],
+                            reasoning_effort: e.target.value as ReasoningEffort,
+                          },
+                        }))
+                      }
+                    >
+                      {SCENE_REASONING_EFFORT_OPTIONS.map((opt) => (
+                        <option key={opt.value || "inherit"} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </Select>
                   </div>
                 </div>
               ))}

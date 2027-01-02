@@ -5,6 +5,18 @@ from pydantic import BaseModel, Field, field_validator
 from app.models.settings import DEFAULT_HL_COLORS
 from app.schemas.common import ORMModel
 
+REASONING_EFFORTS = ("", "low", "medium", "high")
+_REASONING_EFFORT_ERROR = "推理强度仅支持留空、low、medium 或 high"
+
+
+def normalize_reasoning_effort(value) -> str:
+    """归一化推理强度；非法值抛出与 Pydantic 校验一致的 ValueError。"""
+    if value is None:
+        return ""
+    cleaned = str(value).strip().lower()
+    if cleaned not in REASONING_EFFORTS:
+        raise ValueError(_REASONING_EFFORT_ERROR)
+    return cleaned
 
 
 class SceneLLMConfig(BaseModel):
@@ -13,6 +25,12 @@ class SceneLLMConfig(BaseModel):
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    reasoning_effort: str = ""
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _validate_reasoning_effort(cls, v):
+        return normalize_reasoning_effort(v)
 
 
 class ScenesConfig(BaseModel):
@@ -28,6 +46,12 @@ class LLMConfig(BaseModel):
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    reasoning_effort: str = ""
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _validate_reasoning_effort(cls, v):
+        return normalize_reasoning_effort(v)
 
 
 class Preferences(BaseModel):
@@ -85,6 +109,7 @@ class SettingsOut(BaseModel):
                 generation=_mask_scene(scenes.generation),
                 chat=_mask_scene(scenes.chat),
                 task=_mask_scene(scenes.task),
+                vision=_mask_scene(scenes.vision),
             ),
             preferences=preferences,
         )
