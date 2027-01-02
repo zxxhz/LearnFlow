@@ -1,0 +1,53 @@
+name: Retag GHCR Latest Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_tag:
+        description: 'Server 源标签（留空则读取 server/VERSION）'
+        type: string
+        required: false
+        default: ''
+      web_tag:
+        description: 'Web 源标签（留空则读取 web/VERSION）'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  retag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 同步 learnflow-server 与 learnflow-web 的 latest 标签
+        shell: bash
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SERVER_TAG_INPUT: ${{ inputs.server_tag }}
+          WEB_TAG_INPUT: ${{ inputs.web_tag }}
+        run: |
+          set -euo pipefail
+          owner_lc="${OWNER,,}"
+          server_tag="${SERVER_TAG_INPUT:-$(tr -d '\r\n' < server/VERSION)}"
+          web_tag="${WEB_TAG_INPUT:-$(tr -d '\r\n' < web/VERSION)}"
+          echo "Retagging ghcr.io/${owner_lc}/learnflow-server:${server_tag} -> :latest"
+          docker buildx imagetools create \
+            -t "ghcr.io/${owner_lc}/learnflow-server:latest" \
+            "ghcr.io/${owner_lc}/learnflow-server:${server_tag}"
+          echo "Retagging ghcr.io/${owner_lc}/learnflow-web:${web_tag} -> :latest"
+          docker buildx imagetools create \
+            -t "ghcr.io/${owner_lc}/learnflow-web:latest" \
+            "ghcr.io/${owner_lc}/learnflow-web:${web_tag}"
