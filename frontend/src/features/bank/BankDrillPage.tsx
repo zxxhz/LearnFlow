@@ -196,6 +196,7 @@ export default function BankDrillPage() {
     }
     return { ...fromQuestions, ...fromDraft };
   });
+  const prevBankIdRef = useRef(bankId);
   const [size, setSize] = useState(20);
   const [startError, setStartError] = useState("");
   const [promptOpen, setPromptOpen] = useState(false);
@@ -383,7 +384,9 @@ export default function BankDrillPage() {
   }, [aiExplains]);
   useEffect(() => {
     if (!round || round.bank_id !== bankId) return;
-    saveDraft(bankId!, { round, idx, results, aiExplains });
+    const nextDraft: DrillDraft = { round, idx, results, aiExplains };
+    saveDraft(bankId!, nextDraft);
+    setDraft(nextDraft);
     aiExplainsDirtyRef.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bankId, round, idx, results]);
@@ -392,7 +395,14 @@ export default function BankDrillPage() {
       if (!aiExplainsDirtyRef.current) return;
       const r = round;
       if (!r || r.bank_id !== bankId) return;
-      saveDraft(bankId!, { round: r, idx, results, aiExplains: aiExplainsDebouncedRef.current });
+      const nextDraft: DrillDraft = {
+        round: r,
+        idx,
+        results,
+        aiExplains: aiExplainsDebouncedRef.current,
+      };
+      saveDraft(bankId!, nextDraft);
+      setDraft(nextDraft);
       aiExplainsDirtyRef.current = false;
     }, 3000);
     return () => {
@@ -405,8 +415,53 @@ export default function BankDrillPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bankId, round, idx, results]);
 
+  // 路由复用同一组件实例切换 bankId 时，重载新题库的草稿与视图状态
+  useEffect(() => {
+    if (prevBankIdRef.current === bankId) return;
+    prevBankIdRef.current = bankId;
+    aiExplainsDirtyRef.current = false;
+    aiExplainsDebouncedRef.current = {};
+    const nextDraft = bankId ? loadDraft(bankId) : null;
+    const nextFinished = !!nextDraft && nextDraft.idx >= nextDraft.round.questions.length;
+    setDraft(nextDraft);
+    setRound(nextFinished ? nextDraft!.round : null);
+    setIdx(nextFinished ? nextDraft!.idx : 0);
+    setResults(nextFinished ? { ...nextDraft!.results } : {});
+    const fromDraft = nextDraft?.aiExplains || {};
+    const fromQuestions: Record<string, string> = {};
+    if (nextDraft?.round?.questions) {
+      for (const q of nextDraft.round.questions) {
+        if (q.ai_explanation) fromQuestions[q.id] = q.ai_explanation;
+      }
+    }
+    setAiExplains({ ...fromQuestions, ...fromDraft });
+    setReciteRound(null);
+    setExamState(null);
+    setStartError("");
+    setAssistant(null);
+    setAssistantClosing(false);
+    markPageAssistantOpen(false);
+  }, [bankId]);
+
   const handleAiExplained = (qId: string, text: string) => {
     setAiExplains((prev) => ({ ...prev, [qId]: text }));
+  };
+
+  const exitRound = () => {
+    if (round && round.bank_id === bankId) {
+      const latest: DrillDraft = {
+        round,
+        idx,
+        results,
+        aiExplains: aiExplainsDebouncedRef.current,
+      };
+      saveDraft(bankId!, latest);
+      setDraft(latest);
+      aiExplainsDirtyRef.current = false;
+    } else if (bankId) {
+      setDraft(loadDraft(bankId));
+    }
+    setRound(null);
   };
 
   const resumeDraft = () => {
@@ -505,7 +560,7 @@ export default function BankDrillPage() {
     next.delete("tab");
     setSearchParams(next, { replace: true });
     // 若在轮中则先切回模式选择页，才能看到错题分组面板
-    if (round) setRound(null);
+    if (round) exitRound();
     if (reciteRound) setReciteRound(null);
     if (examState) setExamState(null);
     const timer = setTimeout(() => {
@@ -758,7 +813,7 @@ export default function BankDrillPage() {
         <div className="mb-3 flex items-center gap-2">
           <Button
             variant="secondary"
-            onClick={() => setRound(null)}
+            onClick={exitRound}
             title="返回本套题库的模式选择页，本轮进度已保留，可从「继续上次」恢复"
           >
             ← 退出本轮
@@ -793,6 +848,7 @@ export default function BankDrillPage() {
             initialResult={results[current.id] ?? null}
             bankId={bank.id}
             shuffle={shuffle}
+            shortcutsDisabled={!!assistant}
             onOverlayOpenChange={handleOverlayChange}
             onMarked={(updated) => handleMarked(current.id, updated)}
             onRevoked={(qId) => {

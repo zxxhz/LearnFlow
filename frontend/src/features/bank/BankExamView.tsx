@@ -27,10 +27,14 @@ import {
 import {
   TYPE_LABEL,
   answerLetters,
+  blurMouseFocusedControl,
   clockText,
   correctAnswerLabel,
   exportQuestionFor,
   formatDuration,
+  isInsideModal,
+  isKeyboardFocusedAction,
+  isTextEditingTarget,
   orderedOptions,
 } from "./bankUtils";
 import { loadExamMedia, saveExamMedia } from "./bankExamMedia";
@@ -553,16 +557,8 @@ export default function BankExamView({
     if (phase !== "taking" || frozen || confirmSubmitOpen || exitConfirmOpen || !current) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      const target = e.target;
+      if (isInsideModal(target) || isTextEditingTarget(target)) return;
       const key = e.key.toUpperCase();
       if (current.qtype !== "essay") {
         const curOpts = orderedOptions(current, bank.id, effectiveShuffle);
@@ -581,10 +577,16 @@ export default function BankExamView({
       }
       if (e.key === "ArrowLeft") {
         e.preventDefault();
+        blurMouseFocusedControl();
         setIdx((i) => Math.max(0, i - 1));
-      } else if (e.key === "ArrowRight" || e.key === "Enter") {
-        if (e.key === "Enter" && target?.tagName === "BUTTON") return;
+      } else if (e.key === "ArrowRight") {
         e.preventDefault();
+        blurMouseFocusedControl();
+        setIdx((i) => Math.min(total - 1, i + 1));
+      } else if (e.key === "Enter") {
+        if (isKeyboardFocusedAction(target)) return;
+        e.preventDefault();
+        blurMouseFocusedControl();
         setIdx((i) => Math.min(total - 1, i + 1));
       }
     };

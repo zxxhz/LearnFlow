@@ -7,7 +7,16 @@ import type { Bank, BankRound, BankQuestion } from "../../lib/types";
 import BankMarkButtons from "./BankMarkButtons";
 import MathText from "./MathText";
 import BankQuestionImages from "./BankQuestionImages";
-import { TYPE_LABEL, answerLetters, correctAnswerLabel, orderedOptions } from "./bankUtils";
+import {
+  TYPE_LABEL,
+  answerLetters,
+  blurMouseFocusedControl,
+  correctAnswerLabel,
+  isInsideModal,
+  isKeyboardFocusedAction,
+  isTextEditingTarget,
+  orderedOptions,
+} from "./bankUtils";
 
 export default function BankReciteView({
   bank,
@@ -30,24 +39,22 @@ export default function BankReciteView({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      const target = e.target;
+      if (isInsideModal(target) || isTextEditingTarget(target)) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
+        blurMouseFocusedControl();
         setIdx((i) => Math.max(0, i - 1));
-      } else if (e.key === "ArrowRight" || e.key === "Enter") {
-        if (target?.tagName === "BUTTON") return;
+      } else if (e.key === "ArrowRight") {
         e.preventDefault();
+        blurMouseFocusedControl();
         if (idx < total - 1) setIdx((i) => Math.min(total - 1, i + 1));
-        else if (e.key === "Enter") onExit();
+      } else if (e.key === "Enter") {
+        if (isKeyboardFocusedAction(target)) return;
+        e.preventDefault();
+        blurMouseFocusedControl();
+        if (idx < total - 1) setIdx((i) => Math.min(total - 1, i + 1));
+        else onExit();
       }
     };
     window.addEventListener("keydown", onKey);

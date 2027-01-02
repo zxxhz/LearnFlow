@@ -7,7 +7,15 @@ import MarkdownLite from "../../components/MarkdownLite";
 import EditQuestionModal from "./EditQuestionModal";
 import BankMarkButtons from "./BankMarkButtons";
 import BankQuestionImages from "./BankQuestionImages";
-import { orderedOptions, visibleOptions, TYPE_LABEL } from "./bankUtils";
+import {
+  blurMouseFocusedControl,
+  isInsideModal,
+  isKeyboardFocusedAction,
+  isTextEditingTarget,
+  orderedOptions,
+  visibleOptions,
+  TYPE_LABEL,
+} from "./bankUtils";
 import { ApiError, api } from "../../lib/api";
 import { createStreamFlusher } from "../../lib/streamFlusher";
 import { getOrCreateAttemptId, clearAttemptId } from "../../lib/attemptId";
@@ -35,6 +43,7 @@ export default function BankQuestionCard({
   onMarked,
   onOverlayOpenChange,
   onNext,
+  shortcutsDisabled = false,
 }: {
   question: BankQuestion;
   onAnswered: (result: BankAttemptResult, picked: string[]) => void;
@@ -56,6 +65,8 @@ export default function BankQuestionCard({
   onOverlayOpenChange?: (open: boolean) => void;
   /** 已判分后按 Enter/→ 快捷进入下一题 */
   onNext?: () => void;
+  /** 外部浮层（如右侧 AI 助教面板）打开时禁用卡片快捷键 */
+  shortcutsDisabled?: boolean;
 }) {
   const [curQuestion, setCurQuestion] = useState(question);
   useEffect(() => {
@@ -128,21 +139,13 @@ export default function BankQuestionCard({
   const [aiText, setAiText] = useState(existingAi);
   const [aiError, setAiError] = useState("");
 
-  // 统一键盘快捷键：1-8/A-H 选选项，Enter 提交/下一题，→ 下一题（避开输入框与浮层）
+  // 统一键盘快捷键：1-8/A-H 选选项，Enter 提交/下一题，→ 下一题（避开文本输入与浮层）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (editModalOpen || regradeConflict) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (shortcutsDisabled || editModalOpen || regradeConflict) return;
+      const target = e.target;
+      if (isInsideModal(target) || isTextEditingTarget(target)) return;
       if (!result && !pending && !essay) {
         const key = e.key.toUpperCase();
         let targetOptLetter: string | null = null;
@@ -157,22 +160,27 @@ export default function BankQuestionCard({
           toggle(targetOptLetter);
           return;
         }
-        if (e.key === "Enter" && picked.length > 0 && target?.tagName !== "BUTTON") {
+        if (e.key === "Enter") {
+          if (isKeyboardFocusedAction(target)) return;
           e.preventDefault();
-          void submit();
+          if (picked.length > 0) {
+            blurMouseFocusedControl();
+            void submit();
+          }
         }
         return;
       }
       if (result && !result.grade_pending && onNext && (e.key === "Enter" || e.key === "ArrowRight")) {
-        if (e.key === "Enter" && target?.tagName === "BUTTON") return;
+        if (e.key === "Enter" && isKeyboardFocusedAction(target)) return;
         e.preventDefault();
+        blurMouseFocusedControl();
         onNext();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [result, pending, essay, picked, opts, editModalOpen, regradeConflict, onNext]);
+  }, [result, pending, essay, picked, opts, editModalOpen, regradeConflict, onNext, shortcutsDisabled]);
 
   // 速刷模式：AI 解析展开或纠错弹窗打开时通知父级暂停自动下一题
   const overlayOpen = aiOpen || editModalOpen;

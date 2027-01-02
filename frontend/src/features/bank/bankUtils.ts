@@ -213,3 +213,43 @@ export function exportQuestionFor(exp: BankExportData, q: BankQuestion) {
   if (bySeq && bySeq.title === q.title && bySeq.qtype === q.qtype) return bySeq;
   return exp.questions.find((x) => x.title === q.title && x.qtype === q.qtype) ?? null;
 }
+
+const NON_TEXT_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset"]);
+
+/** 仅将文本输入控件 / 下拉框 / 可编辑区视为打字目标；checkbox/radio 不阻断刷题快捷键。 */
+export function isTextEditingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target.tagName === "TEXTAREA" || target.tagName === "SELECT") return true;
+  if (target.tagName === "INPUT") {
+    const inputType = (target as HTMLInputElement).type.toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
+/** 焦点位于对话框/模态框内时，全局刷题快捷键应完全避让。 */
+export function isInsideModal(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(target.closest('[role="dialog"], [aria-modal="true"]'));
+}
+
+/** 仅当按钮/链接通过键盘导航获焦（:focus-visible）时放行 Enter；鼠标点击后的残留焦点不拦截。 */
+export function isKeyboardFocusedAction(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const actionEl = target.closest("button, a, [role='button']");
+  if (!actionEl) return false;
+  try {
+    return actionEl.matches(":focus-visible");
+  } catch {
+    return false;
+  }
+}
+
+/** 执行键盘切题/提交后清理鼠标残留焦点，避免后续回车或空格误触旧按钮。 */
+export function blurMouseFocusedControl(): void {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement) || el === document.body) return;
+  if (isTextEditingTarget(el) || isKeyboardFocusedAction(el)) return;
+  el.blur();
+}

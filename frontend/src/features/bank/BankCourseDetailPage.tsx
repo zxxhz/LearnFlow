@@ -188,6 +188,7 @@ export default function BankCourseDetailPage() {
     }
     return out;
   });
+  const prevCidRef = useRef(cid);
   const [size, setSize] = useState(20);
   const [startError, setStartError] = useState("");
   const [shuffle, setShuffleState] = useState(() => getShuffleEnabled(examScope));
@@ -411,8 +412,50 @@ export default function BankCourseDetailPage() {
 
   useEffect(() => {
     if (!round || round.bank_id !== `course:${cid}`) return;
-    saveCourseDraft(cid, { round, idx, results, aiExplains });
+    const nextDraft: CourseDrillDraft = { round, idx, results, aiExplains };
+    saveCourseDraft(cid, nextDraft);
+    setDraft(nextDraft);
   }, [cid, round, idx, results, aiExplains]);
+
+  // 路由复用组件切换 courseId 时，重载新课程的刷题/模考草稿与状态
+  useEffect(() => {
+    if (prevCidRef.current === cid) return;
+    prevCidRef.current = cid;
+    const nextScope = examScopeOf(cid);
+    const nextDraft = cid ? loadCourseDraft(cid) : null;
+    const nextFinished = !!nextDraft && nextDraft.idx >= nextDraft.round.questions.length;
+    setDraft(nextDraft);
+    setRound(nextFinished ? nextDraft!.round : null);
+    setIdx(nextFinished ? nextDraft!.idx : 0);
+    setResults(nextFinished ? { ...nextDraft!.results } : {});
+    const out: Record<string, string> = { ...(nextDraft?.aiExplains ?? {}) };
+    if (nextDraft?.round?.questions) {
+      for (const q of nextDraft.round.questions) {
+        if (q.ai_explanation && !out[q.id]) out[q.id] = q.ai_explanation;
+      }
+    }
+    setAiExplains(out);
+    setExamDraft(cid ? loadExamDraft(nextScope) : null);
+    setShuffleState(getShuffleEnabled(nextScope));
+    setReciteRound(null);
+    setExamState(null);
+    setStartError("");
+    setSelectedIds(null);
+    setAssistant(null);
+    setAssistantClosing(false);
+    markPageAssistantOpen(false);
+  }, [cid]);
+
+  const exitRound = () => {
+    if (round && round.bank_id === `course:${cid}`) {
+      const latest: CourseDrillDraft = { round, idx, results, aiExplains };
+      saveCourseDraft(cid, latest);
+      setDraft(latest);
+    } else if (cid) {
+      setDraft(loadCourseDraft(cid));
+    }
+    setRound(null);
+  };
 
   const discardRound = () => {
     setDraft(null);
@@ -661,7 +704,7 @@ export default function BankCourseDetailPage() {
     return (
       <div className="mx-auto max-w-5xl p-8">
         <div className="mb-3 flex items-center gap-2">
-          <Button variant="secondary" onClick={() => setRound(null)}>
+          <Button variant="secondary" onClick={exitRound}>
             ← 退出本轮
           </Button>
           <h1 className="min-w-0 flex-1 truncate text-base font-bold text-gray-900 dark:text-gray-100">
@@ -686,6 +729,7 @@ export default function BankCourseDetailPage() {
             initialResult={results[current.id] ?? null}
             bankId={current.bank_id || examScope}
             shuffle={shuffle}
+            shortcutsDisabled={!!assistant}
             onOverlayOpenChange={handleOverlayChange}
             onMarked={(updated) => {
               setRound((prev) =>
